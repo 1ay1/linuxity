@@ -111,11 +111,6 @@ public:
         }
         return ws;
     }
-    // The terminal's foreground process group (TIOCGPGRP/TIOCSPGRP): who a
-    // Ctrl-C is for.
-    [[nodiscard]] std::int32_t foreground() const noexcept { return fg_.load(); }
-    void set_foreground(std::int32_t pg) noexcept { fg_.store(pg); }
-
     // Read from the console with the guest's line discipline on top: the
     // console hands back "\r\n" for Enter in line mode and "\r" in raw mode,
     // and the guest expects what ICRNL makes of them.
@@ -206,7 +201,6 @@ private:
     std::mutex mu_;
     lxw::Termios t_{};
     HANDLE in_{INVALID_HANDLE_VALUE}, out_{INVALID_HANDLE_VALUE};
-    std::atomic<std::int32_t> fg_{0};
 };
 
 // Serves one guest process's file, memory, time and terminal syscalls.
@@ -1458,22 +1452,10 @@ private:
                 return mem.put(arg, con.winsize()) ? 0 : -win32::LFAULT;
             case I::tiocswinsz:
                 return 0;
-            case I::tiocgpgrp: {
-                std::int32_t pg = con.foreground();
-                if (pg == 0) pg = pid_;
-                return mem.put(arg, pg) ? 0 : -win32::LFAULT;
-            }
-            case I::tiocspgrp: {
-                std::int32_t pg = 0;
-                if (!mem.get(arg, pg)) return -win32::LFAULT;
-                con.set_foreground(pg);
-                return 0;
-            }
-            case I::tiocgsid: {
-                const std::int32_t sid = 1;
-                return mem.put(arg, sid) ? 0 : -win32::LFAULT;
-            }
-            case I::tiocsctty: case I::tiocnotty: case I::tcflsh: case I::tcxonc: case I::tcsbrk:
+            // TIOCGPGRP/TIOCSPGRP/TIOCGSID/TIOCSCTTY/TIOCNOTTY are the task
+            // layer's (WhpProcess::job_control_ioctl): they need the process
+            // table, and live in one model shared with every host.
+            case I::tcflsh: case I::tcxonc: case I::tcsbrk:
                 if (static_cast<I>(req) == I::tcflsh) (void)::FlushConsoleInputBuffer(of->handle());
                 return 0;
             default:

@@ -242,6 +242,28 @@ int lx::cli::host_run(Options& o, int, char**) {
     const std::int32_t pid = tasks.add(0);
     auto fds = std::make_shared<FdTable>();
     fds->reserve_low_fds();
+    // The console is pid 1's controlling terminal, as the pty linuxity was
+    // launched on is on Linux (run_linux.cpp): job control starts from it.
+    for (int fd = 0; fd <= 2; ++fd)
+        if (fds->is_tty(fd)) {
+            std::lock_guard l{tasks.mu};
+            tasks.procs.set_ctty(pid, WhpTasks::kConsoleTty);
+            break;
+        }
+    // ^C and ^Break are the guest's: SIGINT/SIGQUIT to the console's
+    // foreground group. The default handler ended linuxity itself.
+    static WhpTasks* ctrl_tasks = nullptr;
+    ctrl_tasks = &tasks;
+    const auto on_ctrl = +[](DWORD ev) -> BOOL {
+        if (ev != CTRL_C_EVENT && ev != CTRL_BREAK_EVENT) return FALSE;
+        if (ctrl_tasks) ctrl_tasks->terminal_signal(ev == CTRL_C_EVENT ? abi::wire::kSigInt : abi::wire::kSigQuit);
+        return TRUE;
+    };
+    ::SetConsoleCtrlHandler(on_ctrl, TRUE);
+    struct Unhook {
+        PHANDLER_ROUTINE h;
+        ~Unhook() { ::SetConsoleCtrlHandler(h, FALSE); ctrl_tasks = nullptr; }
+    } unhook{on_ctrl};
 
     // pid 1 starts like any exec: one path from a guest file to a running
     // image (whp_exec_image), shared with execve(2). Until then it has an

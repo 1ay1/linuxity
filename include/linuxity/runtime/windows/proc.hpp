@@ -41,6 +41,7 @@
 #include "linuxity/abi/wire/signal.hpp"
 #include "linuxity/conform/sysno_names.hpp"
 #include "linuxity/kernel/process_table.hpp"
+#include "linuxity/kernel/tty_foreground.hpp"
 #include "linuxity/loader/interp.hpp"
 #include "linuxity/runtime/windows/fd.hpp"
 #include "linuxity/runtime/windows/load.hpp"
@@ -135,6 +136,23 @@ public:
     std::mutex mu;
     std::condition_variable cv;
     kernel::ProcessTable procs;   // identity, groups, sessions, credentials
+    // The console's foreground group: the same rules as every host's ptys
+    // (kernel/tty_foreground.hpp), so tcgetpgrp agrees with getpgrp.
+    kernel::TtyForeground tty_fg;
+    // The console's terminal number in ProcessTable's ctty bookkeeping.
+    static constexpr std::int32_t kConsoleTty = 0;
+
+    // A signal the terminal itself generates (^C, ^\): to the console's
+    // foreground group, as the line discipline does. Without this a ^C
+    // reached the host's default handler and ended linuxity, guest and all.
+    void terminal_signal(int sig) {
+        std::int32_t pg = 0;
+        {
+            std::lock_guard l{mu};
+            pg = tty_fg.signal_target(procs, kConsoleTty, procs.init_pid());
+        }
+        if (pg > 0) (void)kill(procs.init_pid(), -pg, sig);
+    }
 
     struct Life {
         std::int32_t ppid{0};
@@ -632,15 +650,8 @@ private:
                 return resume_with(pid_);
             }
             case S::ioctl:
-                if ((a[1] & 0xffffffffu) == abi::wire::bits(abi::wire::Ioctl::tiocgsid) &&
-                    sys_.fds().is_tty(int(a[0]))) {
-                    std::int32_t sid = 0;
-                    {
-                        std::lock_guard l{tasks_.mu};
-                        sid = tasks_.procs.sid_of(pid_);
-                    }
-                    return resume_with(sys_.mm().mem().put(a[2], sid) ? 0 : -win32::LFAULT);
-                }
+                if (sys_.fds().is_tty(int(a[0])))
+                    if (auto r = job_control_ioctl(a[1] & 0xffffffffu, a[2])) return resume_with(*r);
                 break;
 
             // -- credentials (abi/creds.hpp's rules over the shared record) ---
@@ -716,6 +727,64 @@ private:
         trace(f, r.ret);
         return Step{Step::resume, r.ret, r.raise, 0};
     }
+
+    // The job-control ioctls on the console: who owns the terminal. Answered
+    // from ProcessTable + TtyForeground exactly as the POSIX hosts answer
+    // them for a pty, so tcgetpgrp agrees with getpgrp and bash keeps job
+    // control (and line editing). nullopt: not a job-control request.
+    [[nodiscard]] std::optional<std::int64_t> job_control_ioctl(std::uint64_t req, std::uint64_t arg) {
+        using I = abi::wire::Ioctl;
+        constexpr std::int32_t con = WhpTasks::kConsoleTty;
+        auto mem = sys_.mm().mem();
+        std::lock_guard l{tasks_.mu};
+        auto& p = tasks_.procs;
+        const bool ours = p.ctty_of(pid_) == con;
+        switch (static_cast<I>(req)) {
+            case I::tiocsctty: {
+                // Only a session leader may claim it; another session's
+                // terminal only by stealing (arg 1), as on Linux.
+                if (p.sid_of(pid_) != pid_) return neg_ret(Errno::eperm);
+                if (!ours && arg != 1)
+                    for (const std::int32_t q : p.pids())
+                        if (q != pid_ && p.sid_of(q) == q && p.find(q) && p.find(q)->ctty == con &&
+                            tasks_.life.count(q) && !tasks_.life[q].exited)
+                            return neg_ret(Errno::eperm);
+                p.set_ctty(pid_, con);
+                tasks_.tty_fg.forget(con);
+                return 0;
+            }
+            case I::tiocnotty:
+                if (!ours) return neg_ret(Errno::enotty);
+                p.clear_ctty(pid_);
+                return 0;
+            case I::tiocgpgrp: {
+                if (!ours) return neg_ret(Errno::enotty);
+                const std::int32_t fg = tasks_.tty_fg.of(p, con, pid_);
+                return mem.put(arg, fg) ? 0 : -win32::LFAULT;
+            }
+            case I::tiocgsid: {
+                if (!ours) return neg_ret(Errno::enotty);
+                const std::int32_t sid = p.sid_of(pid_);
+                return mem.put(arg, sid) ? 0 : -win32::LFAULT;
+            }
+            case I::tiocspgrp: {
+                if (!ours) return neg_ret(Errno::enotty);
+                std::int32_t want = 0;
+                if (!mem.get(arg, want)) return -win32::LFAULT;
+                using H = kernel::TtyForeground::Handoff;
+                switch (kernel::TtyForeground::vet(p, pid_, want)) {
+                    case H::unclaim: tasks_.tty_fg.forget(con); return 0;
+                    case H::einval:  return neg_ret(Errno::einval);
+                    case H::eperm:   return neg_ret(Errno::eperm);
+                    case H::take:    tasks_.tty_fg.set(con, want); return 0;
+                }
+                return 0;
+            }
+            default:
+                return std::nullopt;
+        }
+    }
+    [[nodiscard]] static constexpr std::int64_t neg_ret(Errno e) noexcept { return -std::int64_t(e); }
 
     // LINUXITY_TRACE: one line per syscall, the same knob as every host
     // (runtime/trap.hpp). A path value (contains '/' or '\\') logs there.
