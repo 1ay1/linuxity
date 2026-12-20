@@ -29,9 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(_WIN32)
-#  include <windows.h>
-#else
+#if !defined(_WIN32)
 #  include <cerrno>
 #  include <unistd.h>
 // getentropy's declaration moved around: glibc puts it in <unistd.h>, but
@@ -45,33 +43,21 @@
 
 namespace lx::host {
 
+#if defined(_WIN32)
+namespace win {
+// RtlGenRandom; src/host/win_entropy.cpp (out of line to keep <windows.h>
+// out of portable headers -- see host/win_posix.hpp).
+[[nodiscard]] bool random_bytes(void* buf, std::size_t len) noexcept;
+}  // namespace win
+#endif
+
 // Fill `buf` with `len` cryptographically random bytes. Returns false only if
 // the host CSPRNG is genuinely unavailable -- callers must treat that as an
 // error rather than falling back to something weaker.
 [[nodiscard]] inline bool random_bytes(void* buf, std::size_t len) noexcept {
     if (len == 0) return true;
 #if defined(_WIN32)
-    // RtlGenRandom, exposed as SystemFunction036. It is what the Windows CRT
-    // uses underneath and needs no CryptoAPI handle; resolved dynamically
-    // because it has no public header declaration.
-    using RtlGenRandomFn = BOOLEAN(WINAPI*)(PVOID, ULONG);
-    static const RtlGenRandomFn gen = [] {
-        HMODULE m = ::LoadLibraryW(L"advapi32.dll");
-        return m ? reinterpret_cast<RtlGenRandomFn>(
-                       reinterpret_cast<void*>(
-                           ::GetProcAddress(m, "SystemFunction036")))
-                 : nullptr;
-    }();
-    if (!gen) return false;
-    // ULONG is 32-bit, so a huge request has to be chunked.
-    auto* p = static_cast<unsigned char*>(buf);
-    while (len > 0) {
-        const ULONG chunk = static_cast<ULONG>(len > 0x1000'0000u ? 0x1000'0000u : len);
-        if (gen(p, chunk) == FALSE) return false;
-        p += chunk;
-        len -= chunk;
-    }
-    return true;
+    return win::random_bytes(buf, len);
 #else
     // getentropy() is the portable spelling on glibc, musl and Darwin alike,
     // and unlike arc4random_buf it is declared everywhere we target. It caps

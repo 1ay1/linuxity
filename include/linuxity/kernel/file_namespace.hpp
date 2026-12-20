@@ -37,6 +37,7 @@
 #include "linuxity/host/win_posix.hpp"
 #include "linuxity/host/dirent_type.hpp"
 #include "linuxity/host/long_path.hpp"
+#include "linuxity/host/stdio.hpp"
 #include "linuxity/kernel/fork_state.hpp"
 #include "linuxity/kernel/journal_tail.hpp"
 #include "linuxity/kernel/fsnotify.hpp"
@@ -894,7 +895,9 @@ public:
         // Read from offset 0 without disturbing the caller's file position:
         // the guest still holds this fd and will keep using it.
         char buf[65536];
-        ::off_t off = 0;
+        // 64-bit whatever off_t is: MinGW's is 32, and a copy-up past 2 GiB
+        // would wrap.
+        std::int64_t off = 0;
         for (;;) {
             const ssize_t n = ::pread(fd, buf, sizeof buf, off);
             if (n == 0) break;
@@ -2229,7 +2232,7 @@ private:
         std::FILE* fp = std::fopen(tmp.c_str(), "w");
         if (!fp) return;
         for (const auto& w : whiteouts_) std::fprintf(fp, "%s\n", w.c_str());
-        if (std::fclose(fp) == 0) std::rename(tmp.c_str(), whiteout_journal_.c_str());
+        if (std::fclose(fp) == 0) host::rename(tmp.c_str(), whiteout_journal_.c_str());
         else std::remove(tmp.c_str());
         whiteout_tail_.adopt();
     }

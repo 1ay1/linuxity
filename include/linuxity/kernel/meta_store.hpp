@@ -38,6 +38,7 @@
 #include "linuxity/abi/wire/stat.hpp"
 #include "linuxity/kernel/journal_tail.hpp"
 #include "linuxity/host/win_posix.hpp"
+#include "linuxity/host/stdio.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -133,7 +134,7 @@ public:
         if (std::FILE* f = std::fopen(tmp.c_str(), "w")) {
             std::fprintf(f, "%lld\n", journal_size());
             std::fclose(f);
-            (void)std::rename(tmp.c_str(), (journal_path_ + ".ok").c_str());
+            (void)host::rename(tmp.c_str(), (journal_path_ + ".ok").c_str());
         }
     }
     // Host directories a guest path may live in (upper first, then lower),
@@ -407,7 +408,7 @@ private:
         std::FILE* fp = std::fopen(tmp.c_str(), "w");
         if (!fp) return;
         for (const auto& [path, r] : table_) write_line(fp, path, r);
-        if (std::fclose(fp) == 0) std::rename(tmp.c_str(), journal_path_.c_str());
+        if (std::fclose(fp) == 0) host::rename(tmp.c_str(), journal_path_.c_str());
         else std::remove(tmp.c_str());
         // the table IS this file now: don't re-read it as someone else's
         tail_.adopt();

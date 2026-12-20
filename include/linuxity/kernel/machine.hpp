@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "linuxity/conform/arch.hpp"
+#include "linuxity/host/stdio.hpp"
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <unistd.h>
@@ -165,7 +166,7 @@ public:
     }
     // One field of the host's /proc/meminfo, in kB, read live.
     [[nodiscard]] static std::optional<std::uint64_t> host_meminfo_kb(std::string_view key) {
-        std::FILE* f = std::fopen("/proc/meminfo", "re");
+        std::FILE* f = host::fopen_cloexec("/proc/meminfo", "r");
         if (!f) return std::nullopt;
         char line[256];
         std::optional<std::uint64_t> out;

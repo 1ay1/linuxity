@@ -5,6 +5,7 @@
 // watch, ISDIR, renamed watches following their object, and the record
 // encoding (16-byte header, NUL-padded name) a guest's read() parses.
 #include "linuxity/kernel/fsnotify.hpp"
+#include "linuxity/host/tmpdir.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -114,8 +115,11 @@ int main() {
     }
     // -- the hub: only concerned instances get lines, in order ---------------
     {
-        char tmpl[] = "/tmp/lx-fsnotify-XXXXXX";
-        const std::string dir = ::mkdtemp(tmpl);
+        std::string tmpl = lx::host::tmp_path("lx-fsnotify-XXXXXX");   // /tmp has no meaning on Windows
+        const char* made = ::mkdtemp(tmpl.data());
+        CHECK(made != nullptr, "scratch directory");
+        if (!made) return 1;
+        const std::string dir = made;
         Hub watcher, emitter;           // two processes' views of one tree
         watcher.attach(dir);
         emitter.attach(dir);

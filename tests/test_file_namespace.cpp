@@ -9,11 +9,45 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <unistd.h>
 
 using namespace lx;
 using kernel::Realm2;
+
+// Fixtures through std::filesystem, not a shell: `rm -rf`/`mkdir -p`/`ln -s`
+// exist only on POSIX hosts, and this is a PORTABLE test. A failed system()
+// was silent, so on Windows the overlay section ran against directories that
+// were never made and failed far from the cause.
+static void make_dirs(const std::string& p) { std::filesystem::create_directories(p); }
+static void remove_tree(const std::string& p) {
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+}
+static void write_file(const std::string& p, const char* text) {
+    std::FILE* f = std::fopen(p.c_str(), "w");
+    assert(f);
+    std::fputs(text, f);
+    std::fclose(f);
+}
+
+// Does the HOST model have POSIX symlinks? The core's Win32 host has none
+// (host/win_posix.hpp: lstat never reports a link, readlink is EINVAL), so a
+// rootfs symlink is the guest's business there (the meta store), not the
+// host directory's. Those sections are then not-applicable -- reported, not
+// passed silently.
+#if defined(_WIN32)
+static constexpr bool kHostSymlinks = false;
+#else
+static constexpr bool kHostSymlinks = true;
+#endif
+static void make_symlink(const std::string& target, const std::string& link) {
+    std::error_code ec;
+    std::filesystem::remove(link, ec);
+    std::filesystem::create_symlink(target, link, ec);
+    assert(!ec);
+}
 
 static std::string bytes_to_string(const std::vector<std::byte>& b) {
     std::string s(b.size(), '\0');
@@ -119,7 +153,8 @@ int main() {
     // parent is ENOENT, as in a kernel walk), so the rootfs must exist: a
     // private one, not whatever a previous run left in /tmp/lxroot.
     const std::string root = "/tmp/lx-fn-root-" + std::to_string(::getpid());
-    (void)std::system(("mkdir -p " + root + "/etc " + root + "/procX").c_str());
+    make_dirs(root + "/etc");
+    make_dirs(root + "/procX");
     FN f;
     f.mount_host("/", root);
     kernel::ProcessTable procs;
@@ -280,10 +315,11 @@ int main() {
     {
         std::string lower = "/tmp/lx_fns_lower";
         std::string upper = "/tmp/lx_fns_upper";
-        std::system(("rm -rf " + lower + " " + upper +
-                     " && mkdir -p " + lower + "/etc " + upper).c_str());
-        { std::FILE* lf = std::fopen((lower + "/etc/conf").c_str(), "w");
-          std::fputs("pristine\n", lf); std::fclose(lf); }
+        remove_tree(lower);
+        remove_tree(upper);
+        make_dirs(lower + "/etc");
+        make_dirs(upper);
+        write_file(lower + "/etc/conf", "pristine\n");
 
         FN ov;
         ov.mount_host("/", lower, upper);
@@ -317,22 +353,25 @@ int main() {
             char b[32] = {}; std::fread(b, 1, sizeof b - 1, lf); std::fclose(lf);
             assert(std::string(b) == "pristine\n");
         }
-        std::system(("rm -rf " + lower + " " + upper).c_str());
+        remove_tree(lower);
+        remove_tree(upper);
     }
 
     // -- Rootfs symlink re-rooting. A distro is full of ABSOLUTE symlinks
     //    whose targets must resolve INSIDE the rootfs, not the host root.
-    {
+    if (!kHostSymlinks) {
+        std::puts("file_namespace: rootfs symlink re-rooting not applicable (no host symlinks)");
+    } else {
         std::string base = "/tmp/lx_fns_slroot";
-        std::system(("rm -rf " + base +
-                     " && mkdir -p " + base + "/bin " + base + "/usr/bin").c_str());
+        remove_tree(base);
+        make_dirs(base + "/bin");
+        make_dirs(base + "/usr/bin");
         // /bin/real is the actual file; /bin/sh -> /bin/real (absolute, guest);
         // /bin/link2 -> real (relative). And /usr/bin/env -> /bin/real.
-        { std::FILE* rf = std::fopen((base + "/bin/real").c_str(), "w");
-          std::fputs("X\n", rf); std::fclose(rf); }
-        std::system(("ln -sf /bin/real " + base + "/bin/sh").c_str());
-        std::system(("ln -sf real "      + base + "/bin/link2").c_str());
-        std::system(("ln -sf /bin/real " + base + "/usr/bin/env").c_str());
+        write_file(base + "/bin/real", "X\n");
+        make_symlink("/bin/real", base + "/bin/sh");
+        make_symlink("real",      base + "/bin/link2");
+        make_symlink("/bin/real", base + "/usr/bin/env");
 
         FN sf;
         sf.mount_host("/", base);
@@ -355,17 +394,20 @@ int main() {
             auto pc = sf.classify("/bin/sh", /*for_write=*/false, /*follow=*/false);
             assert(pc.host_path == base + "/bin/sh");
         }
-        std::system(("rm -rf " + base).c_str());
+        remove_tree(base);
     }
 
     // -- Cross-mount symlink: a rootfs link into the virtual /proc. --------
     // /etc/mtab -> /proc/self/mounts is the canonical case: following it must
     // land in the VIRTUAL realm (so open injects the synthesized mount table),
     // NOT fabricate a nonexistent <rootfs>/proc/self/mounts host path.
-    {
+    if (!kHostSymlinks) {
+        std::puts("file_namespace: cross-mount symlinks not applicable (no host symlinks)");
+    } else {
         std::string base = "/tmp/lx_fnx_root";
-        std::system(("rm -rf " + base + " && mkdir -p " + base + "/etc").c_str());
-        std::system(("ln -sf ../proc/self/mounts " + base + "/etc/mtab").c_str());
+        remove_tree(base);
+        make_dirs(base + "/etc");
+        make_symlink("../proc/self/mounts", base + "/etc/mtab");
 
         FN xf;
         xf.mount_host("/", base);
@@ -386,7 +428,7 @@ int main() {
         auto lc = xf.classify("/etc/mtab", false, false);
         assert(lc.realm == Realm2::host_backed);
         assert(lc.host_path == base + "/etc/mtab");
-        std::system(("rm -rf " + base).c_str());
+        remove_tree(base);
     }
 
     // The ROOT itself must classify to a usable host path. mount_host used to
@@ -443,6 +485,6 @@ int main() {
               "classification, synthesized /proc, cross-mount symlinks, "
               "root-mount host paths, relative mount paths, and copy-up "
               "overlay correct");
-    (void)std::system(("rm -rf " + root).c_str());
+    remove_tree(root);
     return 0;
 }

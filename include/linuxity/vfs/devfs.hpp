@@ -23,6 +23,8 @@
 // `ls /dev` and getdents see a populated devtmpfs.
 #pragma once
 
+#include "linuxity/host/dirent_type.hpp"
+#include "linuxity/host/win_posix.hpp"   // realpath on Win32
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/vfs/pty_names.hpp"
 
@@ -119,7 +121,7 @@ namespace lx::vfs {
                     while (const dirent* de = ::readdir(d)) {
                         const std::string_view n{de->d_name};
                         if (n.find('/') == std::string_view::npos && hw_node(n))
-                            vf.entries.push_back({std::string{n}, de->d_type == DT_DIR});
+                            vf.entries.push_back({std::string{n}, host::dirent_type_in("/dev", de) == DT_DIR});
                     }
                     ::closedir(d);
                 }

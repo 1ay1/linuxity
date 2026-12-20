@@ -67,6 +67,20 @@ set_target_properties(linuxity_vibe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED
 target_compile_options(linuxity_vibe PRIVATE -w)
 target_link_libraries(linuxity_core INTERFACE linuxity_vibe)
 
+# ---- Win32: the host calls the UCRT lacks (host/win_posix.hpp, entropy) ----
+# Declared in headers, implemented here, so <windows.h> -- and the `near`,
+# `far` and `interface` macros it defines -- never reaches a portable header.
+# Every consumer of the core gets it, as every consumer on a POSIX host gets
+# libc.
+if(WIN32)
+    add_library(linuxity_win_host STATIC
+        src/host/win_posix.cpp
+        src/host/win_entropy.cpp)
+    target_include_directories(linuxity_win_host PUBLIC ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(linuxity_win_host PUBLIC cxx_std_23)
+    target_link_libraries(linuxity_core INTERFACE linuxity_win_host)
+endif()
+
 # ---- The one entry point -------------------------------------------------
 # One linuxity, one main(): src/main.cpp is the command line on every host
 # (flags, usage, verbs), src/cli.cpp the environment verbs on the POSIX ones,

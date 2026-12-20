@@ -14,8 +14,11 @@
 // process monitor walks.
 #pragma once
 
+#include "linuxity/host/dirent_type.hpp"
 #include "linuxity/host/entropy.hpp"
+#include "linuxity/host/stdio.hpp"
 #include "linuxity/host/sysv_table.hpp"
+#include "linuxity/host/win_posix.hpp"
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/kernel/machine.hpp"
 #include "linuxity/kernel/process_table.hpp"
@@ -82,7 +85,7 @@ namespace detail {
 inline std::string fixed_auxv(int h) {
     std::string raw;
 #if !defined(_WIN32)
-    if (std::FILE* f = std::fopen(("/proc/" + std::to_string(h) + "/auxv").c_str(), "re")) {
+    if (std::FILE* f = host::fopen_cloexec(("/proc/" + std::to_string(h) + "/auxv").c_str(), "r")) {
         char buf[1024];
         for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, n);
         std::fclose(f);
@@ -113,7 +116,7 @@ inline std::string fixed_auxv(int h) {
     const std::string ldso = exe;   // the kernel ran the loader
     std::string prog;
     std::uint64_t prog_lo = 0, ld_lo = 0;
-    if (std::FILE* m = std::fopen(("/proc/" + std::to_string(h) + "/maps").c_str(), "re")) {
+    if (std::FILE* m = host::fopen_cloexec(("/proc/" + std::to_string(h) + "/maps").c_str(), "r")) {
         char line[4352];
         while (std::fgets(line, sizeof line, m)) {
             unsigned long lo, hi, off;
@@ -170,7 +173,7 @@ inline std::string fixed_auxv(int h) {
 // The host's own copy of a /proc or /sys file, or "" when it hides it.
 inline std::string host_file(const char* path) {
     std::string out;
-    if (std::FILE* f = std::fopen(path, "re")) {
+    if (std::FILE* f = host::fopen_cloexec(path, "r")) {
         char buf[8192];
         for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) {
             out.append(buf, n);
@@ -353,7 +356,7 @@ inline std::optional<Result<kernel::VirtualFile>> net_view(std::string_view rest
         if (!d) return std::nullopt;
         std::vector<kernel::VirtualDirent> e;
         while (const dirent* de = ::readdir(d))
-            if (de->d_name[0] != '.') e.push_back({de->d_name, de->d_type == DT_DIR});
+            if (de->d_name[0] != '.') e.push_back({de->d_name, host::dirent_type_in(host, de) == DT_DIR});
         ::closedir(d);
         return ok(detail::dir_file(std::move(e)));
     }
@@ -1166,7 +1169,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if (abs != k.path) continue;
                 std::string v;
                 if (k.from_host) {
-                    if (std::FILE* f = std::fopen(k.path, "re")) {
+                    if (std::FILE* f = host::fopen_cloexec(k.path, "r")) {
                         char buf[256];
                         const std::size_t n = std::fread(buf, 1, sizeof buf, f);
                         std::fclose(f);
@@ -1390,7 +1393,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if (auto f = procs.host_fact(self_tid, leaf)) return std::move(*f);
                 if (host <= 0) return out;
                 const std::string path = "/proc/" + std::to_string(host) + "/" + leaf;
-                if (std::FILE* f = std::fopen(path.c_str(), "re")) {
+                if (std::FILE* f = host::fopen_cloexec(path.c_str(), "r")) {
                     char buf[8192];
                     while (std::size_t n = std::fread(buf, 1, sizeof buf, f)) out.append(buf, n);
                     std::fclose(f);

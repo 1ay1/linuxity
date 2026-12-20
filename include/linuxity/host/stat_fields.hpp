@@ -26,6 +26,15 @@ struct StatTimes {
     std::int64_t atime_ns{0}, mtime_ns{0}, ctime_ns{0};
 };
 
+// Does the host's stat carry sub-second timestamps? The Win32 CRT keeps whole
+// seconds, so a cache keyed on an mtime cannot tell two changes within the
+// same second apart there; such a cache must not trust a recent mtime.
+#if defined(_WIN32)
+inline constexpr bool kStatTimesExact = false;
+#else
+inline constexpr bool kStatTimesExact = true;
+#endif
+
 [[nodiscard]] inline StatTimes stat_times(const struct ::stat& st) noexcept {
 #if defined(_WIN32)
     // The CRT keeps whole seconds only.

@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "linuxity/host/win_posix.hpp"   // link on Win32
+
 namespace lx::host {
 
 // The host path `fd` refers to, or "" (unnamed, or the host can't say).

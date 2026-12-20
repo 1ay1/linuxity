@@ -191,6 +191,111 @@ check_include 'abi::wire::(FileType|kPermMask|kFileTypeMask|stat_layout|kStat)' 
 check_include 'abi::wire::(kOCloexec|kONonblock|kMfdCloexec)' 'abi/wire/fd_flags.hpp' 'a wire fd flag'
 check_include 'abi::wire::errno_from_host'    'abi/wire/errno_map.hpp' 'errno_from_host'
 check_include 'abi::wire::(normalize_path|absolutize_path)' 'abi/wire/path.hpp' 'a wire path helper'
+check_include 'abi::wire::kSig[A-Z]'          'abi/wire/signal.hpp' 'a guest signal number'
+check_include 'abi::wire::(kAf|kSock|kIpproto)' 'abi/wire/socket.hpp' 'a guest socket constant'
+check_include 'host::(fopen_cloexec|rename)\(' 'host/stdio.hpp'      'host::fopen_cloexec/rename'
+check_include 'host::is_tcp_stream'           'host/socket_kind.hpp' 'host::is_tcp_stream'
+check_include 'dirent_type(_in)?\('           'host/dirent_type.hpp' 'dirent_type'
+
+# ---- the portable layers must compile on Win32 ---------------------------
+#
+# The Windows build was broken for ~250 commits by code that was correct on
+# Linux and macOS: POSIX calls the UCRT lacks, host signal/socket macros used
+# as guest numbers, glibc's fopen "re", rename's replace semantics, d_type,
+# and a parameter named `near` (which <windows.h> defines away). None of it
+# is visible to a POSIX compiler, so each is a rule here.
+#
+# Portable = everything the core is made of; the per-host backends and the
+# sanctioned host seams are where platform code belongs.
+portable_files() {
+    for f in $(find include/linuxity/abi include/linuxity/kernel include/linuxity/vfs \
+                    include/linuxity/loader include/linuxity/host \
+                    -name '*.hpp' -o -name '*.inc' 2>/dev/null); do
+        case "$f" in
+            include/linuxity/host/win_posix.hpp|include/linuxity/host/posix_host.hpp) continue ;;
+            include/linuxity/host/case_volume.hpp) continue ;;   # macOS-only (hdiutil)
+        esac
+        echo "$f"
+    done
+}
+# Code with // comments stripped, so prose that names a call is not a use.
+code_of() { sed 's,//.*,,' "$1"; }
+# ...and only the lines a Win32 compile SEES: drops #if __linux__/__APPLE__/
+# !defined(_WIN32) regions and the #elif/#else arms of an #if defined(_WIN32).
+# (A condition naming both a POSIX host and _WIN32 is treated as POSIX-only;
+# none exists today.)
+win32_code_of() {
+    code_of "$1" | awk '
+        function live(  i) { for (i = 1; i <= d; i++) if (dead[i]) return 0; return 1 }
+        /^[ \t]*#[ \t]*if/ {
+            d++
+            win[d]  = ($0 ~ /(ifdef[ \t]+|defined[ \t]*\(?[ \t]*)_WIN32/) && ($0 !~ /!|ifndef/)
+            dead[d] = ($0 ~ /__linux__|__APPLE__/) || ($0 ~ /![ \t]*defined[ \t]*\(?[ \t]*_WIN32/) || ($0 ~ /ifndef[ \t]+_WIN32/)
+            next
+        }
+        /^[ \t]*#[ \t]*elif/  { dead[d] = win[d] || ($0 ~ /__linux__|__APPLE__/); next }
+        /^[ \t]*#[ \t]*else/  { dead[d] = win[d]; next }
+        /^[ \t]*#[ \t]*endif/ { if (d > 0) d--; next }
+        live() { print }'
+}
+
+# 11. No <windows.h> in a portable header: it defines `near`, `far` and
+#     `interface` as macros for every file that includes the header after it.
+#     Win32 calls live out of line in src/host/win_*.cpp.
+for f in $(portable_files); do
+    grep -qE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<windows\.h>' "$f" \
+        && note "$f includes <windows.h>; declare the call in the header and implement it in src/host/win_*.cpp"
+done
+
+# 12. A POSIX call the UCRT lacks needs host/win_posix.hpp, included
+#     DIRECTLY -- transitively it works until an include is reordered.
+for f in $(portable_files); do
+    case "$f" in */abi/wire/*) continue ;; esac
+    if win32_code_of "$f" | grep -qE '::(pread|pwrite|fstatat|readlinkat|realpath|kill|fcntl|tcgetsid|ttyname_r|link|symlink|sysconf|lstat|readlink|getuid|geteuid|getgid|getegid|fchmod)\('; then
+        grep -qE '^[[:space:]]*#[[:space:]]*include.*host/win_posix\.hpp' "$f" \
+            || note "$f calls a POSIX function the UCRT lacks without including host/win_posix.hpp"
+    fi
+done
+
+# 13. Guest signal numbers are guest ABI (abi/wire/signal.hpp). A host
+#     <signal.h> macro is a different number on Darwin (SIGCONT 19, not 18)
+#     and absent on Win32.
+for f in $(portable_files); do
+    case "$f" in include/linuxity/host/*) continue ;; esac   # host code means host signals
+    code_of "$f" | grep -qE '\bSIG(HUP|INT|QUIT|KILL|USR1|USR2|PIPE|ALRM|TERM|CHLD|CONT|STOP|TSTP|TTIN|TTOU|URG|WINCH|IO|SYS)\b' \
+        && note "$f uses a host SIG* macro; a guest signal is abi::wire::kSig* (abi/wire/signal.hpp)"
+done
+
+# 14. glibc's fopen "e" (close-on-exec) is EINVAL to the UCRT -- the file
+#     silently never opens. host::fopen_cloexec picks the host's letter.
+for f in $(portable_files); do
+    case "$f" in */host/stdio.hpp) continue ;; esac
+    win32_code_of "$f" | grep -qE 'fopen\([^;]*"[rwa]\+?e"' \
+        && note "$f passes fopen a glibc 'e' mode; use host::fopen_cloexec"
+done
+
+# 15. rename must REPLACE an existing target (POSIX); the UCRT's refuses with
+#     EEXIST, which silently froze every write-temp-then-rename journal.
+for f in $(portable_files); do
+    case "$f" in */host/stdio.hpp) continue ;; esac
+    win32_code_of "$f" | grep -qE '(^|[^:[:alnum:]_])(::|std::)rename\(' \
+        && note "$f calls ::rename/std::rename; use host::rename (host/stdio.hpp)"
+done
+
+# 16. struct dirent's d_type is not portable (MinGW has none): ask
+#     host/dirent_type.hpp, which also resolves DT_UNKNOWN.
+for f in $(portable_files); do
+    case "$f" in */host/dirent_type.hpp) continue ;; esac
+    win32_code_of "$f" | grep -qE '(->|\.)d_type\b' \
+        && note "$f reads d_type directly; use dirent_type()/dirent_type_in() (host/dirent_type.hpp)"
+done
+
+# 17. <windows.h> #defines `near` and `far` to nothing, so an identifier with
+#     either name vanishes on Win32 (host_links_work's `near` parameter did).
+for f in $(portable_files) $(find src -name '*.cpp' -o -name '*.hpp' 2>/dev/null); do
+    code_of "$f" | sed 's,"[^"]*","",g' | grep -qE '(^|[^[:alnum:]_])(near|far)([^[:alnum:]_]|$)' \
+        && note "$f uses the identifier near/far, which <windows.h> defines away"
+done
 
 # ---- conform/ must keep the law host-independent -------------------------
 #

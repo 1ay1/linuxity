@@ -46,6 +46,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "linuxity/host/stat_fields.hpp"
+#include "linuxity/host/stdio.hpp"
+#include "linuxity/host/win_posix.hpp"
+
 namespace lx::kernel::fsnotify {
 
 // The inotify(7) bits, as the guest sees them.
@@ -224,7 +228,7 @@ private:
 // Events of `file` from byte `at` on; advances `at` past whole lines only.
 [[nodiscard]] inline std::vector<Event> read_log(const std::string& file, long long& at) {
     std::vector<Event> out;
-    std::FILE* f = std::fopen(file.c_str(), "re");
+    std::FILE* f = host::fopen_cloexec(file.c_str(), "r");
     if (!f) return out;
     if (std::fseek(f, static_cast<long>(at), SEEK_SET) != 0) { std::fclose(f); return out; }
     char line[8192];
@@ -310,7 +314,7 @@ public:
         if (fd < 0) return;
         (void)!::write(fd, body.data(), body.size());
         ::close(fd);
-        ::rename(tmp.c_str(), dst.c_str());
+        host::rename(tmp.c_str(), dst.c_str());
         registry_[id] = specs;          // our own view is current at once
     }
     void close_instance(const std::string& id) {
@@ -332,12 +336,13 @@ private:
     void refresh_locked() {
         struct ::stat st{};
         if (::stat(dir_.c_str(), &st) != 0) { registry_.clear(); return; }
-#if defined(__APPLE__)
-        const long long m = static_cast<long long>(st.st_mtimespec.tv_sec) * 1'000'000'000 + st.st_mtimespec.tv_nsec;
-#else
-        const long long m = static_cast<long long>(st.st_mtim.tv_sec) * 1'000'000'000 + st.st_mtim.tv_nsec;
-#endif
-        if (m == dir_mtime_) return;
+        const long long m = host::stat_times(st).mtime_ns;
+        // With whole-second host timestamps (Win32), a second publish within
+        // the same second leaves the mtime unchanged: only a directory whose
+        // mtime is safely in the past may be served from the cache.
+        const bool settled = host::kStatTimesExact ||
+                             static_cast<long long>(std::time(nullptr)) - m / 1'000'000'000 >= 2;
+        if (m == dir_mtime_ && settled) return;
         dir_mtime_ = m;
         registry_.clear();
         ::DIR* d = ::opendir(dir_.c_str());
@@ -353,7 +358,7 @@ private:
                 continue;
             }
             std::vector<WatchSpec> specs;
-            if (std::FILE* f = std::fopen((dir_ + "/" + id + ".w").c_str(), "re")) {
+            if (std::FILE* f = host::fopen_cloexec((dir_ + "/" + id + ".w").c_str(), "r")) {
                 char line[8192];
                 while (std::fgets(line, sizeof line, f)) {
                     char* p = line;

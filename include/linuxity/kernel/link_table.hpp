@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "linuxity/host/win_posix.hpp"   // lstat on Win32
+
 namespace lx::kernel {
 
 class LinkTable {

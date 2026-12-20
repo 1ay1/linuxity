@@ -30,6 +30,9 @@
 // so they agree with ncpu and the resource limits.
 #pragma once
 
+#include "linuxity/host/dirent_type.hpp"
+#include "linuxity/host/stdio.hpp"
+#include "linuxity/host/win_posix.hpp"
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/kernel/machine.hpp"
 
@@ -106,7 +109,7 @@ inline long index_after(std::string_view s, std::string_view prefix) {
 struct CoreCache { unsigned l1d_kb, l1i_kb, l1_ways, l2_kb, l2_ways; };
 inline CoreCache core_cache(long cpu) {
     unsigned part = 0;
-    if (std::FILE* f = std::fopen("/proc/cpuinfo", "re")) {
+    if (std::FILE* f = host::fopen_cloexec("/proc/cpuinfo", "r")) {
         char line[256];
         long cur = -1;
         while (std::fgets(line, sizeof line, f)) {
@@ -132,7 +135,7 @@ inline CoreCache core_cache(long cpu) {
 }
 inline std::string read_text(const std::string& p) {
     std::string out;
-    if (std::FILE* f = std::fopen(p.c_str(), "re")) {
+    if (std::FILE* f = host::fopen_cloexec(p.c_str(), "r")) {
         char buf[512];
         for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, n);
         std::fclose(f);
@@ -248,8 +251,9 @@ inline void host_entries(const std::string& p, std::vector<VirtualDirent>& e) {
     while (const dirent* de = ::readdir(d)) {
         const std::string_view n{de->d_name};
         if (n == "." || n == "..") continue;
-        const DType t = de->d_type == DT_DIR ? DType::dir
-                      : de->d_type == DT_LNK ? DType::symlink : DType::regular;
+        const int dt = host::dirent_type_in(p, de);
+        const DType t = dt == DT_DIR ? DType::dir
+                      : dt == DT_LNK ? DType::symlink : DType::regular;
         std::erase_if(e, [&](const VirtualDirent& x) { return x.name == n; });
         e.push_back({std::string{n}, t});
     }
@@ -257,7 +261,7 @@ inline void host_entries(const std::string& p, std::vector<VirtualDirent>& e) {
 }
 
 inline long read_long(const char* p) {
-    std::FILE* f = std::fopen(p, "re");
+    std::FILE* f = host::fopen_cloexec(p, "r");
     if (!f) return -1;
     long v = -1;
     if (std::fscanf(f, "%ld", &v) != 1) v = -1;
@@ -273,7 +277,7 @@ inline double smoothed_load() {
     static clk::time_point last_at{};
     static double ema = 0.0;
     std::lock_guard lk{mu};
-    std::FILE* f = std::fopen("/proc/stat", "re");
+    std::FILE* f = host::fopen_cloexec("/proc/stat", "r");
     if (!f) return ema;
     unsigned long long v[8]{};
     const int n = std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
@@ -405,7 +409,7 @@ make_sysfs(const kernel::MachineSpec& mach) {
         if (abs == "/sys/devices/system/clocksource/clocksource0/current_clocksource" ||
             abs == "/sys/devices/system/clocksource/clocksource0/available_clocksource") {
             std::string h;
-            if (std::FILE* f = std::fopen(std::string{abs}.c_str(), "re")) {
+            if (std::FILE* f = host::fopen_cloexec(std::string{abs}.c_str(), "r")) {
                 char buf[256];
                 if (std::fgets(buf, sizeof buf, f)) h = buf;
                 std::fclose(f);
@@ -555,7 +559,7 @@ make_sysfs(const kernel::MachineSpec& mach) {
                             std::vector<VirtualDirent> e;
                             while (const dirent* de = ::readdir(d))
                                 if (de->d_name[0] != '.')
-                                    e.push_back({de->d_name, de->d_type == DT_DIR});
+                                    e.push_back({de->d_name, host::dirent_type_in(hdir, de) == DT_DIR});
                             ::closedir(d);
                             if (!e.empty()) return ok(dir(std::move(e)));
                         }

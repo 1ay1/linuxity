@@ -68,7 +68,12 @@
 #include "linuxity/host/fd_link.hpp"
 #include "linuxity/host/long_path.hpp"
 #include "linuxity/host/real_netns.hpp"
+#include "linuxity/host/socket_kind.hpp"
+#include "linuxity/host/stdio.hpp"
 #include "linuxity/host/stat_fields.hpp"
+#include "linuxity/host/win_posix.hpp"
+#include "linuxity/abi/wire/signal.hpp"
+#include "linuxity/abi/wire/socket.hpp"
 
 // -- Host portability: lstat ------------------------------------------------
 // The core calls lstat(2) in exactly one place (is_symlink below), to avoid a
@@ -226,7 +231,7 @@ public:
         if (const auto* sp = k_.procs().find(ids().pid); sp && sp->seccomp_strict &&
             sc != Sysno::exit && sc != Sysno::rt_sigreturn &&
             sc != Sysno::read && sc != Sysno::write)
-            return Outcome::raise_at(0, SIGKILL);
+            return Outcome::raise_at(0, wire::kSigKill);
         // a process under a landlock domain linuxity keeps (no host Landlock)
         if (ll_layers_ > 0)
             if (const Errno e = ll_gate(sc, r); e != Errno::ok) return eno(e);
@@ -1335,7 +1340,7 @@ private:
         std::array<std::byte, 16> b{};
         if (!mem_.copy_in(uaddr(addr), {b.data(), 8})) return false;
         const auto u8 = [&](std::size_t i) { return std::to_integer<std::uint8_t>(b[i]); };
-        if (u8(0) != AF_INET || u8(1) != 0 || u8(2) != 0 || u8(3) != 53) return false;
+        if (u8(0) != wire::kAfInet || u8(1) != 0 || u8(2) != 0 || u8(3) != 53) return false;
         for (std::size_t i = 0; i < 4; ++i)
             if (u8(4 + i) != kernel::kDnsGuestAddr[i]) return false;
         (void)mem_.copy_in(uaddr(addr), b);
@@ -1430,7 +1435,7 @@ private:
                 const bool same = me_.uids[0] == t->uids[0] || me_.uids[0] == t->uids[2] ||
                                   me_.uids[1] == t->uids[0] || me_.uids[1] == t->uids[2];
                 // SIGCONT within a session is always allowed
-                const bool cont = signum == SIGCONT && k_.procs().sid_of(g) == k_.procs().sid_of(ids().pid);
+                const bool cont = signum == wire::kSigCont && k_.procs().sid_of(g) == k_.procs().sid_of(ids().pid);
                 if (!same && !cont && !creds::capable(me_, creds::kCapKill)) return eno(Errno::eperm);
             }
         }
@@ -3685,8 +3690,7 @@ private:
         // a network namespace the host couldn't make real is one on paper:
         // its sockets would be on the host's network. Refuse those, so the
         // guest is as cut off as it asked to be.
-        constexpr std::uint64_t kAfInet = 2, kAfInet6 = 10, kAfPacket = 17;
-        if ((r.arg[0] == kAfInet || r.arg[0] == kAfInet6 || r.arg[0] == kAfPacket) &&
+        if ((r.arg[0] == wire::kAfInet || r.arg[0] == wire::kAfInet6 || r.arg[0] == wire::kAfPacket) &&
             k_.procs().net_isolated(ids().pid) && !host::host_can_netns())
             return eno(Errno::eacces);
         if (r.arg[0] == kAfNetlink && r.arg[2] == kNetlinkAudit)
@@ -4937,7 +4941,7 @@ private:
         // The backing itself. Moving it onto an heir replaces the heir's
         // placeholder and removes `name` in one atomic rename.
         if (auto heir = lt.promote(name)) {
-            if (::rename(name.c_str(), heir->c_str()) != 0)
+            if (host::rename(name.c_str(), heir->c_str()) != 0)
                 return eno(static_cast<Errno>(errno));
             return val(0);
         }
@@ -5051,7 +5055,7 @@ private:
                 // `to` holds data other names still share: move it onto one
                 // of them before the rename overwrites it.
                 heir = lt.promote(to);
-                if (heir && ::rename(to.c_str(), heir->c_str()) != 0) {
+                if (heir && host::rename(to.c_str(), heir->c_str()) != 0) {
                     const int e = errno;
                     lt.rename_prefix(*heir, to);
                     lt.add(*heir, to);
@@ -5064,7 +5068,7 @@ private:
         // hosts refuse link(2), the one way into this table).
         int rc = -1;
         if (flags == 0) {
-            rc = ::rename(from.c_str(), to.c_str());
+            rc = host::rename(from.c_str(), to.c_str());
         } else {
 #if defined(__linux__)
             rc = ::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), flags);
@@ -5077,7 +5081,7 @@ private:
             // Put the destination's data back where it was: the rename that
             // was going to replace it did not happen.
             if (heir) {
-                (void)::rename(heir->c_str(), to.c_str());
+                (void)host::rename(heir->c_str(), to.c_str());
                 const int ph = ::open(heir->c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
                 if (ph >= 0) ::close(ph);
                 lt.rename_prefix(*heir, to);
@@ -5754,7 +5758,7 @@ private:
         si.uptime    = static_cast<std::int64_t>(m.uptime_seconds());
         si.loads[0]  = si.loads[1] = si.loads[2] = 0;
         // the host's load, in the kernel's fixed point (1 << SI_LOAD_SHIFT)
-        if (std::FILE* lf = std::fopen("/proc/loadavg", "re")) {
+        if (std::FILE* lf = host::fopen_cloexec("/proc/loadavg", "r")) {
             double l[3]{};
             if (std::fscanf(lf, "%lf %lf %lf", &l[0], &l[1], &l[2]) == 3)
                 for (int i = 0; i < 3; ++i) si.loads[i] = static_cast<std::uint64_t>(l[i] * 65536.0);
@@ -6356,7 +6360,7 @@ private:
                         t->gids[0] != m.gids[0] || t->gids[1] != m.gids[0] || t->gids[2] != m.gids[0])
                         return eno(Errno::eperm);
                     int scope = 1;
-                    if (std::FILE* f = std::fopen("/proc/sys/kernel/yama/ptrace_scope", "re")) {
+                    if (std::FILE* f = host::fopen_cloexec("/proc/sys/kernel/yama/ptrace_scope", "r")) {
                         if (std::fscanf(f, "%d", &scope) != 1) scope = 1;
                         std::fclose(f);
                     }
@@ -7337,7 +7341,7 @@ public:
 
     [[nodiscard]] static unsigned fdinfo_flags(::pid_t pid, const char* fd) {
         const std::string p = "/proc/" + std::to_string(pid) + "/fdinfo/" + fd;
-        std::FILE* f = std::fopen(p.c_str(), "re");
+        std::FILE* f = host::fopen_cloexec(p.c_str(), "r");
         if (!f) return 0;
         char line[128];
         unsigned out = 0;
@@ -7351,7 +7355,7 @@ public:
     [[nodiscard]] std::uint32_t guest_umask() {
         if constexpr (requires { mem_.host_tid(); }) {
             const std::string p = "/proc/" + std::to_string(mem_.host_tid()) + "/status";
-            if (std::FILE* f = std::fopen(p.c_str(), "re")) {
+            if (std::FILE* f = host::fopen_cloexec(p.c_str(), "r")) {
                 char line[128];
                 unsigned m = 022;
                 bool got = false;
@@ -8274,22 +8278,15 @@ public:
                 std::array<std::byte, 4> sa{};
                 if (r.arg[1] == 0 || !mem_.copy_in(uaddr(r.arg[1]), sa)) return Errno::ok;
                 const unsigned fam = std::to_integer<unsigned>(sa[0]) | (std::to_integer<unsigned>(sa[1]) << 8);
-                if (fam != 2 && fam != 10) return Errno::ok;
+                if (fam != wire::kAfInet && fam != wire::kAfInet6) return Errno::ok;
                 const std::uint64_t want = sc == Sysno::bind ? ll::kBindTcp : ll::kConnectTcp;
                 if (!std::any_of(d->begin(), d->end(), [&](const ll::Layer& l) { return l.rules.handled_net & want; }))
                     return Errno::ok;
                 const int hfd = fetch_guest_fd(static_cast<int>(r.arg[0]));
                 if (hfd < 0) return Errno::ok;
-                int type = 0, proto = 0;
-                ::socklen_t tl = sizeof type, pl = sizeof proto;
-                (void)::getsockopt(hfd, SOL_SOCKET, SO_TYPE, &type, &tl);
-#if defined(SO_PROTOCOL)
-                (void)::getsockopt(hfd, SOL_SOCKET, SO_PROTOCOL, &proto, &pl);
-#else
-                (void)pl;   // no SO_PROTOCOL (Darwin): an inet stream socket is TCP
-#endif
+                const bool tcp = host::is_tcp_stream(hfd);
                 ::close(hfd);
-                if (type != SOCK_STREAM || (proto != 0 && proto != 6 /*IPPROTO_TCP*/)) return Errno::ok;
+                if (!tcp) return Errno::ok;
                 const std::uint64_t port = (std::to_integer<unsigned>(sa[2]) << 8) | std::to_integer<unsigned>(sa[3]);
                 return ll::allows_port(d, port, want) ? Errno::ok : Errno::eacces;
             }
@@ -8502,7 +8499,7 @@ public:
         } else {
             char p[64];
             std::snprintf(p, sizeof p, "/proc/%d/fdinfo/%d", mem_.host_tid(), fd);
-            std::FILE* f = std::fopen(p, "re");
+            std::FILE* f = host::fopen_cloexec(p, "r");
             if (f == nullptr) return false;
             char line[128];
             unsigned long long fl = 0;
@@ -8521,14 +8518,15 @@ public:
     // not of the call. Android denies the SELinux `link` permission on
     // /data for every process, so probing per-call would cost two syscalls
     // on every hardlink for an answer that never changes.
-    [[nodiscard]] bool host_links_work(const std::string& near) {
+    // (`probe_path`, not `near`: <windows.h> defines `near` as an empty macro.)
+    [[nodiscard]] bool host_links_work(const std::string& probe_path) {
         // Test hook: behave as a host that refuses link(2) (Android), so the
         // emulation can be exercised by the suite on a host where links work.
         static const bool forced = std::getenv("LINUXITY_FORCE_LINK_EMULATION") != nullptr;
         if (forced) return false;
-        const std::size_t slash = near.find_last_of('/');
+        const std::size_t slash = probe_path.find_last_of('/');
         if (slash == std::string::npos) return false;
-        const std::string dir = near.substr(0, slash);
+        const std::string dir = probe_path.substr(0, slash);
         // Keyed by the DIRECTORY's filesystem, not cached once globally.
         // One answer for the whole run was wrong: the probe ran first on a
         // path where links work and the result was then reused for

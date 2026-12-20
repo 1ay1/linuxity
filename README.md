@@ -96,7 +96,7 @@ JIT-backed kernel — with no virtual dispatch in the hot path.
 - `include/linuxity/abi/`    — `result.hpp`, `types.hpp`, `syscall.hpp`
 - `include/linuxity/kernel/` — `subsystem.hpp` (concepts), `authority.hpp` (the host-authority boundary), `file_namespace.hpp` (mount table + cwd + fd table + realm classifier), `kernel.hpp`
 - `include/linuxity/vfs/`    — `inode.hpp` (FileSystem concept), `tmpfs.hpp` (in-memory backend), `hostfs.hpp` (on-disk rootfs backend), `procfs.hpp` (synthesized /proc), `vfs.hpp` (mount table + path resolution)
-- `include/linuxity/host/`   — `host.hpp` (the concept), `posix_host.hpp` (Linux/Darwin backend), `win_posix.hpp` (the POSIX corners the Win32 CRT lacks)
+- `include/linuxity/host/`   — `host.hpp` (the concept), `posix_host.hpp` (Linux/Darwin backend), `win_posix.hpp` (the POSIX corners the Win32 CRT lacks, implemented in `src/host/win_posix.cpp`), `stdio.hpp` (`fopen_cloexec`, POSIX `rename`)
 - `include/linuxity/runtime/` — `trap.hpp` (the backend-agnostic loop), `ptrace_trap.hpp` (Linux), `hvf_*.hpp` (macOS/arm64), `whp_*.hpp` (Windows/x86-64)
 - `src/main.cpp`             — the one entry point: flags, usage, verbs, on every host
 - `src/cli.cpp`              — the environment verbs (new, list, shell, ...)
@@ -219,7 +219,21 @@ checked something it could not ask.
 
 ### Windows
 
-Builds with MSYS2/UCRT64 or MSVC. The Windows backend intercepts guest
+Builds with MSYS2/UCRT64 (GCC), the toolchain CI uses. MSVC cannot build
+the portable core, which uses `<dirent.h>`/`<unistd.h>`:
+
+```bat
+C:\msys64\usr\bin\pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+set PATH=C:\msys64\ucrt64\bin;%PATH%
+cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
+```
+
+The core is written against POSIX; on Windows the calls the UCRT lacks come
+from `host/win_posix.hpp` (each documented EXACT, HONEST or NO-OP), and
+`tools/check_layout.sh` -- run by ctest on Linux and macOS -- fails a change
+that would break the Win32 build before it reaches a Windows machine.
+
+The Windows backend intercepts guest
 syscalls by clearing `IA32_EFER.SCE` — which makes `syscall` raise `#UD` —
 and routing that vector to the host through WHP's `ExceptionExitBitmap`, so
 the guest runs entirely at CPL 3 with **no guest kernel and no ring-0 code**.

@@ -15,7 +15,7 @@ endif()
 set(LX_PORTABLE_TESTS
     core authority vfs interp file_namespace sysfs_proctree
     resources address_space sysno conformance outcome wire fd_slots
-    conform_law conform_hosts conform_coverage resolver landlock creds fsnotify)
+    conform_law conform_hosts conform_coverage resolver landlock fsnotify host_posix)
 
 # The syscall-cost benchmark. NOT a ctest: it measures, it does not assert,
 # and a timing threshold in CI is a flake generator. Build it and run it by
@@ -51,7 +51,7 @@ endif()
 # Win32 CRT has no <sys/mman.h>. Keeping them out of LX_PORTABLE_TESTS is
 # what lets the portable set be a real cross-host contract rather than one
 # that quietly means "POSIX".
-set(LX_POSIX_HOST_TESTS hostfs loader hostcalls cpu_truth env_config)
+set(LX_POSIX_HOST_TESTS hostfs loader hostcalls cpu_truth env_config creds)
 
 # Live tests: run real guest ELF binaries through a trap backend. Today the
 # only complete backend is ptrace (Linux), so they are Linux-only until the
@@ -176,9 +176,24 @@ endif()
 # headers free of backend deps, shared/ free of platform APIs, every backend
 # asserting the contract). A shell check rather than a C++ test because it is
 # a statement about the FILE TREE, which no translation unit can observe.
+#
+# On Windows it runs too when a POSIX userland is installed (MSYS2, which is
+# also the only toolchain that builds the core): the Win32-portability rules
+# in it exist BECAUSE that build broke unseen, so the one host that can
+# break them should run them. The userland's bin dir goes first on PATH so
+# the script's find/sed/awk are POSIX ones, not find.exe.
 if(NOT WIN32)
     add_test(NAME runtime_layout
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_layout.sh)
+else()
+    find_program(LX_POSIX_SH NAMES sh HINTS C:/msys64/usr/bin)
+    if(LX_POSIX_SH)
+        cmake_path(GET LX_POSIX_SH PARENT_PATH lx_posix_bin)
+        add_test(NAME runtime_layout
+                 COMMAND ${LX_POSIX_SH} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_layout.sh)
+        set_tests_properties(runtime_layout PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${lx_posix_bin}")
+    endif()
 endif()
 
 # Every syscall the dispatcher HANDLES must actually be TRAPPED by the seccomp

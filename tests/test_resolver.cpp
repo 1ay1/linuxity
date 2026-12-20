@@ -15,6 +15,7 @@
 //     `pacman-key --init` died.
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/kernel/socket_ns.hpp"
+#include "linuxity/host/tmpdir.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,8 +38,8 @@ void check(bool ok, const char* what) {
 
 // Write a resolv.conf and hand back its path.
 std::string temp_resolv(const char* body) {
-    std::string path = "/tmp/lx-test-resolv-" + std::to_string(::getpid()) +
-                       "-" + std::to_string(std::rand()) + ".conf";
+    std::string path = lx::host::tmp_path("lx-test-resolv-" + std::to_string(::getpid()) +
+                                          "-" + std::to_string(std::rand()) + ".conf");
     if (std::FILE* f = std::fopen(path.c_str(), "w")) {
         std::fputs(body, f);
         std::fclose(f);

@@ -10,7 +10,7 @@
 #include <string>
 
 #if defined(_WIN32)
-#include <windows.h>
+#include <cstdlib>   // _get_pgmptr
 #elif defined(__APPLE__)
 #include <climits>
 #include <cstdint>
@@ -35,9 +35,10 @@ namespace lx::host {
 
 [[nodiscard]] inline std::string self_exe() {
 #if defined(_WIN32)
-    char buf[MAX_PATH];
-    const DWORD n = ::GetModuleFileNameA(nullptr, buf, sizeof buf);
-    return n > 0 && n < sizeof buf ? std::string(buf, n) : std::string{"linuxity.exe"};
+    // The CRT's copy of GetModuleFileName(NULL), taken at startup -- the
+    // same answer without pulling <windows.h> into a portable header.
+    char* p = nullptr;
+    return ::_get_pgmptr(&p) == 0 && p && *p ? std::string{p} : std::string{"linuxity.exe"};
 #elif defined(__APPLE__)
     char buf[PATH_MAX];
     std::uint32_t n = sizeof buf;
