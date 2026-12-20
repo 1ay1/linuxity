@@ -433,6 +433,23 @@ int main(int argc, char** argv) {
     // a flag or a path starts the engine on its own (linuxity --root DIR PROG,
     // linuxity /bin/sh); a plain word is a verb. Verbs never contain '/'.
     if (!sub.empty() && sub[0] != '-' && sub.find('/') == std::string_view::npos) return lx_cli_main(argc, argv);
+#else
+    // The environment verbs (cli.cpp) need the instance supervisor and its
+    // control socket, which the Windows backend doesn't have yet. A verb used
+    // to fall through to the engine and fail with "give one with --root",
+    // which reads as if `linuxity ls` were a typo. Say what is true instead.
+    if (argc >= 2) {
+        const std::string_view sub = argv[1];
+        if (sub == "lx" || lx::cli::find_verb(sub) || !lx::cli::moved_verb(sub).empty()) {
+            std::fprintf(stderr,
+                "linuxity: `%s` manages environments, which Windows doesn't have yet.\n"
+                "  Run a program from an extracted rootfs instead:\n"
+                "    linuxity --root C:\\path\\to\\rootfs /bin/bash\n"
+                "  Engine flags: linuxity --help\n",
+                argv[1]);
+            return 2;
+        }
+    }
 #endif
     // anything else: run one program, as linuxity always has
     Options o;
