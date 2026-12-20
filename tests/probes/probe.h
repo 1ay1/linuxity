@@ -29,6 +29,93 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+// Syscall numbers newer than the build machine's headers.
+//
+// A probe's trace SHAPE must not depend on how old the C library on the
+// build machine is. `#ifdef SYS_getxattrat` did exactly that: CI's Ubuntu
+// glibc predates the xattr *at calls, so the probe compiled the not-
+// applicable branch, emitted `setxattrat = 2`, and conform_replay failed
+// against a golden recorded where the headers were newer -- linuxity was
+// never asked. Whether the KERNEL has a call is a runtime answer (ENOSYS),
+// and that is what the trace should record.
+//
+// Every call from 424 on has the same number on every architecture that uses
+// the unified table (all of them but alpha, ia64 and mips, which offset it),
+// so one list serves x86-64 and aarch64 alike. `#ifdef SYS_x` stays
+// meaningful for the calls that are really per-ARCH (fork, mknod, utime:
+// aarch64 never had them).
+#if !defined(__alpha__) && !defined(__ia64__) && !defined(__mips__)
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+#ifndef SYS_fsopen
+#define SYS_fsopen 430
+#endif
+#ifndef SYS_fsconfig
+#define SYS_fsconfig 431
+#endif
+#ifndef SYS_fsmount
+#define SYS_fsmount 432
+#endif
+#ifndef SYS_fspick
+#define SYS_fspick 433
+#endif
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
+#ifndef SYS_landlock_add_rule
+#define SYS_landlock_add_rule 445
+#endif
+#ifndef SYS_landlock_restrict_self
+#define SYS_landlock_restrict_self 446
+#endif
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
+#ifndef SYS_statmount
+#define SYS_statmount 457
+#endif
+#ifndef SYS_listmount
+#define SYS_listmount 458
+#endif
+#ifndef SYS_setxattrat
+#define SYS_setxattrat 463
+#endif
+#ifndef SYS_getxattrat
+#define SYS_getxattrat 464
+#endif
+#ifndef SYS_listxattrat
+#define SYS_listxattrat 465
+#endif
+#ifndef SYS_removexattrat
+#define SYS_removexattrat 466
+#endif
+#ifndef SYS_open_tree_attr
+#define SYS_open_tree_attr 467
+#endif
+#ifndef SYS_file_getattr
+#define SYS_file_getattr 468
+#endif
+#ifndef SYS_file_setattr
+#define SYS_file_setattr 469
+#endif
+#ifndef SYS_listns
+#define SYS_listns 470
+#endif
+#endif
+
 // errno -> the name the trace format uses. Must agree with the renderer in
 // conform/report.hpp; the round-trip test is what keeps them honest.
 static const char* lx_errno_name(int e) {

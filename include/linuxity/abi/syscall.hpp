@@ -3758,10 +3758,12 @@ private:
         // rather than forward a doomed host call. Accept the write vacuously
         // instead of forwarding a setxattr that can only fail; this silences
         // the extraction warning. (get/list on these still fall through and
-        // read whatever the host actually stored.) name = arg1 for both
-        // setxattr(path,name,...) and removexattr(path,name).
+        // read whatever the host actually stored.) The name is arg1 for
+        // setxattr(path,name,...) and removexattr(path,name), but arg3 for
+        // the *at forms, whose arg1 is the PATH -- reading arg1 there tested
+        // the file name against "security." instead of the attribute.
         if (for_write) {
-            std::string name = read_string(uaddr(r.arg[1]));
+            std::string name = read_string(uaddr(r.arg[at ? 3 : 1]));
             if (name.rfind("security.", 0) == 0 ||
                 name.rfind("system.",   0) == 0 ||
                 name.rfind("trusted.",  0) == 0)

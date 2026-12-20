@@ -43,3 +43,6 @@ kill = -ESRCH | an emptied group is ESRCH
 wait4 = 1 | wait4(-pgid) reaps a member of that process group
 wait4 = -ECHILD | wait4 on a pid that is not our child is ECHILD
 wait4 = -ECHILD | wait4 with no children left is ECHILD
+seccomp = 1 | seccomp(SET_MODE_STRICT) succeeds
+seccomp = 1 | strict mode lets write through, then SIGKILLs the first other call
+seccomp = -EINVAL | strict mode takes no flags: EINVAL

@@ -440,5 +440,42 @@ int main(void) {
         lx_emit("wait4", LX_SYS4(SYS_wait4, -1, &st, 0, 0),
                 "wait4 with no children left is ECHILD");
     }
+
+    // -- seccomp strict mode -------------------------------------------------
+    // SECCOMP_SET_MODE_STRICT is irreversible, so it happens in a child, and
+    // the child reports through a pipe -- write is one of the four calls
+    // strict mode still allows (read, write, exit, sigreturn). linuxity
+    // answers this seccomp itself and enforces strict mode on the calls it
+    // answers, so what is pinned is: it succeeds, write still works, and the
+    // first other syscall is SIGKILL -- not ENOSYS, not a quiet success.
+    {
+        int p[2] = {-1, -1};
+        const long pr = LX_SYS2(SYS_pipe2, p, 0);
+        const long c = pr == 0 ? do_fork() : -1;
+        if (c == 0) {
+            LX_SYS1(SYS_close, p[0]);
+            char b = LX_SYS3(SYS_seccomp, 0 /* SET_MODE_STRICT */, 0, 0) == 0 ? 'y' : 'n';
+            LX_SYS3(SYS_write, p[1], &b, 1);
+            LX_SYS0(SYS_getppid);            // not allowed: SIGKILL here
+            b = 'x';
+            LX_SYS3(SYS_write, p[1], &b, 1); // never reached
+            LX_SYS1(SYS_exit, 0);            // exit, not exit_group: strict allows only exit
+        }
+        if (pr == 0) LX_SYS1(SYS_close, p[1]);
+        int st = 0;
+        const long w = c > 0 ? reap(c, &st) : -1;
+        char got[2] = {0, 0};
+        long n = 0;
+        if (pr == 0) {
+            for (long r; n < 2 && (r = LX_SYS3(SYS_read, p[0], got + n, 2 - n)) > 0;) n += r;
+            LX_SYS1(SYS_close, p[0]);
+        }
+        lx_emit("seccomp", LX_CHECK(c > 0 && n >= 1, got[0] == 'y'),
+                "seccomp(SET_MODE_STRICT) succeeds");
+        lx_emit("seccomp", LX_CHECK(c > 0 && w == c, killed_by(st) == 9 && n == 1),
+                "strict mode lets write through, then SIGKILLs the first other call");
+        lx_emit("seccomp", LX_SYS3(SYS_seccomp, 0, 1, 0),
+                "strict mode takes no flags: EINVAL");
+    }
     return 0;
 }

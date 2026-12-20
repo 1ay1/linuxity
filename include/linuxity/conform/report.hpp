@@ -447,6 +447,7 @@ inline std::string Scenario::key() const {
                     .exercising(abi::Sysno::execve)
                     .exercising(abi::Sysno::execveat)
                     .exercising(abi::Sysno::exit_group)
+                    .exercising(abi::Sysno::seccomp)
                     .exercising(abi::Sysno::wait4)
                     .exercising(abi::Sysno::setsid)
                     .exercising(abi::Sysno::set_tid_address)
