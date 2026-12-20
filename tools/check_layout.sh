@@ -297,6 +297,35 @@ for f in $(portable_files) $(find src -name '*.cpp' -o -name '*.hpp' 2>/dev/null
         && note "$f uses the identifier near/far, which <windows.h> defines away"
 done
 
+# 18. pipe2(2) does not exist on Darwin. Code that also builds for macOS
+#     (the core, env/, the CLI) gets close-on-exec pipes from
+#     host::pipe_cloexec; only Linux-only code may call ::pipe2. The macOS
+#     build was red for every commit after the image importer used it.
+#     A region under `#if ... __linux__` is Linux-only and exempt.
+nonlinux_code_of() {
+    code_of "$1" | awk '
+        function live(  i) { for (i = 1; i <= d; i++) if (dead[i]) return 0; return 1 }
+        /^[ \t]*#[ \t]*if/ {
+            d++
+            lin[d]  = ($0 ~ /__linux__/) && ($0 !~ /!/)
+            dead[d] = lin[d]
+            next
+        }
+        /^[ \t]*#[ \t]*elif/  { dead[d] = lin[d] = ($0 ~ /__linux__/) && ($0 !~ /!/); next }
+        /^[ \t]*#[ \t]*else/  { dead[d] = 0; next }
+        /^[ \t]*#[ \t]*endif/ { if (d > 0) d--; next }
+        live() { print }'
+}
+for f in $(portable_files) include/linuxity/env/*.hpp \
+         $(find src -maxdepth 1 \( -name '*.cpp' -o -name '*.hpp' \) 2>/dev/null); do
+    case "$f" in
+        */host/pipe.hpp) continue ;;                          # the seam itself
+        src/run_linux.cpp|src/supervisor.hpp) continue ;;     # Linux-only TUs
+    esac
+    nonlinux_code_of "$f" | grep -qE '(^|[^[:alnum:]_])pipe2[[:space:]]*\(' \
+        && note "$f calls pipe2 outside a __linux__ region; use host::pipe_cloexec (host/pipe.hpp)"
+done
+
 # ---- conform/ must keep the law host-independent -------------------------
 #
 # The conformance LAW (what agreement means), the trace format, both oracles

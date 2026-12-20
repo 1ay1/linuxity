@@ -19,6 +19,7 @@
 #include "linuxity/env/passwd.hpp"
 #include "linuxity/env/store.hpp"
 #include "linuxity/env/vibe_edit.hpp"
+#include "linuxity/host/pipe.hpp"
 #include "linuxity/host/self_exe.hpp"
 #include "linuxity/kernel/meta_store.hpp"
 
@@ -975,7 +976,7 @@ int cmd_users(const Store& s, const std::string& name, bool json) {
 // Run a host command and capture stdout (for curl/wget). -1 if it couldn't run.
 int capture(const std::vector<std::string>& argv, std::string& out) {
     int p[2];
-    if (::pipe2(p, O_CLOEXEC) != 0) return -1;
+    if (lx::host::pipe_cloexec(p) != 0) return -1;
     const ::pid_t pid = ::fork();
     if (pid == 0) {
         ::dup2(p[1], 1);

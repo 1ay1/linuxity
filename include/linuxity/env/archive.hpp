@@ -24,6 +24,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "linuxity/host/pipe.hpp"
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -89,7 +91,7 @@ public:
             return false;
         }
         int p[2];
-        if (::pipe2(p, O_CLOEXEC) != 0) { why = std::strerror(errno); return false; }
+        if (host::pipe_cloexec(p) != 0) { why = std::strerror(errno); return false; }
         pid_ = ::fork();
         if (pid_ == 0) {
             ::dup2(p[1], 1);

@@ -116,8 +116,12 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     # It's embedded in linuxity (one file to ship); an instance writes it out
     # and puts it on the guest's PATH as xdg-open, wl-copy, notify-send.
     add_executable(linuxity-bridge src/guest/linuxity-bridge.c)
-    target_link_options(linuxity-bridge PRIVATE -static)
-    target_compile_options(linuxity-bridge PRIVATE -O2 -w)
+    # A GUEST binary: the host's LX_SANITIZE must not reach it. ASan cannot
+    # link -static at all (the sanitizers job died here), and its runtime
+    # would be the wrong thing inside a guest anyway. Same as the in-guest
+    # blob below.
+    target_compile_options(linuxity-bridge PRIVATE -O2 -w -fno-sanitize=all)
+    target_link_options(linuxity-bridge PRIVATE -static -fno-sanitize=all)
     set_target_properties(linuxity-bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
     enable_language(ASM)
     set(LX_BRIDGE_BIN ${CMAKE_BINARY_DIR}/linuxity-bridge)
