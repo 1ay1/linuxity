@@ -208,6 +208,25 @@ public:
     GuestMemView(const GuestRam& ram, const Mmu& mmu) noexcept
         : ram_{ram}, mmu_{mmu} {}
 
+    // A KERNEL's copy to or from user memory is not a page-table lookup: a
+    // page the process was promised but has not touched yet (lazy anonymous
+    // mmap, a grown brk) is faulted in on the spot, and only an address with
+    // no mapping behind it is EFAULT. Without this, read(fd, malloc(128K), n)
+    // failed "Bad address" whenever the buffer's pages were fresh -- which
+    // is every first read into a new buffer: `cat` and `grep` on any Arch
+    // file died while `head` (a small stack buffer) worked.
+    //
+    // `fill` is the soft-fault path (WhpMm::handle_fault), the SAME arbiter
+    // the #PF exit uses, so the syscall layer cannot invent memory the guest
+    // could not have reached by touching it.
+    using Fill = bool (*)(void* ctx, std::uint64_t gva);
+    [[nodiscard]] GuestMemView with_fill(Fill fill, void* ctx) const noexcept {
+        GuestMemView v = *this;
+        v.fill_ = fill;
+        v.fill_ctx_ = ctx;
+        return v;
+    }
+
     [[nodiscard]] bool valid() const noexcept { return ram_.valid(); }
     [[nodiscard]] const GuestRam& ram() const noexcept { return ram_; }
     [[nodiscard]] const Mmu& mmu() const noexcept { return mmu_; }
@@ -217,7 +236,7 @@ public:
     // empty span on a straddle; callers that must handle long buffers use
     // copy_in/copy_out, which stitch page by page.
     [[nodiscard]] std::span<std::byte> at(std::uint64_t gva, std::size_t n) const noexcept {
-        auto w = mmu_.translate(gva);
+        auto w = walk(gva);
         if (!w || n > w.to_page_end) return {};
         return ram_.at(w.gpa, n);
     }
@@ -228,7 +247,7 @@ public:
     [[nodiscard]] std::size_t copy_in(std::uint64_t gva, std::span<std::byte> dst) const noexcept {
         std::size_t done = 0;
         while (done < dst.size()) {
-            auto w = mmu_.translate(gva + done);
+            auto w = walk(gva + done);
             if (!w) break;
             const std::size_t chunk =
                 std::min<std::uint64_t>(dst.size() - done, w.to_page_end);
@@ -246,7 +265,7 @@ public:
     [[nodiscard]] std::size_t copy_out(std::uint64_t gva, std::span<const std::byte> src) const noexcept {
         std::size_t done = 0;
         while (done < src.size()) {
-            auto w = mmu_.translate(gva + done);
+            auto w = walk(gva + done);
             if (!w || !w.writable) break;
             const std::size_t chunk =
                 std::min<std::uint64_t>(src.size() - done, w.to_page_end);
@@ -266,7 +285,7 @@ public:
         std::string out;
         out.reserve(64);
         while (out.size() < limit) {
-            auto w = mmu_.translate(gva + out.size());
+            auto w = walk(gva + out.size());
             if (!w) break;
             const std::size_t chunk =
                 std::min<std::uint64_t>(limit - out.size(), w.to_page_end);
@@ -298,8 +317,18 @@ public:
     }
 
 private:
+    // translate(), faulting the page in once if it is promised but absent.
+    [[nodiscard]] Walk walk(std::uint64_t gva) const noexcept {
+        Walk w = mmu_.translate(gva);
+        if (!w && fill_ != nullptr && fill_(fill_ctx_, gva))
+            w = mmu_.translate(gva);
+        return w;
+    }
+
     GuestRam ram_{};
     Mmu mmu_{};
+    Fill fill_{nullptr};
+    void* fill_ctx_{nullptr};
 };
 
 // A guest iovec, as the Linux ABI lays it out.

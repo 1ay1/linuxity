@@ -133,11 +133,23 @@ public:
         return out;
     }
 
+    // Guest memory as the syscall layer must see it: a promised-but-untouched
+    // page is faulted in, as a kernel's copy_to_user does (see
+    // GuestMemView::with_fill). Every transfer here goes through this, never
+    // vm_.mem() directly.
+    [[nodiscard]] GuestMemView guest() noexcept {
+        return vm_.mem().with_fill(
+            [](void* mm, std::uint64_t gva) {
+                return static_cast<WhpMm*>(mm)->handle_fault(gva);
+            },
+            &mm_);
+    }
+
     // Service one trapped syscall.
     [[nodiscard]] SysResult service(const TrapFrame& f) {
         const std::uint64_t nr = f.regs.nr;
         const auto& a = f.regs.arg;
-        auto mem = vm_.mem();
+        auto mem = guest();
 
         switch (nr) {
             // -- process lifetime -----------------------------------------
@@ -670,7 +682,7 @@ private:
         bhfi.nFileSizeLow = fad.nFileSizeLow;
         bhfi.nNumberOfLinks = 1;
         auto st = win32::stat_from_win(bhfi);
-        return vm_.mem().put(outp, st) ? 0 : -win32::LFAULT;
+        return guest().put(outp, st) ? 0 : -win32::LFAULT;
     }
 
     // getdents64: enumerate once into the cursor, then stream entries out via
@@ -723,7 +735,7 @@ private:
             dc->loaded = true;
         }
 
-        auto mem = vm_.mem();
+        auto mem = guest();
         std::uint64_t off = 0;
         while (dc->pos < dc->entries.size()) {
             const DirEntry& e = dc->entries[dc->pos];
@@ -757,7 +769,7 @@ private:
         set(u.s[3], "#1 linuxity portable Linux ABI");
         set(u.s[4], "x86_64");
         set(u.s[5], "(none)");
-        return vm_.mem().put(outp, u) ? 0 : -win32::LFAULT;
+        return guest().put(outp, u) ? 0 : -win32::LFAULT;
     }
 
     // Absolutize a guest path against this process's cwd, then normalize it.
