@@ -106,12 +106,14 @@ public:
                     exited_ = true;
                     return ok(false);
                 case WhpStop::canceled:
-                    // A sibling thread kicked us to deliver a signal. The
-                    // caller's signal machinery runs between next() calls, so
-                    // simply loop: either a handler was pushed (and the guest
-                    // resumes in it) or the process is exiting.
-                    if (kicked_.exchange(false)) continue;
-                    continue;
+                    // Another thread kicked us: a signal is pending. Hand
+                    // control back so the task layer can act on it at this
+                    // instruction boundary, as a kernel does on return to
+                    // user mode. Looping here instead made kill() unable
+                    // to stop a guest that never makes a syscall.
+                    kicked_.store(false);
+                    stop_ = WhpStop::canceled;
+                    return err<bool>(Errno::eintr);
                 case WhpStop::illegal:
                     stop_ = WhpStop::illegal;
                     return err<bool>(Errno::eintr);
@@ -138,6 +140,21 @@ public:
         have_regs_ = false;
         return ok();
     }
+
+    // Re-execute the trapped syscall instead of completing it: rax back to
+    // the syscall number, rip left ON the `syscall`. How an interrupted call
+    // restarts after a SA_RESTART handler (the kernel's -ERESTARTSYS).
+    [[nodiscard]] Status restart() {
+        if (!have_regs_) return err(Errno::einval);
+        if (!cpu_.write_ret(regs_)) return err(Errno::eio);
+        have_regs_ = false;
+        return ok();
+    }
+
+    // The trapped syscall was consumed without a return value to write
+    // (rt_sigreturn reloaded every register; a successful execve replaced
+    // the vCPU).
+    void consume() noexcept { have_regs_ = false; }
 
     // -- SyscallTrap: forward --------------------------------------------
     // On this backend there is no host kernel to forward to, so a "forward"

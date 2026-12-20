@@ -23,6 +23,8 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "linuxity/abi/wire/termios.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -62,22 +64,11 @@ enum Req : std::uint64_t {
 }
 
 // struct termios as the Linux kernel ABI defines it (NOT glibc's, which adds
-// speed fields the kernel never sees).
-struct LinuxTermios {
-    std::uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
-    std::uint8_t c_line;
-    std::uint8_t c_cc[19];
-};
-static_assert(sizeof(LinuxTermios) == 36);
-
-struct LinuxWinsize { std::uint16_t row, col, xpixel, ypixel; };
-
+// speed fields the kernel never sees). Declared once, in abi/wire/termios.hpp.
+using LinuxTermios = abi::wire::Termios;
+using LinuxWinsize = abi::wire::Winsize;
 // struct termios2: termios + c_ispeed/c_ospeed (Linux's BOTHER interface).
-struct LinuxTermios2 {
-    LinuxTermios base;
-    std::uint32_t c_ispeed, c_ospeed;
-};
-static_assert(sizeof(LinuxTermios2) == 44);
+using LinuxTermios2 = abi::wire::Termios2;
 
 // A flag translation table: (linux bit, darwin bit) pairs for one flag word.
 // The arrays below ARE the specification; to_darwin/from_linux just walk

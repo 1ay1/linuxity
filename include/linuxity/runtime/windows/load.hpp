@@ -1,42 +1,37 @@
 // linuxity/runtime/windows/load.hpp
 //
-// Load a Linux x86-64 ELF into guest RAM and build its startup stack.
+// Load a Linux x86-64 ELF into a guest address space and build its stack.
 //
 // The portable loader (loader/loader.hpp) writes through mm::AddressSpace<H>,
-// which allocates host memory per region. This backend instead owns ONE flat
-// guest-physical RAM region, so segments are written straight to their
-// p_vaddr inside it. Same ELF validation, different destination -- the same
-// split hvf_load.hpp makes on Darwin.
+// which allocates host memory per region. This backend owns the guest's
+// address space through WhpMm, so a segment is mapped the way the guest's own
+// mmap would map it -- frames from the allocator, PTEs with the ELF's
+// permissions -- and filled through the same faulting view the syscall layer
+// copies through. One path for "put bytes in guest memory", not two.
 //
 // WHAT DIFFERS FROM THE ARM64 (HVF) LOADER, and why each matters:
 //
-//   PAGE TABLES. On arm64 we hand the guest a flat space and VA == GPA needs
-//   no tables. x86-64 long mode REQUIRES paging, so every segment must also
-//   be ENTERED into the page tables with its real permissions. That is the
-//   one genuinely new step here, and skipping it means the guest faults on
-//   its own entry point.
+//   PAGE TABLES. x86-64 long mode REQUIRES paging, so every segment is
+//   ENTERED into the page tables with its real permissions.
 //
-//   W^X. Because we map per-segment at 4KiB granularity, a PT_LOAD without
-//   PF_W gets a read-only mapping and one without PF_X gets NX. The arm64
-//   loader could rely on a blanket RWX window; doing that here would let a
-//   guest bug silently write its own text.
+//   W^X. Segments are mapped writable only while being filled, then dropped
+//   to the ELF's own protection with the guest's mprotect path, so a PT_LOAD
+//   without PF_W is read-only and one without PF_X is NX.
 //
-//   NO I-CACHE FLUSH. hvf_load calls sys_icache_invalidate because arm64
-//   has separate I/D caches with no coherency guarantee, so code written
-//   through the data mapping may not be fetched. x86-64's instruction cache
-//   is coherent with stores, so there is deliberately no publish_code step --
-//   its absence is correct, not an omission.
+//   NO I-CACHE FLUSH. x86-64's instruction cache is coherent with stores.
 //
-//   AT_PLATFORM / AT_HWCAP. "x86_64", and HWCAP is not the bitmask arm64
-//   uses -- on x86-64 glibc's ifunc resolvers read CPUID, not AT_HWCAP, so
-//   reporting 0 is both honest and harmless.
+//   AT_PLATFORM / AT_HWCAP. "x86_64", and HWCAP 0: glibc's ifunc resolvers
+//   read CPUID on x86-64, not AT_HWCAP.
 #pragma once
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 
 #include "linuxity/abi/result.hpp"
+#include "linuxity/abi/wire/mmap.hpp"
 #include "linuxity/loader/elf.hpp"
+#include "linuxity/runtime/windows/mm.hpp"
 #include "linuxity/runtime/windows/vm.hpp"
+#include "linuxity/runtime/windows/win32.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -45,59 +40,28 @@
 
 namespace lx::runtime {
 
-// Where things live in the guest's flat space.
+// Where things live in the guest's VIRTUAL address space -- Linux's own
+// x86-64 layout with randomization off, so a guest sees the addresses it
+// would see under `setarch -R`: the PIE at ELF_ET_DYN_BASE, the stack just
+// under the top of the lower half, the mmap arena growing down from beneath
+// the stack gap, ld.so placed by that arena like any other mapping.
 //
-// Because this backend identity-maps (GVA == GPA), every address here must
-// lie inside actual guest RAM -- unlike a real kernel, we cannot put the PIE
-// at 0x5555_5555_0000 and the stack at 0x7fff_ffff_f000 and let paging sort
-// it out. So the bases are DERIVED from the RAM size rather than hardcoded:
-// a fixed 256MiB pie_base silently made every PIE unloadable on a machine
-// configured with less RAM than that, which is every default except the
-// 2GiB one -- and since all modern distro binaries are PIEs, that would have
-// meant "nothing runs" on a small guest.
+// Guest RAM is only the physical POOL these are backed from. The layout used
+// to be carved out of RAM itself (the loader identity-mapped), which made
+// every address depend on the RAM size and ld.so's placement eat the pool.
 struct WhpLayout {
-    static constexpr std::uint64_t stack_guard = 0x10000;
-    static constexpr std::uint64_t stack_size  = 8ull << 20;
-
-    // The executable goes just above the private table/GDT region. A
-    // conventional non-PIE ET_EXEC at 0x400000 also lands here, so the two
-    // cases agree.
-    [[nodiscard]] static constexpr std::uint64_t pie_base(std::uint64_t ram) noexcept {
-        (void)ram;
-        return 0x40'0000;              // 4MiB
-    }
-
-    // The top of usable guest RAM: everything above this is the page-table
-    // arena, which the guest must never see. The stack hangs just below it.
-    [[nodiscard]] static constexpr std::uint64_t usable_top(std::uint64_t ram) noexcept {
-        const std::uint64_t arena = WhpMachine::kTableArenaSize;
-        return ram > arena ? ram - arena : 0;
-    }
-
-    // The dynamic linker is placed in the upper half of the region between
-    // the image and the stack, so neither can grow into the other on any
-    // RAM size. (ld.so is ~2MiB mapped; the gap below it is the guest's mmap
-    // and brk arena.)
-    [[nodiscard]] static constexpr std::uint64_t interp_base(std::uint64_t ram) noexcept {
-        const std::uint64_t stack_bot = stack_top(ram) - stack_size;
-        const std::uint64_t base = stack_bot - (16ull << 20);
-        return base & ~(kPageSize - 1);
-    }
-
-    [[nodiscard]] static constexpr std::uint64_t stack_top(std::uint64_t ram) noexcept {
-        return usable_top(ram) - stack_guard;
-    }
-
-    // The ceiling of the mmap arena: below the stack, so a growing mmap
-    // region and the stack cannot collide.
-    [[nodiscard]] static constexpr std::uint64_t mmap_top(std::uint64_t ram) noexcept {
-        return (stack_top(ram) - stack_size - (1ull << 20)) & ~(kPageSize - 1);
-    }
-
-    // The smallest guest RAM this layout is coherent for: the image needs
-    // room below the interpreter, which needs room below the stack.
-    static constexpr std::uint64_t min_ram = 64ull << 20;
+    static constexpr std::uint64_t pie_base   = 0x5555'5555'4000ull;
+    static constexpr std::uint64_t stack_top  = 0x7fff'ffff'f000ull;
+    static constexpr std::uint64_t stack_size = 8ull << 20;          // RLIMIT_STACK
+    // The gap Linux leaves between the stack and mmap_base (128 MiB minimum).
+    static constexpr std::uint64_t stack_gap  = 128ull << 20;
+    static constexpr std::uint64_t mmap_top   = stack_top - stack_gap;
+    // The smallest physical pool a dynamically linked program starts in.
+    static constexpr std::uint64_t min_ram    = 64ull << 20;
 };
+static_assert(WhpLayout::pie_base % kPageSize == 0 && WhpLayout::mmap_top % kPageSize == 0);
+static_assert(WhpLayout::pie_base < WhpLayout::mmap_top &&
+              WhpLayout::mmap_top + WhpLayout::stack_size < WhpLayout::stack_top);
 
 struct WhpImage {
     std::uint64_t entry{};       // e_entry (+ load_bias for a PIE)
@@ -112,13 +76,25 @@ struct WhpImage {
     std::vector<Segment> segments;
 };
 
-// Map every PT_LOAD of `host_path` into guest RAM and into the page tables.
-// A PIE (ET_DYN, as every musl/glibc binary and ld.so is) has p_vaddr near 0,
-// so it is loaded at `bias`.
-[[nodiscard]] inline Result<WhpImage> whp_load_elf(WhpMachine& vm,
-                                                   const std::string& host_path,
+namespace detail {
+[[nodiscard]] inline std::uint64_t linux_prot(std::uint64_t pf) noexcept {
+    std::uint64_t p = 0;
+    if (pf & loader::kPfR) p |= abi::wire::bits(abi::wire::Prot::read);
+    if (pf & loader::kPfW) p |= abi::wire::bits(abi::wire::Prot::write);
+    if (pf & loader::kPfX) p |= abi::wire::bits(abi::wire::Prot::exec);
+    return p;
+}
+}  // namespace detail
+
+// Map every PT_LOAD of `host_path` into the address space `mm` manages.
+//
+// `bias` places an ET_DYN: a nonzero bias is used as given (the program at
+// WhpLayout::pie_base); bias 0 asks the mmap arena for a range the size of
+// the whole image, the way the kernel places ld.so. An ET_EXEC loads at its
+// own p_vaddr.
+[[nodiscard]] inline Result<WhpImage> whp_load_elf(WhpMm& mm, const std::string& host_path,
                                                    std::uint64_t bias) {
-    std::FILE* f = std::fopen(host_path.c_str(), "rb");
+    std::FILE* f = ::_wfopen(win32::to_win_path(host_path).c_str(), L"rb");
     if (!f) return err<WhpImage>(Errno::enoent);
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } c{f};
 
@@ -134,41 +110,53 @@ struct WhpImage {
     // ENOEXEC is the honest answer rather than a crash at the entry point.
     if (static_cast<loader::EMachine>(eh.e_machine) != loader::EMachine::x86_64)
         return err<WhpImage>(Errno::enoexec);
+    if (eh.e_phentsize != sizeof(loader::Phdr) || eh.e_phnum == 0 || eh.e_phnum > 256)
+        return err<WhpImage>(Errno::enoexec);
+
+    std::vector<loader::Phdr> phs(eh.e_phnum);
+    if (std::fseek(f, static_cast<long>(eh.e_phoff), SEEK_SET) != 0 ||
+        std::fread(phs.data(), sizeof(loader::Phdr), phs.size(), f) != phs.size())
+        return err<WhpImage>(Errno::enoexec);
+
+    // The image's extent, for placing an ET_DYN as one unit.
+    std::uint64_t lo = ~0ull, hi = 0;
+    for (const auto& ph : phs) {
+        if (static_cast<loader::PType>(ph.p_type) != loader::PType::load) continue;
+        lo = std::min(lo, ph.p_vaddr & ~kPageMask);
+        hi = std::max(hi, (ph.p_vaddr + ph.p_memsz + kPageMask) & ~kPageMask);
+    }
+    if (hi <= lo) return err<WhpImage>(Errno::enoexec);
 
     const bool pie = static_cast<loader::EType>(eh.e_type) == loader::EType::dyn;
     WhpImage img{};
-    img.load_bias = pie ? bias : 0;
+    if (pie) {
+        if (bias == 0) {
+            // Reserve the whole span from the arena (PROT_NONE, as the kernel
+            // does), so the gaps between segments stay unmapped holes that
+            // nothing else lands in.
+            const std::int64_t at = mm.do_mmap(0, hi - lo, 0,
+                                               kMapPrivate | kMapAnonymous, nullptr, 0);
+            if (at < 0) return err<WhpImage>(Errno::enomem);
+            bias = std::uint64_t(at) - lo;
+        }
+        img.load_bias = bias;
+    }
     img.phnum = eh.e_phnum;
     img.phent = eh.e_phentsize;
     // AT_PHDR must point at the program headers IN GUEST MEMORY. A PT_PHDR
-    // segment names them explicitly, but ld.so itself (and any ELF linked
-    // without one) has none -- so fall back to e_phoff, correct whenever the
-    // headers lie inside a PT_LOAD, as they do for every real binary. Getting
-    // this wrong hands glibc's loader a bogus AT_PHDR, which it dereferences
-    // while locating its own dynamic segment, dying long before main.
+    // names them explicitly; ld.so itself has none, so fall back to locating
+    // e_phoff inside the PT_LOAD that covers it.
     img.phdr_addr = img.load_bias + eh.e_phoff;
     bool have_pt_phdr = false;
 
-    for (std::uint16_t i = 0; i < eh.e_phnum; ++i) {
-        loader::Phdr ph{};
-        if (std::fseek(f, static_cast<long>(eh.e_phoff + i * eh.e_phentsize),
-                       SEEK_SET) != 0)
-            return err<WhpImage>(Errno::enoexec);
-        if (std::fread(&ph, 1, sizeof ph, f) != sizeof ph)
-            return err<WhpImage>(Errno::enoexec);
-
+    auto mem = mm.mem();
+    std::vector<std::byte> buf;
+    for (const auto& ph : phs) {
         if (static_cast<loader::PType>(ph.p_type) == loader::PType::phdr) {
             img.phdr_addr = img.load_bias + ph.p_vaddr;
             have_pt_phdr = true;
         }
-        if (static_cast<loader::PType>(ph.p_type) != loader::PType::load)
-            continue;
-
-        // No PT_PHDR: locate the headers by FILE OFFSET inside this LOAD and
-        // translate to its vaddr. bias + e_phoff is only right when the first
-        // LOAD maps offset 0 at vaddr 0 (a PIE); a static ET_EXEC at 0x400000
-        // would otherwise get AT_PHDR=0x40 and walk the phdrs through a null
-        // page.
+        if (static_cast<loader::PType>(ph.p_type) != loader::PType::load) continue;
         if (!have_pt_phdr && eh.e_phoff >= ph.p_offset &&
             eh.e_phoff < ph.p_offset + ph.p_filesz)
             img.phdr_addr = img.load_bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset);
@@ -177,125 +165,62 @@ struct WhpImage {
         const std::uint64_t beg = va & ~kPageMask;
         const std::uint64_t end = (va + ph.p_memsz + kPageMask) & ~kPageMask;
 
-        // Enter the segment into the page tables with the ELF's own
-        // permissions BEFORE writing it. Note we must map writable here even
-        // for a read-only segment, because we are about to fill it; the final
-        // protection is applied after the copy.
-        if (auto st = vm.map_pages(beg, end - beg, /*writable=*/true,
-                                   (ph.p_flags & loader::kPfX) != 0);
-            !st)
-            return err<WhpImage>(Errno::enomem);
-
-        // Zero [filesz, memsz) so .bss reads as zero, then fill the
-        // file-backed part.
-        auto span = vm.ram().at(beg, end - beg);
-        if (span.empty()) return err<WhpImage>(Errno::enomem);
-        std::memset(span.data(), 0, span.size());
-
+        // Writable while we fill it; the ELF's protection is applied below.
+        // Pages come in zeroed as they are touched, so .bss needs no memset.
+        mm.adopt(beg, end, GuestProt(unsigned(GuestProt::read) | unsigned(GuestProt::write)),
+                 /*anonymous=*/false);
         if (ph.p_filesz) {
-            auto dst = vm.ram().at(va, ph.p_filesz);
-            if (dst.empty()) return err<WhpImage>(Errno::enomem);
-            if (std::fseek(f, static_cast<long>(ph.p_offset), SEEK_SET) != 0)
+            buf.resize(static_cast<std::size_t>(ph.p_filesz));
+            if (std::fseek(f, static_cast<long>(ph.p_offset), SEEK_SET) != 0 ||
+                std::fread(buf.data(), 1, buf.size(), f) != buf.size())
                 return err<WhpImage>(Errno::enoexec);
-            if (std::fread(dst.data(), 1, ph.p_filesz, f) != ph.p_filesz)
-                return err<WhpImage>(Errno::enoexec);
+            if (mem.copy_out(va, buf) != buf.size()) return err<WhpImage>(Errno::enomem);
         }
-
         if (end > img.image_end) img.image_end = end;
         img.segments.push_back({beg, end, ph.p_flags});
     }
 
-    // Now that the bytes are in place, drop write permission on segments the
-    // ELF declared read-only. Done as a second pass so W^X holds for the
-    // guest without having to write through a read-only mapping.
-    for (const auto& sg : img.segments) {
-        if ((sg.flags & loader::kPfW) == 0) {
-            if (auto st = vm.map_pages(sg.begin, sg.end - sg.begin,
-                                       /*writable=*/false,
-                                       (sg.flags & loader::kPfX) != 0);
-                !st)
-                return err<WhpImage>(Errno::enomem);
-        }
-    }
+    // Now that the bytes are in place, give each segment its own protection
+    // through the guest's mprotect -- the same call ld.so makes on libraries.
+    for (const auto& sg : img.segments)
+        if (mm.do_mprotect(sg.begin, sg.end - sg.begin, detail::linux_prot(sg.flags)) != 0)
+            return err<WhpImage>(Errno::enomem);
 
     img.entry = img.load_bias + eh.e_entry;
-    // No I-cache maintenance: x86-64's instruction cache is coherent with
-    // stores. (The arm64 backend must flush here.)
     return ok(img);
-}
-
-// Read PT_INTERP, if the image names a dynamic linker. Returned as a guest
-// path, which the caller translates through the file namespace before load.
-[[nodiscard]] inline Result<std::string> whp_read_interp(const std::string& host_path) {
-    std::FILE* f = std::fopen(host_path.c_str(), "rb");
-    if (!f) return err<std::string>(Errno::enoent);
-    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } c{f};
-
-    loader::Ehdr eh{};
-    if (std::fread(&eh, 1, sizeof eh, f) != sizeof eh)
-        return err<std::string>(Errno::enoexec);
-
-    for (std::uint16_t i = 0; i < eh.e_phnum; ++i) {
-        loader::Phdr ph{};
-        if (std::fseek(f, static_cast<long>(eh.e_phoff + i * eh.e_phentsize),
-                       SEEK_SET) != 0)
-            return err<std::string>(Errno::enoexec);
-        if (std::fread(&ph, 1, sizeof ph, f) != sizeof ph)
-            return err<std::string>(Errno::enoexec);
-        if (static_cast<loader::PType>(ph.p_type) != loader::PType::interp)
-            continue;
-        if (ph.p_filesz == 0 || ph.p_filesz > 4096)
-            return err<std::string>(Errno::enoexec);
-        std::string s(static_cast<std::size_t>(ph.p_filesz), '\0');
-        if (std::fseek(f, static_cast<long>(ph.p_offset), SEEK_SET) != 0)
-            return err<std::string>(Errno::enoexec);
-        if (std::fread(s.data(), 1, s.size(), f) != s.size())
-            return err<std::string>(Errno::enoexec);
-        if (auto nul = s.find('\0'); nul != std::string::npos) s.resize(nul);
-        return ok(s);
-    }
-    return ok(std::string{});   // statically linked
 }
 
 // Build the System V / Linux x86-64 process startup stack:
 //
 //    [ argc ][ argv... NULL ][ envp... NULL ][ auxv... AT_NULL ][ strings ]
 //
-// glibc's and musl's __libc_start_main read exactly this. AT_PHDR/AT_PHNUM/
-// AT_ENTRY let a dynamic linker find the program it must relocate, and
-// AT_RANDOM must point at 16 real bytes or musl's stack-guard init faults.
-//
 // The ABI requires rsp to be 16-byte aligned AT THE ENTRY POINT, with argc
 // at [rsp]. Getting that wrong misaligns every SSE spill in libc's startup
 // and crashes in movaps -- which looks like a libc bug, not a loader bug.
+//
+// The stack is an ordinary anonymous VMA: only the pages the strings and
+// vectors land on are backed now; the rest fault in as the guest grows into
+// them.
 [[nodiscard]] inline Result<std::uint64_t> whp_build_stack(
-        WhpMachine& vm,
+        WhpMm& mm,
         const WhpImage& img,
         const std::vector<std::string>& argv,
         const std::vector<std::string>& envp,
         std::uint64_t at_base = 0,
         const std::string& execfn = {}) {
-    const std::uint64_t ram = vm.ram().size();
-    if (ram <= WhpLayout::stack_guard + WhpLayout::stack_size +
-                   WhpMachine::kTableArenaSize)
-        return err<std::uint64_t>(Errno::enomem);
+    const std::uint64_t top = WhpLayout::stack_top;
+    mm.adopt(top - WhpLayout::stack_size, top,
+             GuestProt(unsigned(GuestProt::read) | unsigned(GuestProt::write)),
+             /*anonymous=*/true);
+    auto mem = mm.mem();
 
-    const std::uint64_t stack_top = WhpLayout::stack_top(ram);
-    const std::uint64_t stack_bot = stack_top - WhpLayout::stack_size;
-
-    // The stack must be mapped for the guest: writable, never executable.
-    if (auto st = vm.map_pages(stack_bot, WhpLayout::stack_size,
-                               /*writable=*/true, /*executable=*/false);
-        !st)
-        return err<std::uint64_t>(Errno::enomem);
-
-    std::uint64_t sp = stack_top;
-
+    std::uint64_t sp = top;
+    bool ok_all = true;
     auto push_bytes = [&](const void* data, std::size_t n) -> std::uint64_t {
         sp -= n;
         sp &= ~std::uint64_t{0xf};
-        if (auto win = vm.ram().at(sp, n); !win.empty())
-            std::memcpy(win.data(), data, n);
+        ok_all = ok_all && mem.copy_out(sp, std::span<const std::byte>{
+                               static_cast<const std::byte*>(data), n}) == n;
         return sp;
     };
     auto push_str = [&](const std::string& s) {
@@ -334,9 +259,7 @@ struct WhpImage {
     aux(9,  img.entry);                        // AT_ENTRY
     aux(11, 0); aux(12, 0); aux(13, 0); aux(14, 0);  // AT_UID/EUID/GID/EGID
     aux(15, platform_addr);                    // AT_PLATFORM
-    // AT_HWCAP: on x86-64, glibc's ifunc resolvers use CPUID rather than
-    // this word, so 0 is honest and costs nothing.
-    aux(16, 0);
+    aux(16, 0);                                // AT_HWCAP: CPUID on x86-64
     aux(17, 100);                              // AT_CLKTCK
     aux(23, 0);                                // AT_SECURE
     aux(25, rnd_addr);                         // AT_RANDOM
@@ -346,12 +269,12 @@ struct WhpImage {
     // Align so that AFTER pushing the vector, rsp is 16-byte aligned with
     // argc at [rsp] -- the ABI's entry condition.
     if (v.size() % 2) v.push_back(0);
-
     sp -= v.size() * 8;
     sp &= ~std::uint64_t{0xf};
-    auto win = vm.ram().at(sp, v.size() * 8);
-    if (win.empty()) return err<std::uint64_t>(Errno::enomem);
-    std::memcpy(win.data(), v.data(), v.size() * 8);
+    const std::span<const std::byte> words{reinterpret_cast<const std::byte*>(v.data()),
+                                           v.size() * 8};
+    if (!ok_all || mem.copy_out(sp, words) != words.size())
+        return err<std::uint64_t>(Errno::e2big);
     return ok(sp);
 }
 

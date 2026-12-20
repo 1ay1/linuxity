@@ -13,11 +13,9 @@
 
 #include "linuxity/env/passwd.hpp"
 #include "linuxity/host/environ.hpp"
+#include "linuxity/host/file_search.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -56,22 +54,10 @@ inline bool guest_has_locale(const std::vector<std::string>& layers, std::string
         any_locale_dir = true;
         for (const std::string& n : {norm, std::string{name}})
             if (::stat((dir + "/" + n + "/LC_CTYPE").c_str(), &st) == 0) return true;
-        // locale-archive keeps each name NUL-terminated; it can be large, so map it
-        const int fd = ::open((dir + "/locale-archive").c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            struct ::stat ast{};
-            bool hit = false;
-            if (::fstat(fd, &ast) == 0 && ast.st_size > 0) {
-                void* m = ::mmap(nullptr, static_cast<std::size_t>(ast.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
-                if (m != MAP_FAILED) {
-                    const std::string needle = std::string(1, '\0') + norm + '\0';
-                    hit = ::memmem(m, static_cast<std::size_t>(ast.st_size), needle.data(), needle.size()) != nullptr;
-                    ::munmap(m, static_cast<std::size_t>(ast.st_size));
-                }
-            }
-            ::close(fd);
-            if (hit) return true;
-        }
+        // locale-archive keeps each name NUL-terminated; it can be large, so
+        // it is searched in place (host/file_search.hpp), never read whole
+        if (host::file_contains(dir + "/locale-archive", std::string(1, '\0') + norm + '\0'))
+            return true;
     }
     // no locale files at all: musl, which accepts any name
     return !any_locale_dir;

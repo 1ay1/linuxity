@@ -57,20 +57,23 @@ public:
         [[nodiscard]] bool occupied() const noexcept { return file != nullptr; }
     };
 
-    // Install at the LOWEST free guest fd -- POSIX requires it, and programs
-    // depend on it. Returns the fd, or -EMFILE when the table is full.
+    // Install at the LOWEST free guest fd at or above `min` (0 for open;
+    // fcntl(F_DUPFD, min) is the one caller with a floor) -- POSIX requires
+    // it, and programs depend on it. Returns the fd, or -EMFILE when full.
     [[nodiscard]] int install(std::shared_ptr<File> file, bool cloexec,
-                              Extra extra = {}) {
-        for (std::size_t g = 0; g < slots_.size(); ++g) {
+                              Extra extra = {}, int min = 0) {
+        const std::size_t lo = static_cast<std::size_t>(min > 0 ? min : 0);
+        for (std::size_t g = lo; g < slots_.size(); ++g) {
             if (!slots_[g].occupied()) {
                 slots_[g] = Slot{std::move(file), cloexec, std::move(extra)};
                 return static_cast<int>(g);
             }
         }
-        if (slots_.size() >= static_cast<std::size_t>(kMaxFds))
+        const std::size_t at = slots_.size() > lo ? slots_.size() : lo;
+        if (at >= static_cast<std::size_t>(kMaxFds))
             return -static_cast<int>(Errno::emfile);
-        slots_.push_back(Slot{std::move(file), cloexec, std::move(extra)});
-        return static_cast<int>(slots_.size() - 1);
+        install_at(static_cast<int>(at), std::move(file), cloexec, std::move(extra));
+        return static_cast<int>(at);
     }
 
     // Install at a SPECIFIC guest fd (dup2, and the 0/1/2 seeding), growing
@@ -96,18 +99,17 @@ public:
     // instead of the pointer would silently give each fd its own.
     //
     // The per-slot Extra is NOT copied implicitly, because a backend's Extra
-    // may be move-only: Windows keeps a `unique_ptr<DirCursor>` there. (The
-    // compiler proved this -- a `dup()` that copied Extra simply failed to
-    // instantiate for a move-only one.) So the caller passes the Extra the
-    // new slot should get, which also forces the real question to be answered
-    // explicitly: a dup'd DIRECTORY fd needs its OWN enumeration cursor, not
-    // a shared one, or two fds reading the same directory consume each
-    // other's entries.
-    [[nodiscard]] int dup(int from, bool cloexec, Extra extra = {}) {
+    // may be move-only. So the caller passes the Extra the new slot should
+    // get. Note what must NOT be in Extra: anything Linux keeps on the open
+    // file DESCRIPTION -- the offset, O_APPEND/O_NONBLOCK, a directory's
+    // getdents position. dup and fork share those (two fds reading one
+    // directory do consume each other's entries on Linux), so they belong
+    // in File, where the shared_ptr shares them.
+    [[nodiscard]] int dup(int from, bool cloexec, Extra extra = {}, int min = 0) {
         Slot* s = at(from);
         if (!s || !s->occupied()) return -static_cast<int>(Errno::ebadf);
         auto file = s->file;
-        return install(std::move(file), cloexec, std::move(extra));
+        return install(std::move(file), cloexec, std::move(extra), min);
     }
 
     // dup2/dup3: a FIXED target. Returns the target, or EBADF if the source
@@ -117,6 +119,7 @@ public:
         Slot* s = at(from);
         if (!s || !s->occupied()) return -static_cast<int>(Errno::ebadf);
         if (from == to) return to;
+        if (to < 0 || to >= kMaxFds) return -static_cast<int>(Errno::ebadf);
         auto file = s->file;
         install_at(to, std::move(file), cloexec, std::move(extra));
         return to;

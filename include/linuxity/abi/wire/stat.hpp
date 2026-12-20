@@ -28,6 +28,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "linuxity/abi/sysno.hpp"   // Arch
 
@@ -218,5 +220,151 @@ static_assert((kPermMask & 02000) == 02000, "setgid is inside the perm mask");
 static_assert((kPermMask & 01000) == 01000, "sticky is inside the perm mask");
 static_assert(kPermMask != 0777,
               "0777 would strip setuid/setgid/sticky -- use 07777");
+
+// -- the encoders -----------------------------------------------------------
+//
+// StatFields -> the bytes a guest's `struct stat` / `struct statx` hold.
+//
+// These lived as members of abi::Syscalls (write_statbuf / write_statx), so
+// the ONE backend that fills a stat buffer itself -- Windows, which has no
+// host kernel to do it -- carried a THIRD layout (win32::LinuxStat) and its
+// own statx-less answer. Free functions here mean the dispatcher and every
+// kernel-less backend encode through the same bytes; a backend supplies
+// values and never writes an offset.
+
+// The kernel's new_decode_dev() split, the inverse of makedev(): major in
+// bits 8-19 and 32-43, minor in bits 0-7 and 20-31. statx carries device
+// numbers split, and leaving them unwritten reported EVERY device as 0:0 --
+// which broke ttyname(): glibc compares the st_rdev of the /dev/pts/N it
+// found against fd 0's, and 0:0 never matched the real 136:N.
+[[nodiscard]] constexpr std::uint32_t dev_major(std::uint64_t d) noexcept {
+    return static_cast<std::uint32_t>(((d >> 8) & 0xfffu) | ((d >> 32) & 0xfffff000u));
+}
+[[nodiscard]] constexpr std::uint32_t dev_minor(std::uint64_t d) noexcept {
+    return static_cast<std::uint32_t>((d & 0xffu) | ((d >> 12) & 0xffffff00u));
+}
+static_assert(dev_major((136u << 8) | 3u) == 136 && dev_minor((136u << 8) | 3u) == 3);
+
+// `struct stat` in arch `a`'s layout (144 bytes on x86-64, 128 on aarch64).
+[[nodiscard]] inline std::vector<std::byte> encode_stat(Arch a, const StatFields& h) {
+    const auto m = split_ns(h.mtime_ns), at = split_ns(h.atime_ns), c = split_ns(h.ctime_ns);
+    auto bytes = [](const auto& st) {
+        std::vector<std::byte> out(sizeof st);
+        std::memcpy(out.data(), &st, sizeof st);
+        return out;
+    };
+    if (a == Arch::aarch64) {
+        struct StatGeneric {
+            std::uint64_t st_dev, st_ino;
+            std::uint32_t st_mode, st_nlink, st_uid, st_gid;
+            std::uint64_t st_rdev, pad1_;
+            std::int64_t st_size;
+            std::int32_t st_blksize, pad2_;
+            std::int64_t st_blocks;
+            std::int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
+            std::uint32_t unused_[2];
+        } st{};
+        static_assert(sizeof(StatGeneric) == kStatGeneric.size);
+        static_assert(offsetof(StatGeneric, st_mode) == kStatGeneric.mode);
+        static_assert(offsetof(StatGeneric, st_uid) == kStatGeneric.uid);
+        st.st_dev = h.dev; st.st_ino = h.ino;
+        st.st_nlink = static_cast<std::uint32_t>(h.nlink);
+        st.st_mode = h.mode; st.st_rdev = h.rdev;
+        st.st_uid = h.uid; st.st_gid = h.gid;
+        st.st_size = static_cast<std::int64_t>(h.size);
+        st.st_blksize = static_cast<std::int32_t>(h.blksize);
+        st.st_blocks = h.blocks;
+        st.mtime = m.sec;  st.mtime_ns = m.nsec;
+        st.atime = at.sec; st.atime_ns = at.nsec;
+        st.ctime = c.sec;  st.ctime_ns = c.nsec;
+        return bytes(st);
+    }
+    struct Stat64 {
+        std::uint64_t st_dev, st_ino, st_nlink;
+        std::uint32_t st_mode, st_uid, st_gid, pad0_;
+        std::uint64_t st_rdev;
+        std::int64_t st_size, st_blksize, st_blocks;
+        std::int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
+        std::int64_t reserved_[3];
+    } st{};
+    static_assert(sizeof(Stat64) == kStatX86_64.size);
+    static_assert(offsetof(Stat64, st_mode) == kStatX86_64.mode);
+    static_assert(offsetof(Stat64, st_uid) == kStatX86_64.uid);
+    st.st_dev = h.dev; st.st_ino = h.ino; st.st_nlink = h.nlink;
+    st.st_mode = h.mode; st.st_uid = h.uid; st.st_gid = h.gid;
+    st.st_rdev = h.rdev;
+    st.st_size = static_cast<std::int64_t>(h.size);
+    st.st_blksize = h.blksize;
+    st.st_blocks = h.blocks;
+    st.mtime = m.sec;  st.mtime_ns = m.nsec;
+    st.atime = at.sec; st.atime_ns = at.nsec;
+    st.ctime = c.sec;  st.ctime_ns = c.nsec;
+    return bytes(st);
+}
+
+// What statx reports about the MOUNT, which only the namespace knows. A
+// kernel-less backend's own statx leaves it unknown; the dispatcher fills it.
+struct StatxMount {
+    bool known{false};
+    std::uint64_t id{0};
+    bool root{false};
+};
+
+// `struct statx` (arch-independent, 256 bytes).
+[[nodiscard]] inline std::vector<std::byte> encode_statx(const StatFields& h,
+                                                        const StatxMount& mnt = {}) {
+    struct Statx {
+        std::uint32_t stx_mask, stx_blksize;
+        std::uint64_t stx_attributes;
+        std::uint32_t stx_nlink, stx_uid, stx_gid;
+        std::uint16_t stx_mode; std::uint16_t spare0_[1];
+        std::uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+        struct Ts { std::int64_t tv_sec; std::uint32_t tv_nsec; std::int32_t pad_; }
+            stx_atime, stx_btime, stx_ctime, stx_mtime;
+        std::uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+        std::uint64_t stx_mnt_id, spare2_;
+        std::uint64_t spare3_[12];
+    } sx{};
+    static_assert(sizeof(Statx) == kStatx.size);
+    static_assert(offsetof(Statx, stx_mode) == kStatx.mode);
+    static_assert(offsetof(Statx, stx_uid) == kStatx.uid);
+    constexpr std::uint32_t kBasicStats = 0x7ff;   // STATX_BASIC_STATS
+    sx.stx_mask    = kBasicStats;
+    sx.stx_blksize = static_cast<std::uint32_t>(h.blksize);
+    sx.stx_nlink   = static_cast<std::uint32_t>(h.nlink);
+    // uid/gid: a host file's stay 0 here and the dispatcher's scrub overlays
+    // them; a virtual node's come from its producer.
+    sx.stx_uid     = h.uid;
+    sx.stx_gid     = h.gid;
+    sx.stx_mode    = static_cast<std::uint16_t>(h.mode);
+    sx.stx_ino     = h.ino;
+    sx.stx_size    = h.size;
+    sx.stx_blocks  = static_cast<std::uint64_t>(h.blocks);
+    auto ts = [](std::int64_t ns) {
+        const auto t = split_ns(ns);
+        return Statx::Ts{t.sec, static_cast<std::uint32_t>(t.nsec), 0};
+    };
+    sx.stx_mtime = ts(h.mtime_ns);
+    sx.stx_atime = ts(h.atime_ns);
+    sx.stx_ctime = ts(h.ctime_ns);
+    sx.stx_btime = sx.stx_ctime;
+    sx.stx_rdev_major = dev_major(h.rdev);
+    sx.stx_rdev_minor = dev_minor(h.rdev);
+    sx.stx_dev_major  = dev_major(h.dev);
+    sx.stx_dev_minor  = dev_minor(h.dev);
+    // Mount id and mount-root. systemd's path walk (libudev, so lsusb)
+    // demands STATX_MNT_ID back and gave up at "/" when the mask lacked it.
+    if (mnt.known) {
+        constexpr std::uint32_t kMntId = 0x1000, kMntIdUnique = 0x4000;
+        constexpr std::uint64_t kMountRoot = 0x2000;
+        sx.stx_mask |= kMntId | kMntIdUnique;
+        sx.stx_mnt_id = mnt.id;
+        sx.stx_attributes_mask |= kMountRoot;
+        if (mnt.root) sx.stx_attributes |= kMountRoot;
+    }
+    std::vector<std::byte> out(sizeof sx);
+    std::memcpy(out.data(), &sx, sizeof sx);
+    return out;
+}
 
 } // namespace lx::abi::wire

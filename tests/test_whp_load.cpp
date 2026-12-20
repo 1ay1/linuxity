@@ -15,6 +15,7 @@
 //
 // Split like test_whp.cpp: the ELF-parsing half runs anywhere (it is pure
 // file logic), the execution half SKIPs without a hypervisor.
+#include "linuxity/loader/interp.hpp"
 #include "linuxity/runtime/windows/api.hpp"
 #include "linuxity/runtime/windows/load.hpp"
 #include "linuxity/runtime/windows/trap.hpp"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -105,34 +107,18 @@ std::string write_elf(const char* name,
 
 } // namespace
 
-// -- Offline: the layout is coherent on every RAM size -------------------
-// Pure arithmetic, so this runs with no hypervisor. It is also the check
-// that catches the class of bug a hardcoded base caused: an address outside
-// guest RAM. Because this backend identity-maps, "outside RAM" means
-// "unloadable", and for a PIE that means nothing runs at all.
-static void test_layout_fits_ram() {
-    for (std::uint64_t mib : {64ull, 128ull, 256ull, 512ull, 2048ull, 4096ull}) {
-        const std::uint64_t ram = mib << 20;
-        const auto pie   = WhpLayout::pie_base(ram);
-        const auto interp= WhpLayout::interp_base(ram);
-        const auto top   = WhpLayout::stack_top(ram);
-        const std::uint64_t stack_bot = top - WhpLayout::stack_size;
-
-        // Everything inside RAM...
-        CHECK(pie    < ram);
-        CHECK(interp < ram);
-        CHECK(top   <= ram);
-        // ...above the private table/GDT region...
-        CHECK(pie    >= kGuestFloor);
-        CHECK(interp >= kGuestFloor);
-        // ...and strictly ordered, so image < interpreter < stack and none
-        // can grow into another.
-        CHECK(pie < interp);
-        CHECK(interp < stack_bot);
-        // Page alignment, since these become page-table entries.
-        CHECK((pie % kPageSize) == 0);
-        CHECK((interp % kPageSize) == 0);
-    }
+// -- Offline: the layout is Linux's --------------------------------------
+// The virtual layout no longer depends on the RAM size (the loader maps
+// through the frame pool, not GVA == GPA), so what must hold is that it is
+// the layout a guest sees on Linux with randomization off, and ordered so
+// nothing grows into anything else.
+static void test_layout() {
+    CHECK(WhpLayout::pie_base == 0x5555'5555'4000ull);     // ELF_ET_DYN_BASE, `setarch -R`
+    CHECK(WhpLayout::stack_top < (1ull << 47));            // the lower canonical half
+    CHECK(WhpLayout::pie_base < WhpLayout::mmap_top);
+    CHECK(WhpLayout::mmap_top + WhpLayout::stack_size < WhpLayout::stack_top);
+    CHECK((WhpLayout::pie_base % kPageSize) == 0);
+    CHECK((WhpLayout::mmap_top % kPageSize) == 0);
 }
 
 // -- Offline: ELF parsing -------------------------------------------------
@@ -145,6 +131,11 @@ static void test_elf_parse() {
     }
     WhpMachine vm;
     if (!vm.create(kRam, 1)) { std::puts("  SKIP elf parse"); return; }
+    auto fresh = [&] {
+        auto m = std::make_unique<WhpMm>(vm);
+        CHECK(m->init(WhpLayout::pie_base, WhpLayout::mmap_top));
+        return m;
+    };
 
     // mov eax,60; mov edi,5; syscall
     const std::vector<unsigned char> code{
@@ -153,7 +144,8 @@ static void test_elf_parse() {
     // A static ET_EXEC at its own vaddr: load_bias must be 0 and the entry
     // must be the ELF's own e_entry.
     const auto p = write_elf("lx_whp_static.elf", code);
-    auto img = whp_load_elf(vm, p, WhpLayout::pie_base(kRam));
+    auto mm1 = fresh();
+    auto img = whp_load_elf(*mm1, p, WhpLayout::pie_base);
     CHECK(img.has_value());
     if (img) {
         CHECK(img->load_bias == 0);
@@ -170,33 +162,40 @@ static void test_elf_parse() {
 
     // A PIE must be relocated to the bias.
     const auto pie = write_elf("lx_whp_pie.elf", code, 0x0, 3 /*ET_DYN*/);
-    auto pimg = whp_load_elf(vm, pie, WhpLayout::pie_base(kRam));
+    auto mm2 = fresh();
+    auto pimg = whp_load_elf(*mm2, pie, WhpLayout::pie_base);
     CHECK(pimg.has_value());
     if (pimg) {
-        CHECK(pimg->load_bias == WhpLayout::pie_base(kRam));
-        CHECK(pimg->entry == WhpLayout::pie_base(kRam) + 0x1000);
+        CHECK(pimg->load_bias == WhpLayout::pie_base);
+        CHECK(pimg->entry == WhpLayout::pie_base + 0x1000);
     }
+    // Bias 0 places an ET_DYN the way the kernel places ld.so: in the mmap
+    // arena, below its top.
+    auto ld = whp_load_elf(*mm2, pie, 0);
+    CHECK(ld.has_value());
+    if (ld) CHECK(ld->load_bias > WhpLayout::pie_base && ld->load_bias < WhpLayout::mmap_top);
 
     // A foreign-arch ELF must be REFUSED, not loaded and jumped into. This
     // is the aarch64-on-x86 case: there is no emulator, so ENOEXEC.
     const auto arm = write_elf("lx_whp_arm.elf", code, 0x40'0000, 2,
                                183 /*EM_AARCH64*/);
-    auto aimg = whp_load_elf(vm, arm, WhpLayout::pie_base(kRam));
+    auto mm3 = fresh();
+    auto aimg = whp_load_elf(*mm3, arm, WhpLayout::pie_base);
     CHECK(!aimg.has_value());
 
     // A nonexistent path is ENOENT, and garbage is ENOEXEC.
-    CHECK(!whp_load_elf(vm, temp_path("lx_whp_nope.elf"), 0).has_value());
+    CHECK(!whp_load_elf(*mm3, temp_path("lx_whp_nope.elf"), 0).has_value());
     const auto junk = temp_path("lx_whp_junk.bin");
     if (std::FILE* f = std::fopen(junk.c_str(), "wb")) {
         std::fputs("not an elf at all", f);
         std::fclose(f);
     }
-    CHECK(!whp_load_elf(vm, junk, 0).has_value());
+    CHECK(!whp_load_elf(*mm3, junk, 0).has_value());
 
-    // PT_INTERP: absent in a static binary.
-    auto interp = whp_read_interp(p);
-    CHECK(interp.has_value());
-    if (interp) CHECK(interp->empty());
+    // PT_INTERP: absent in a static binary (the one shared reader).
+    const auto hdr = lx::loader::inspect_file_header(p);
+    CHECK(hdr.kind == lx::loader::FileHeaderInfo::Kind::static_elf);
+    CHECK(hdr.interp.empty());
 }
 
 // -- Live: load and RUN ---------------------------------------------------
@@ -210,6 +209,9 @@ static void test_run_static() {
     if (!vm.create(kRam, 1)) { std::puts("  SKIP run: no partition"); return; }
     WhpCpu cpu;
     if (!cpu.create(vm, 0)) { std::puts("  SKIP run: no vcpu"); return; }
+    WhpMm mm{vm};
+    CHECK(mm.init(WhpLayout::pie_base, WhpLayout::mmap_top));
+    cpu.set_root(mm.root());
 
     // The guest program:
     //     mov rdi, [rsp]     ; argc, per the SysV entry contract
@@ -226,20 +228,20 @@ static void test_run_static() {
     };
     const auto path = write_elf("lx_whp_run.elf", code);
 
-    auto img = whp_load_elf(vm, path, WhpLayout::pie_base(kRam));
+    auto img = whp_load_elf(mm, path, WhpLayout::pie_base);
     CHECK(img.has_value());
     if (!img) return;
 
     const std::vector<std::string> argv{"/bin/true", "a", "b"};   // argc == 3
     const std::vector<std::string> envp{"PATH=/usr/bin", "HOME=/root"};
-    auto sp = whp_build_stack(vm, *img, argv, envp);
+    auto sp = whp_build_stack(mm, *img, argv, envp);
     CHECK(sp.has_value());
     if (!sp) return;
 
     // The ABI requires rsp 16-byte aligned at entry, with argc at [rsp].
     CHECK((*sp % 16) == 0);
     std::uint64_t argc_in_guest = 0;
-    CHECK(vm.ram().get_phys(*sp, argc_in_guest));
+    CHECK(mm.mem().get(*sp, argc_in_guest));
     CHECK(argc_in_guest == argv.size());
 
     WhpTrap trap{vm, cpu};
@@ -272,20 +274,22 @@ static void test_wx_enforced() {
     if (!hypervisor_present()) { std::puts("  SKIP W^X"); return; }
     WhpMachine vm;
     if (!vm.create(kRam, 1)) { std::puts("  SKIP W^X"); return; }
+    WhpMm mm{vm};
+    CHECK(mm.init(WhpLayout::pie_base, WhpLayout::mmap_top));
 
     const std::vector<unsigned char> code{0x0f, 0x05};
     const auto path = write_elf("lx_whp_wx.elf", code);   // PF_R|PF_X, no PF_W
-    auto img = whp_load_elf(vm, path, 0);
+    auto img = whp_load_elf(mm, path, 0);
     CHECK(img.has_value());
     if (!img) return;
 
     // The text page must resolve, be executable, and NOT be writable.
-    auto w = vm.mmu().translate(img->entry);
+    auto w = vm.mmu(mm.root()).translate(img->entry);
     CHECK(w.present);
     CHECK(!w.writable);
 
     // And copy_out must refuse it rather than scribbling on guest text.
-    auto mem = vm.mem();
+    auto mem = mm.mem();
     const unsigned char poke[4]{0x90, 0x90, 0x90, 0x90};
     CHECK(mem.copy_out(img->entry,
                        std::span<const std::byte>{
@@ -294,7 +298,7 @@ static void test_wx_enforced() {
 
 int main() {
     std::puts("whp_load: layout");
-    test_layout_fits_ram();
+    test_layout();
     std::puts("whp_load: ELF parsing");
     test_elf_parse();
     std::puts("whp_load: W^X");

@@ -30,19 +30,19 @@
 //
 // STATUS
 // ------
-// The backend's CPU/memory/trap layers are implemented and tested
-// (tests/test_whp.cpp exercises a live partition: it enters long mode, runs
-// guest code natively, and decodes a real trapped syscall). What is NOT yet
-// wired on this host is the Win32 side of the *emulation* surface that the
-// kernel-less backends need in place of a host Linux kernel -- the fd table on
-// Win32 handles, the ELF loader into guest-physical memory, and guest
-// fork/exec as NT processes. On macOS those are hvf_fd/hvf_load/hvf_fork; the
-// Windows equivalents are the remaining work, and this file reports that
-// honestly rather than pretending to run a shell.
+// A guest here is a real process tree: fork, vfork/posix_spawn, execve (with
+// #! scripts and PT_INTERP), wait, pipes, signals with handlers, a terminal
+// with a line discipline, and symbolic links (stored in the Cygwin/MSYS2
+// format, which needs no privilege). See runtime/windows/proc.hpp for the
+// process model and runtime/windows/sys.hpp for the file layer. Not yet:
+// threads (CLONE_THREAD), sockets, and a copy-on-write --persist layer --
+// writes land in --root itself.
+#include "linuxity/abi/wire/signal.hpp"
 #include "linuxity/host/win_posix.hpp"
 #include "linuxity/kernel/kernel.hpp"
 #include "linuxity/runtime/windows/api.hpp"
 #include "linuxity/runtime/windows/load.hpp"
+#include "linuxity/runtime/windows/proc.hpp"
 #include "linuxity/runtime/windows/sys.hpp"
 #include "linuxity/runtime/windows/trap.hpp"
 #include "linuxity/runtime/windows/vm.hpp"
@@ -55,6 +55,7 @@
 #include <string_view>
 #include <vector>
 
+#include "guest_env.hpp"
 #include "host_run.hpp"
 #include "options.hpp"
 
@@ -174,220 +175,130 @@ int lx::cli::host_run(Options& o, int, char**) {
                    "  linuxity --check reports what this machine supports.\n", stderr);
         return 2;
     }
-    const std::string root = o.root;
-    const bool verbose = o.verbose;
-    const std::uint64_t memory_mib = o.res.mem_max.value_or(std::uint64_t{2048} << 20) >> 20;
-
-    // Refuse early and precisely if the host cannot do this at all, rather
-    // than failing deep inside partition setup.
     if (const char* why = whp_unavailable_reason(); std::strcmp(why, "ok") != 0) {
         std::fprintf(stderr, "linuxity: %s\n", why);
         std::fprintf(stderr, "linuxity: run 'linuxity --check' for details.\n");
         return 1;
     }
-
-    // Translate the guest program path through the rootfs, if one was given.
-    // This is the minimal stand-in for the file namespace: enough to load an
-    // image out of a rootfs, but NOT the full path-translation the syscall
-    // layer needs (that is the fd-table work still outstanding).
-    const std::string program = o.argv[0];
-    std::string host_path = program;
-    if (!root.empty()) {
-        host_path = root;
-        if (!host_path.empty() && host_path.back() != '/' &&
-            host_path.back() != '\\')
-            host_path += '/';
-        host_path += program.front() == '/' ? program.substr(1) : program;
+    if (o.root.empty()) {
+        std::fputs("linuxity: Windows has no Linux filesystem to run from; give one with --root\n", stderr);
+        return 2;
     }
+    if (!o.persist.empty())
+        std::fputs("linuxity: --persist has no copy-on-write layer on Windows yet; "
+                   "changes go straight into --root\n", stderr);
 
-    const std::vector<std::string>& argv_guest = o.argv;
+    // The guest's environment is the SAME policy as every host's
+    // (src/guest_env.hpp): its /etc/passwd identity, its PATH, a locale its
+    // libc can load, -e last. Windows' own variables (Path, ProgramFiles,
+    // APPDATA...) describe the host, so only what a terminal session would
+    // carry is passed through.
+    if (!o.clean_env) {
+        o.clean_env = true;
+        for (const char* k : {"TERM", "COLORTERM", "LANG", "LC_ALL", "TZ"}) o.pass_env.emplace_back(k);
+    }
+    if (std::getenv("TERM") == nullptr &&
+        std::none_of(o.env.begin(), o.env.end(), [](const auto& kv) { return kv.first == "TERM"; }))
+        o.env.emplace_back("TERM", "xterm-256color");   // the console speaks VT
+    auto ge = cli::guest_env(o);
+    if (!ge.error.empty()) {
+        std::fprintf(stderr, "linuxity: %s\n", ge.error.c_str());
+        return 1;
+    }
+    if (!ge.notice.empty()) std::fprintf(stderr, "linuxity: %s\n", ge.notice.c_str());
 
-    std::uint64_t ram = memory_mib << 20;
+    const std::uint64_t ram = o.res.mem_max.value_or(std::uint64_t{2048} << 20);
     if (ram < WhpLayout::min_ram) {
-        std::fprintf(stderr,
-            "linuxity: --memory %llu MiB is below the %llu MiB minimum this\n"
-            "          backend's address-space layout needs\n",
-            static_cast<unsigned long long>(memory_mib),
-            static_cast<unsigned long long>(WhpLayout::min_ram >> 20));
+        std::fprintf(stderr, "linuxity: --memory %llu MiB is below the %llu MiB a guest process needs\n",
+                     static_cast<unsigned long long>(ram >> 20),
+                     static_cast<unsigned long long>(WhpLayout::min_ram >> 20));
         return 2;
     }
 
-    WhpMachine vm;
-    if (auto st = vm.create(ram, 1); !st) {
-        std::fprintf(stderr, "linuxity: could not create a %llu MiB partition\n",
-                     static_cast<unsigned long long>(memory_mib));
-        return 1;
-    }
-
-    auto img = whp_load_elf(vm, host_path, WhpLayout::pie_base(ram));
-    if (!img) {
-        std::fprintf(stderr, "linuxity: cannot load '%s'", host_path.c_str());
-        if (img.error() == Errno::enoent)      std::fprintf(stderr, ": not found\n");
-        else if (img.error() == Errno::enoexec) std::fprintf(stderr,
-            ": not a native x86-64 Linux ELF\n"
-            "          (this backend executes guest code on the host CPU, so\n"
-            "          there is no cross-architecture emulation)\n");
-        else std::fprintf(stderr, ": load failed\n");
-        return 1;
-    }
-
-    // The syscall surface: fd table, memory manager, emulation layer.
-    FdTable fds;
-    // Guest fds start at 9, as they would in a real login session. See
-    // FdTable::reserve_low_fds -- this prevents a descriptor-reuse collision
-    // that corrupted a database on the macOS backend.
-    fds.reserve_low_fds();
-
-    WhpMm mm{vm};
-    WhpSys sys{vm, mm, fds, root};
-
-    // A dynamically linked program needs its interpreter loaded too, and
-    // control must enter LD.SO, not the program: ld.so relocates the image,
-    // maps its libraries, and only then jumps to the program's entry. Enter
-    // the program directly and it faults on its first PLT call.
-    std::uint64_t entry = img->entry;
-    std::uint64_t at_base = 0;
-    std::uint64_t highest_end = img->image_end;
-    std::vector<WhpImage::Segment> all_segments = img->segments;
-
-    auto interp = whp_read_interp(host_path);
-    if (interp && !interp->empty()) {
-        // PT_INTERP is a GUEST path ("/lib64/ld-linux-x86-64.so.2"), so it
-        // must be resolved through the rootfs like any other.
-        const std::string interp_host = sys.host_path(*interp);
-        auto ld = whp_load_elf(vm, interp_host, WhpLayout::interp_base(ram));
-        if (!ld) {
-            std::fprintf(stderr,
-                "linuxity: cannot load the dynamic linker '%s'\n"
-                "          (resolved to '%s')\n"
-                "          A rootfs containing it is needed: try --root.\n",
-                interp->c_str(), interp_host.c_str());
-            return 1;
-        }
-        // AT_BASE tells ld.so where IT was loaded, so it can relocate
-        // itself; control enters ld.so's entry, not the program's.
-        at_base = ld->load_bias;
-        entry = ld->entry;
-        highest_end = std::max(highest_end, ld->image_end);
-        all_segments.insert(all_segments.end(), ld->segments.begin(),
-                            ld->segments.end());
-    }
-
-    // brk starts above every loaded image; the mmap arena sits below the
-    // stack. Both must be set before the guest runs, since libc calls brk
-    // and mmap during startup.
-    mm.init(highest_end, WhpLayout::mmap_top(ram));
-
-    // Tell the VMA map about everything the LOADER mapped. ld.so mprotects
-    // its own and the program's segments after relocating, and that is
-    // refused for any range the map does not fully cover.
-    for (const auto& sg : all_segments) {
-        mm.adopt(sg.begin, sg.end, prot_from_elf(sg.flags), /*anonymous=*/false);
-    }
-
-    std::vector<std::string> envp{
-        "PATH=/usr/local/bin:/usr/bin:/bin",
-        "HOME=/root",
-        "TERM=dumb",
-        "LINUXITY=1",
-    };
-
-    auto sp = whp_build_stack(vm, *img, argv_guest, envp, at_base, program);
-    if (!sp) {
-        std::fprintf(stderr, "linuxity: could not build the startup stack\n");
-        return 1;
-    }
-
-    // The stack is loader-mapped too, so it also needs adopting -- libc
-    // queries and occasionally mprotects it.
+    auto cfg = std::make_shared<WhpSysConfig>();
+    cfg->root = o.root;
+    for (auto& c : cfg->root) if (c == '\\') c = '/';
+    cfg->machine.nodename = o.hostname;
+    cfg->machine.release = o.release;
+    cfg->machine.mem_total = ram;
     {
-        const std::uint64_t top = WhpLayout::stack_top(ram);
-        mm.adopt(top - WhpLayout::stack_size, top,
-                 GuestProt(unsigned(GuestProt::read) | unsigned(GuestProt::write)),
-                 /*anonymous=*/true);
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        cfg->machine.ncpu = long(::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+        if (cfg->machine.ncpu <= 0) cfg->machine.ncpu = long(si.dwNumberOfProcessors);
     }
 
-    WhpCpu cpu;
-    if (auto st = cpu.create(vm, 0); !st) {
-        std::fprintf(stderr, "linuxity: could not create a vcpu\n");
+    WhpTasks tasks{cfg, o.verbose};
+    if (auto st = tasks.boot(ram); !st) {
+        std::fprintf(stderr, "linuxity: could not create the %llu MiB guest machine\n",
+                     static_cast<unsigned long long>(ram >> 20));
+        return 1;
+    }
+    {
+        std::lock_guard l{tasks.mu};
+        if (auto* init = tasks.procs.find_mut(1))
+            abi::creds::login(*init, ge.login.uid, ge.login.gid, ge.login.groups);
+    }
+    const std::int32_t pid = tasks.add(0);
+    auto fds = std::make_shared<FdTable>();
+    fds->reserve_low_fds();
+
+    // pid 1 starts like any exec: one path from a guest file to a running
+    // image (whp_exec_image), shared with execve(2). Until then it has an
+    // empty address space, only so its namespace (cwd, root) can resolve the
+    // program.
+    auto boot_space = WhpSpace::create(tasks.machine());
+    if (!boot_space) {
+        std::fputs("linuxity: guest RAM is exhausted\n", stderr);
+        return 1;
+    }
+    WhpProcess init{tasks, pid, std::move(*boot_space), fds, nullptr};
+    // The starting directory: --cwd, or the login's home, or /.
+    for (const std::string& d : {o.cwd, ge.login.home, std::string{"/"}})
+        if (!d.empty() && init.sys().set_cwd(d)) break;
+    // A bare program name is looked up on the guest's PATH, as a shell would.
+    std::string program = o.argv[0];
+    if (program.find('/') == std::string::npos) {
+        std::string path = "/usr/local/bin:/usr/bin:/bin";
+        for (const auto& kv : ge.vars) if (kv.starts_with("PATH=")) path = kv.substr(5);
+        for (std::size_t at = 0; at <= path.size();) {
+            const std::size_t end = std::min(path.find(':', at), path.size());
+            const std::string cand = path.substr(at, end - at) + "/" + program;
+            if (init.sys().exec_target(cand)) { program = cand; break; }
+            at = end + 1;
+        }
+    }
+    auto img = whp_exec_image(init.sys(), tasks.machine(), program, o.argv, ge.vars);
+    if (!img) {
+        std::fprintf(stderr, "linuxity: cannot run '%s': %s\n", o.argv[0].c_str(),
+                     img.error() == Errno::enoent ? "no such file in the rootfs"
+                     : img.error() == Errno::enoexec ? "not an x86-64 Linux program"
+                     : img.error() == Errno::eacces ? "permission denied (a directory?)"
+                     : img.error() == Errno::enomem ? "could not create its address space"
+                     : "could not load it");
+        return 127;
+    }
+    if (auto st = init.adopt(std::move(*img)); !st) {
+        std::fputs("linuxity: could not start the guest's vCPU\n", stderr);
         return 1;
     }
 
-    WhpTrap trap{vm, cpu};
-    sys.bind_cpu(&cpu);
-    if (auto st = trap.start(UAddr(entry), UAddr(*sp)); !st) {
-        std::fprintf(stderr, "linuxity: could not enter long mode\n");
-        return 1;
-    }
-
-    TrapFrame f{};
-    for (;;) {
-        auto got = trap.next(f);
-        if (!got) {
-            switch (trap.stop_reason()) {
-                case WhpStop::fault: {
-                    // A fault inside a known VMA is LAZY MEMORY we promised
-                    // and have not backed yet -- fill it and resume. Only a
-                    // fault with no mapping behind it is a real SIGSEGV.
-                    // This is what makes overcommit work, so it is on the hot
-                    // path for every program that touches its heap.
-                    //
-                    // A PROTECTION fault (present page, wrong permission) is
-                    // never fixable by backing a page: the page is already
-                    // there. Trying would spin forever re-faulting on the
-                    // same instruction, so it goes straight to SIGSEGV --
-                    // which is also the correct answer for a guest writing
-                    // its own read-only text.
-                    const std::uint64_t at = trap.fault_addr();
-                    if (!trap.fault_was_protection() && mm.handle_fault(at)) {
-                        // #PF is a FAULT: RIP still points at the faulting
-                        // instruction, which must be RETRIED now that the
-                        // page exists. So resume without touching RIP --
-                        // unlike the syscall path, which steps over `syscall`.
-                        continue;
-                    }
-                    std::fprintf(stderr,
-                        "linuxity: guest faulted at 0x%llx (SIGSEGV)%s\n",
-                        (unsigned long long)at,
-                        trap.fault_was_protection() ? " [protection]" : "");
-                    return 139;
-                }
-                case WhpStop::illegal:
-                    std::fprintf(stderr, "linuxity: guest executed an illegal "
-                                         "instruction (SIGILL)\n");
-                    return 132;
-                default:
-                    // Surface the RAW WHP exit reason, not just our bucket:
-                    // "reason 5" is useless when debugging, whereas
-                    // MemoryAccess vs UnrecoverableException vs
-                    // InvalidVpRegisterValue each point at a different bug.
-                    std::fprintf(stderr,
-                        "linuxity: guest stopped unexpectedly "
-                        "(WHP exit reason 0x%x, rip=0x%llx)\n",
-                        unsigned(cpu.last_exit().ExitReason),
-                        (unsigned long long)cpu.last_exit().VpContext.Rip);
-                    return 1;
-            }
-        }
-        if (!*got) break;   // exited
-
-        // Every syscall goes through the emulation layer. There is no host
-        // Linux kernel to forward to, so this IS the kernel for the guest.
-        const SysResult r = sys.service(f);
-        if (r.exited) {
-            std::fflush(stdout);
-            return r.exit_status;
-        }
-        if (verbose && r.ret == -win32::LNOSYS)
-            std::fprintf(stderr, "linuxity: ENOSYS for syscall %llu\n",
-                         (unsigned long long)f.regs.nr);
-
-        if (auto st = trap.resume(r.ret); !st) {
-            std::fprintf(stderr, "linuxity: could not resume the guest\n");
-            return 1;
-        }
-    }
-
+    const int ws = init.run();
     std::fflush(stdout);
-    return trap.exit_code();
+    tasks.exited(pid, ws);
+    // Anything pid 1 left running goes with it, before the machine does.
+    if (!tasks.shutdown(std::chrono::seconds(5))) {
+        std::fflush(nullptr);
+        ::TerminateProcess(::GetCurrentProcess(), UINT((ws & 0x7f) ? 128 + (ws & 0x7f) : (ws >> 8) & 0xff));
+    }
+    // Exit like a shell reports a child: the code, or 128 + the signal.
+    if (ws & 0x7f) {
+        const int sig = ws & 0x7f;
+        if (sig != abi::wire::kSigPipe && sig != abi::wire::kSigInt)
+            std::fprintf(stderr, "linuxity: the guest was killed by signal %d%s\n", sig,
+                         (ws & 0x80) ? " (core dumped)" : "");
+        return 128 + sig;
+    }
+    return (ws >> 8) & 0xff;
 }
+

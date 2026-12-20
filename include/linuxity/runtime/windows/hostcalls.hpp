@@ -113,8 +113,29 @@ public:
             case ClockId::monotonic_coarse:
             case ClockId::boottime:
                 return ok(from_qpc());
-            default:
+            case ClockId::process_cputime:
+            case ClockId::thread_cputime: {
+                // A guest process is one host thread, so its CPU time IS that
+                // thread's (user + kernel, in 100ns units).
+                FILETIME c{}, e{}, k{}, u{};
+                if (!::GetThreadTimes(::GetCurrentThread(), &c, &e, &k, &u))
+                    return err<Timespec>(win32::error_to_errno(::GetLastError()));
+                auto ticks = [](FILETIME f) {
+                    return static_cast<std::int64_t>((std::uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime);
+                };
+                const std::int64_t ns = (ticks(k) + ticks(u)) * 100;
+                return ok(Timespec{ns / abi::wire::kNsecPerSec, ns % abi::wire::kNsecPerSec});
+            }
+            case ClockId::realtime:
+            case ClockId::realtime_coarse:
                 return ok(from_filetime());
+        }
+        // CLOCK_REALTIME_ALARM (8), BOOTTIME_ALARM (9), TAI (11): the wall
+        // and boot clocks they are aliases of on a machine with no RTC alarm.
+        switch (static_cast<std::int32_t>(id)) {
+            case 8: case 11: return ok(from_filetime());
+            case 9:          return ok(from_qpc());
+            default:         return err<Timespec>(Errno::einval);
         }
     }
 
@@ -159,7 +180,7 @@ private:
     // pre-epoch clamping; that is exactly the drift a shared struct prevents.
     [[nodiscard]] static Timespec from_filetime() noexcept {
         FILETIME ft{};
-        ::GetSystemTimeAsFileTime(&ft);
+        ::GetSystemTimePreciseAsFileTime(&ft);
         return win32::from_filetime(ft);
     }
 

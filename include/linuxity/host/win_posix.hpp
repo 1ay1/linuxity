@@ -97,8 +97,8 @@ using ssize_t = std::intptr_t;
 #define S_IFLNK 0xa000
 #endif
 #ifndef S_ISLNK
-// HONEST: the CRT's stat never reports a symlink (see lstat below).
-#define S_ISLNK(m) (0)
+// EXACT: lstat reports a Cygwin-format link (host/win_symlink.hpp) as one.
+#define S_ISLNK(m) (((m) & 0xf000) == S_IFLNK)
 #endif
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
@@ -236,30 +236,16 @@ inline int mkdir(const char* path, unsigned /*mode*/) noexcept {
     return ::_mkdir(path);
 }
 
-// HONEST. The CRT never reports a symlink, so lstat and stat agree.
-inline int lstat(const char* path, struct ::stat* st) noexcept {
-    return ::stat(path, st);
-}
-
-// HONEST. No POSIX symlinks, so nothing is ever a link: EINVAL is exactly
-// what readlink(2) returns for an EXISTING non-symlink. A missing path is
-// still ENOENT -- the overlay's layer probe (FileNamespace::probe_link)
-// reads EINVAL as "present here", so an unconditional EINVAL made an empty
-// upper layer shadow every file of the lower.
-inline ssize_t readlink(const char* path, char* /*buf*/, std::size_t /*n*/) noexcept {
-    struct ::stat st{};
-    if (::stat(path, &st) != 0) return -1;   // errno from stat: ENOENT, ENOTDIR...
-    errno = EINVAL;
-    return -1;
-}
-
-// HONEST. EPERM is POSIX's "the filesystem does not support symlinks" --
-// what FAT on Linux answers, and what the core's link emulation (meta
-// store) already takes over from.
-inline int symlink(const char* /*target*/, const char* /*linkpath*/) noexcept {
-    errno = EPERM;
-    return -1;
-}
+// EXACT. Symlinks live in the Cygwin/MSYS2 format (host/win_symlink.hpp),
+// which needs no privilege: lstat reports one as S_IFLNK, readlink returns
+// its target, symlink creates one. A path that is NOT a link answers as
+// before -- readlink EINVAL for an existing file, ENOENT for a missing one
+// (the overlay's layer probe, FileNamespace::probe_link, reads EINVAL as
+// "present here", so an unconditional EINVAL made an empty upper layer
+// shadow every file of the lower).
+int lstat(const char* path, struct ::stat* st) noexcept;
+ssize_t readlink(const char* path, char* buf, std::size_t n) noexcept;
+int symlink(const char* target, const char* linkpath) noexcept;
 
 // HONEST: see uid_t above.
 inline uid_t getuid() noexcept { return 0; }

@@ -67,6 +67,8 @@ Current state, as asserted in each backend's header:
 | signal delivery to guest pid | yes | yes | no |
 | proc events (clone/exec/exit) | yes | no | no |
 
-`windows/` is core-only today. That was previously invisible — the loop's
-silent fallbacks hid it — and is now a documented fact with one place to
-update as each capability lands.
+`windows/` implements its own process model rather than the loop's optional
+capabilities: `windows/proc.hpp` runs every guest process as an address space
+(its own CR3) in ONE WHP partition, with fork, vfork/posix_spawn, execve (#!
+and PT_INTERP), wait, pipes and real signal delivery (rt_sigframe, handlers,
+rt_sigreturn). Not yet: threads, sockets, a copy-on-write `--persist` layer.

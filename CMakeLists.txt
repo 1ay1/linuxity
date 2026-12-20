@@ -75,6 +75,7 @@ target_link_libraries(linuxity_core INTERFACE linuxity_vibe)
 if(WIN32)
     add_library(linuxity_win_host STATIC
         src/host/win_posix.cpp
+        src/host/win_symlink.cpp
         src/host/win_entropy.cpp)
     target_include_directories(linuxity_win_host PUBLIC ${CMAKE_SOURCE_DIR}/include)
     target_compile_features(linuxity_win_host PUBLIC cxx_std_23)

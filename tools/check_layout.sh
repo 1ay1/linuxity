@@ -84,28 +84,24 @@ hits=$(grep -lE '^[[:space:]]*#[[:space:]]*include.*(<windows|<sys/|<dirent|runt
 #    Scoped to files that actually SWITCH on a syscall-number variable, so a
 #    switch over register indices or termios flags doesn't trip it.
 #
-#    KNOWN EXCEPTION, tracked not excused: windows/sys.hpp is a second
-#    dispatcher with 71 raw cases. It is being deleted in favour of routing
-#    WhpTrap through abi::Syscalls + WhpHostCalls (doc/SYSCALL_LAYER.md step
-#    5), which cannot be compile-verified without a Windows toolchain. Until
-#    then this reports but does not fail, and the COUNT is pinned so the file
-#    can only shrink -- if it grows, that is a new violation and this fails.
-win_raw_budget=71
+#    No exceptions. windows/sys.hpp was a second dispatcher with 71 raw
+#    cases (pinned here as a shrinking budget); it now decodes through Sysno
+#    like every other backend, so the budget is gone with it.
 for f in $(grep -rlE 'switch \((nr|sysno|regs_\.nr\(\)|f\.regs\.nr)' \
            include/linuxity src 2>/dev/null | grep -v '^include/linuxity/abi/'); do
     n=$(grep -cE 'case (SYS_[A-Za-z_0-9]+|[0-9]+):' "$f" 2>/dev/null || echo 0)
     [ "$n" -eq 0 ] && continue
-    if [ "$f" = "include/linuxity/runtime/windows/sys.hpp" ]; then
-        if [ "$n" -gt "$win_raw_budget" ]; then
-            note "$f grew to $n raw syscall cases (budget $win_raw_budget); use Sysno"
-        else
-            printf '  note: %s still has %s raw syscall cases (budget %s, shrinking to 0 -- see doc/SYSCALL_LAYER.md step 5)\n' \
-                "$f" "$n" "$win_raw_budget"
-        fi
-        continue
-    fi
     note "$f dispatches on raw syscall numbers ($n cases); use Sysno"
 done
+
+# 7b. fcntl/ioctl REQUEST numbers are guest ABI, named once in
+#    abi/wire/fcntl.hpp. They were literals in four files, and the Windows
+#    copy's `case 0..4` sent F_DUPFD_CLOEXEC (1030) to `default: return 0`
+#    -- a guest dup'ing with close-on-exec got its own stdin back.
+hits=$(grep -rnE '(0x5401|0x5413|0x802c542a|[^0-9x]1030[^0-9])' include/linuxity src 2>/dev/null \
+       | grep -v '^include/linuxity/abi/wire/' | grep -v '^include/linuxity/runtime/darwin/tty.hpp' \
+       | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+[ -n "$hits" ] && note "fcntl/ioctl number outside abi/wire/fcntl.hpp: $hits"
 
 # 8. A guest ABI struct is DECLARED once, in abi/wire/, and aliased elsewhere.
 #    struct timespec had three identical declarations (hostcalls.hpp,

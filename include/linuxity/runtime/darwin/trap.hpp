@@ -51,6 +51,7 @@
 #include "linuxity/abi/result.hpp"
 #include "linuxity/abi/syscall.hpp"
 #include "linuxity/abi/wire/at_flags.hpp"
+#include "linuxity/abi/wire/fcntl.hpp"
 #include "linuxity/abi/wire/fd_flags.hpp"
 #include "linuxity/abi/wire/dirent64.hpp"
 #include "linuxity/abi/wire/stat.hpp"
@@ -6153,9 +6154,12 @@ private:
     // properties of the guest fd, not the host file); status flags pass
     // through to the host file description.
     [[nodiscard]] std::int64_t do_fcntl(int gfd, std::uint64_t cmd, std::uint64_t arg) {
-        constexpr std::uint64_t kDupfd = 0, kGetfd = 1, kSetfd = 2, kGetfl = 3,
-                                kSetfl = 4, kDupfdCloexec = 1030;
-        constexpr std::uint64_t kFdCloexec = 1;
+        using abi::wire::Fcntl;
+        constexpr std::uint64_t kDupfd = abi::wire::bits(Fcntl::dupfd), kGetfd = abi::wire::bits(Fcntl::getfd),
+                                kSetfd = abi::wire::bits(Fcntl::setfd), kGetfl = abi::wire::bits(Fcntl::getfl),
+                                kSetfl = abi::wire::bits(Fcntl::setfl),
+                                kDupfdCloexec = abi::wire::bits(Fcntl::dupfd_cloexec);
+        constexpr std::uint64_t kFdCloexec = abi::wire::kFdCloexec;
 
         // The descriptor-flag and dup commands are properties of the GUEST
         // fd, so they are decided entirely inside the table -- one locked
@@ -6193,8 +6197,11 @@ private:
         // -- Record locks. F_SETLKW can BLOCK (that is the point: it waits
         //    for the holder to release), so it must run with no lock of ours
         //    held -- which is why the fd was resolved first.
-        constexpr std::uint64_t kGetlk = 5, kSetlk = 6, kSetlkw = 7;
-        constexpr std::uint64_t kOfdGetlk = 36, kOfdSetlk = 37, kOfdSetlkw = 38;
+        constexpr std::uint64_t kGetlk = abi::wire::bits(Fcntl::getlk), kSetlk = abi::wire::bits(Fcntl::setlk),
+                                kSetlkw = abi::wire::bits(Fcntl::setlkw);
+        constexpr std::uint64_t kOfdGetlk = abi::wire::bits(Fcntl::ofd_getlk),
+                                kOfdSetlk = abi::wire::bits(Fcntl::ofd_setlk),
+                                kOfdSetlkw = abi::wire::bits(Fcntl::ofd_setlkw);
         if (cmd == kGetlk || cmd == kSetlk || cmd == kSetlkw ||
             cmd == kOfdGetlk || cmd == kOfdSetlk || cmd == kOfdSetlkw) {
             const GuestRam ram = machine_.ram();

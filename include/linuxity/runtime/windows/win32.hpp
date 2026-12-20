@@ -130,56 +130,11 @@ struct WinOpen {
 }
 
 // -- struct stat -----------------------------------------------------------
-// The Linux x86-64 layout, field for field. The guest reads these bytes
-// directly, so the OFFSETS are the ABI -- hence the static_asserts below,
-// which are the only thing standing between a layout typo and a guest that
-// believes every file is a FIFO.
-struct LinuxStat {
-    std::uint64_t st_dev;
-    std::uint64_t st_ino;
-    std::uint64_t st_nlink;
-    std::uint32_t st_mode;
-    std::uint32_t st_uid;
-    std::uint32_t st_gid;
-    std::uint32_t __pad0;
-    std::uint64_t st_rdev;
-    std::int64_t  st_size;
-    std::int64_t  st_blksize;
-    std::int64_t  st_blocks;
-    std::int64_t  st_atime;
-    std::int64_t  st_atime_nsec;
-    std::int64_t  st_mtime;
-    std::int64_t  st_mtime_nsec;
-    std::int64_t  st_ctime;
-    std::int64_t  st_ctime_nsec;
-    std::int64_t  __unused[3];
-};
-static_assert(sizeof(LinuxStat) == 144);
-// ...and against the ONE layout authority (abi/wire/stat.hpp), so this struct
-// and the offsets the portable dispatcher pokes can never disagree. x86-64
-// puts st_nlink BEFORE st_mode, which is why this layout differs from
-// darwin's -- both are correct, and that is exactly why they need a shared
-// definition to be checked against.
-static_assert(sizeof(LinuxStat) == abi::wire::kStatX86_64.size);
-static_assert(offsetof(LinuxStat, st_mode) == abi::wire::kStatX86_64.mode);
-static_assert(offsetof(LinuxStat, st_uid)  == abi::wire::kStatX86_64.uid);
-static_assert(offsetof(LinuxStat, st_gid)  == abi::wire::kStatX86_64.gid);
-static_assert(sizeof(LinuxStat::st_mode) == abi::wire::kStatX86_64.mode_width);
-static_assert(offsetof(LinuxStat, st_mode) == 24,
-              "st_mode offset is the ABI; 24 on x86-64 Linux");
-static_assert(offsetof(LinuxStat, st_uid) == 28);
-static_assert(offsetof(LinuxStat, st_size) == 48);
-static_assert(offsetof(LinuxStat, st_mtime) == 88);
-
-// Linux st_mode type bits.
-inline constexpr std::uint32_t kSIfifo  = 0x1000;
-inline constexpr std::uint32_t kSIfchr  = 0x2000;
-inline constexpr std::uint32_t kSIfdir  = 0x4000;
-inline constexpr std::uint32_t kSIfblk  = 0x6000;
-inline constexpr std::uint32_t kSIfreg  = 0x8000;
-inline constexpr std::uint32_t kSIflnk  = 0xa000;
-inline constexpr std::uint32_t kSIfsock = 0xc000;
-
+// There is no Windows-side `struct stat` layout any more: this file used to
+// carry a third copy (LinuxStat, x86-64) beside abi/wire/stat.hpp's
+// encoders. A backend now produces abi::wire::StatFields -- values, no
+// offsets -- and abi::wire::encode_stat/encode_statx turn them into bytes,
+// the same encoders the portable dispatcher uses.
 // -- time ------------------------------------------------------------------
 // Windows FILETIME counts 100ns ticks since 1601-01-01; Linux counts seconds
 // since 1970-01-01. The gap is 11644473600 seconds, and getting it wrong is
@@ -213,44 +168,37 @@ using LinuxTimespec = abi::wire::Timespec;
     return ft;
 }
 
-// Fill a Linux struct stat from Win32 metadata.
+// Win32 metadata -> the shared StatFields.
 //
 // st_mode: Windows has no POSIX permission bits, so inventing them is
-// unavoidable. We report 0755 for directories and executables, 0644
-// otherwise, and honor FILE_ATTRIBUTE_READONLY by clearing the write bits --
-// which is the one permission signal Win32 actually carries. Reporting 0777
-// for everything would be simpler and would make the guest's `test -w`
-// lie.
-[[nodiscard]] inline LinuxStat stat_from_win(
-        const BY_HANDLE_FILE_INFORMATION& bhfi) noexcept {
-    LinuxStat s{};
+// unavoidable. We report 0755 for directories, 0644 otherwise (the syscall
+// layer raises a file to 0755 when it is something exec would run), and
+// honor FILE_ATTRIBUTE_READONLY by clearing the write bits -- the one
+// permission signal Win32 actually carries. 0777 for everything would make
+// the guest's `test -w` lie.
+[[nodiscard]] inline abi::wire::StatFields stat_from_win(const BY_HANDLE_FILE_INFORMATION& bhfi) noexcept {
+    using abi::wire::FileType;
+    abi::wire::StatFields s;
     const bool dir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     const bool link = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    const bool ro = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
-
     std::uint32_t perm = dir ? 0755u : 0644u;
-    if (ro) perm &= ~0222u;
-
-    s.st_mode = (link ? kSIflnk : dir ? kSIfdir : kSIfreg) | perm;
-    s.st_dev = bhfi.dwVolumeSerialNumber;
-    s.st_ino = (std::uint64_t(bhfi.nFileIndexHigh) << 32) | bhfi.nFileIndexLow;
-    s.st_nlink = bhfi.nNumberOfLinks ? bhfi.nNumberOfLinks : 1;
-    s.st_uid = 0;
-    s.st_gid = 0;
-    s.st_size = std::int64_t((std::uint64_t(bhfi.nFileSizeHigh) << 32) |
-                             bhfi.nFileSizeLow);
-    s.st_blksize = 4096;
-    // Linux counts 512-byte blocks regardless of st_blksize.
-    s.st_blocks = (s.st_size + 511) / 512;
-
-    const auto at = from_filetime(bhfi.ftLastAccessTime);
-    const auto mt = from_filetime(bhfi.ftLastWriteTime);
-    // Windows has no ctime (inode-change time); ftCreationTime is a BIRTH
-    // time, which is a different thing. Using mtime is the lesser lie --
-    // `make` compares mtimes, and a creation time would break rebuilds.
-    s.st_atime = at.sec;  s.st_atime_nsec = at.nsec;
-    s.st_mtime = mt.sec;  s.st_mtime_nsec = mt.nsec;
-    s.st_ctime = mt.sec;  s.st_ctime_nsec = mt.nsec;
+    if (bhfi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) perm &= ~0222u;
+    s.mode = abi::wire::bits(link ? FileType::symlink : dir ? FileType::dir : FileType::regular) | perm;
+    s.dev = bhfi.dwVolumeSerialNumber;
+    s.ino = (std::uint64_t(bhfi.nFileIndexHigh) << 32) | bhfi.nFileIndexLow;
+    s.nlink = bhfi.nNumberOfLinks ? bhfi.nNumberOfLinks : 1;
+    s.size = (std::uint64_t(bhfi.nFileSizeHigh) << 32) | bhfi.nFileSizeLow;
+    s.blksize = 4096;
+    s.blocks = std::int64_t((s.size + 511) / 512);   // 512-byte units, whatever blksize says
+    auto ns = [](FILETIME ft) {
+        const auto t = from_filetime(ft);
+        return t.sec * abi::wire::kNsecPerSec + t.nsec;
+    };
+    s.atime_ns = ns(bhfi.ftLastAccessTime);
+    s.mtime_ns = ns(bhfi.ftLastWriteTime);
+    // NTFS has no inode-change time; ftCreationTime is a BIRTH time. mtime
+    // is the lesser lie -- `make` compares mtimes, a birth time breaks it.
+    s.ctime_ns = s.mtime_ns;
     return s;
 }
 
@@ -410,14 +358,6 @@ inline constexpr std::uint64_t kProtRead  = abi::wire::bits(abi::wire::Prot::rea
 inline constexpr std::uint64_t kProtWrite = abi::wire::bits(abi::wire::Prot::write);
 inline constexpr std::uint64_t kProtExec  = abi::wire::bits(abi::wire::Prot::exec);
 
-// Linux PROT_* -> the PTE bits our page tables use. Note that x86-64 paging
-// cannot express "execute but not read": a readable page is always readable,
-// so PROT_EXEC implies read. Saying so here beats a surprise later.
-struct PteProt { bool writable; bool executable; };
-
-[[nodiscard]] constexpr PteProt translate_prot(std::uint64_t prot) noexcept {
-    return PteProt{(prot & kProtWrite) != 0, (prot & kProtExec) != 0};
-}
 
 } // namespace lx::runtime::win32
 

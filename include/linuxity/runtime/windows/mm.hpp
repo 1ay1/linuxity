@@ -8,17 +8,16 @@
 //
 // Three pieces, and the split matters:
 //
-//   FrameAllocator  guest-PHYSICAL page allocation. A bitmap over the RAM we
-//                   got from WHvMapGpaRange. This is the "physical memory" a
-//                   real kernel's buddy allocator hands out.
-//   VmaMap          guest-VIRTUAL bookkeeping (runtime/shared/address_space.hpp, shared
-//                   with the macOS backend because the semantics are
+//   frame pool      guest-PHYSICAL page allocation, the machine's (vm.hpp),
+//                   shared by every process -- the "physical memory" a real
+//                   kernel's buddy allocator hands out.
+//   AddressSpace    guest-VIRTUAL bookkeeping (runtime/shared/address_space.hpp,
+//                   shared with the macOS backend because the semantics are
 //                   identical -- that header is deliberately host-agnostic).
-//   WhpMm           glues them: pick a VA, allocate frames, install PTEs.
+//   WhpMm           ONE process's address space: its page-table root, its
+//                   VMAs, and the glue -- pick a VA, take frames, install PTEs.
 //
-// WHY NOT IDENTITY-MAP EVERYTHING. The loader identity-maps (GVA == GPA)
-// because an ELF's p_vaddr is fixed and it keeps image loading trivial. But
-// mmap cannot: a guest asking for 1 GiB of anonymous memory on a 256 MiB
+// LAZY BY DEFAULT. A guest asking for 1 GiB of anonymous memory on a 256 MiB
 // guest must get it ONLY if it actually touches less than that, and Linux's
 // overcommit means `malloc(1GB)` succeeding is normal. So mmap allocates
 // frames LAZILY -- the VMA is recorded and PTEs are installed on demand when
@@ -43,6 +42,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 namespace lx::runtime {
@@ -57,93 +58,95 @@ inline constexpr std::uint64_t kMapAnonymous = abi::wire::bits(abi::wire::MapFla
 inline constexpr std::uint64_t kMapNoReserve = abi::wire::bits(abi::wire::MapFlag::noreserve);
 inline constexpr std::uint64_t kMapStack     = abi::wire::bits(abi::wire::MapFlag::stack);
 
-// -- Guest physical frame allocator ---------------------------------------
-// A bitmap over the pages of guest RAM. Simple and deliberately so: the
-// interesting correctness lives in the VMA map above it, and a bitmap makes
-// "is this frame free" answerable without walking anything.
-class FrameAllocator {
-public:
-    void init(std::uint64_t ram_bytes, std::uint64_t reserved_below,
-              std::uint64_t reserved_above) {
-        pages_ = ram_bytes >> kPageShift;
-        bits_.assign((pages_ + 63) / 64, 0);
-        // Everything below the guest floor (page tables, GDT) and above the
-        // table arena is permanently taken.
-        reserve_range(0, reserved_below);
-        if (reserved_above < ram_bytes)
-            reserve_range(reserved_above, ram_bytes);
-        low_hint_ = reserved_below >> kPageShift;
-    }
-
-    // Mark [beg, end) as in use, so the loader's identity-mapped image is
-    // never handed out again by mmap.
-    void reserve_range(std::uint64_t beg, std::uint64_t end) {
-        for (std::uint64_t p = beg >> kPageShift;
-             p < ((end + kPageMask) >> kPageShift) && p < pages_; ++p)
-            set(p);
-    }
-
-    // One free frame, or 0 (which is never a valid guest frame here, since
-    // the page tables live at gpa 0).
-    [[nodiscard]] std::uint64_t alloc() {
-        for (std::uint64_t p = low_hint_; p < pages_; ++p)
-            if (!test(p)) { set(p); low_hint_ = p + 1; return p << kPageShift; }
-        // Wrap: a long-running guest frees and reallocates, so starting over
-        // from the floor is required, not optional.
-        for (std::uint64_t p = 0; p < low_hint_ && p < pages_; ++p)
-            if (!test(p)) { set(p); return p << kPageShift; }
-        return 0;
-    }
-
-    void free(std::uint64_t gpa) {
-        const std::uint64_t p = gpa >> kPageShift;
-        if (p < pages_) {
-            clear(p);
-            if (p < low_hint_) low_hint_ = p;
-        }
-    }
-
-    [[nodiscard]] std::uint64_t free_pages() const noexcept {
-        std::uint64_t n = 0;
-        for (std::uint64_t p = 0; p < pages_; ++p) if (!test(p)) ++n;
-        return n;
-    }
-    [[nodiscard]] std::uint64_t total_pages() const noexcept { return pages_; }
-
-private:
-    void set(std::uint64_t p)   { bits_[p >> 6] |=  (1ull << (p & 63)); }
-    void clear(std::uint64_t p) { bits_[p >> 6] &= ~(1ull << (p & 63)); }
-    [[nodiscard]] bool test(std::uint64_t p) const {
-        return (bits_[p >> 6] >> (p & 63)) & 1;
-    }
-
-    std::uint64_t pages_{0};
-    std::uint64_t low_hint_{0};
-    std::vector<std::uint64_t> bits_;
-};
-
 // -- The memory manager ---------------------------------------------------
 class WhpMm {
 public:
-    WhpMm(WhpMachine& vm) noexcept : vm_{vm} {}
+    explicit WhpMm(WhpMachine& vm) noexcept : vm_{vm} {}
+    WhpMm(const WhpMm&) = delete;
+    WhpMm& operator=(const WhpMm&) = delete;
+    // Exit and execve: every frame and table page goes back to the pool.
+    ~WhpMm() {
+        if (root_ != 0) vm_.free_space(root_);
+    }
 
-    // `image_end` is where the program image stops: brk starts there, and the
-    // mmap arena is placed above it but below the stack.
-    void init(std::uint64_t image_end, std::uint64_t mmap_top) {
-        const std::uint64_t ram = vm_.ram().size();
-        frames_.init(ram, kGuestFloor, vm_.table_arena_base());
-        // The loader's image is identity-mapped, so those frames are taken.
-        frames_.reserve_range(0, image_end);
-
+    // `brk_base` is where the heap starts (just past the program image; the
+    // loader may move it with set_brk_base once the image is in), and
+    // `mmap_top` is the ceiling the mmap arena grows down from.
+    //
+    // EVERY guest page -- the loaded image and the stack included -- comes
+    // from the frame pool and is entered at its own virtual address. The
+    // loader used to identity-map (GVA == GPA), which pinned the address
+    // space to the size of guest RAM, and reserved [0, image_end) of frames
+    // for it: with ld.so placed near the top of RAM that reserved nearly ALL
+    // of it, leaving the guest ~16 MiB of real memory, and the stack's frames
+    // were never reserved at all, so a big enough mmap was handed the
+    // stack's own pages.
+    [[nodiscard]] bool init(std::uint64_t brk_base, std::uint64_t mmap_top) {
+        if (root_ == 0 && (root_ = vm_.alloc_frame()) == 0) return false;
         // AddressSpace owns ALL the virtual bookkeeping: brk growth (with
         // the ceiling_above subtlety that keeps malloc from falling back to
         // mmap for everything), top-down gap placement, and the VMA
         // splitting that munmap of a range's middle requires. We deliberately
         // do not reimplement any of it -- this class only adds the physical
         // half (frames + PTEs) that the macOS backend gets from hv_vm_map.
-        space_.reset((image_end + kPageMask) & ~kPageMask, mmap_top & ~kPageMask);
-        brk_floor_ = (image_end + kPageMask) & ~kPageMask;
+        space_.reset(page_up(brk_base), page_down(mmap_top));
+        brk_floor_ = page_up(brk_base);
+        return true;
     }
+
+    // Move the heap's start once the program image is known (the loader maps
+    // the image first, because only then does it know where the image ends).
+    void set_brk_base(std::uint64_t base) {
+        base = page_up(base);
+        auto a = space_.arena();
+        a.low = a.brk_base = base;
+        space_.restore(space_.vmas(), base, a);
+        brk_floor_ = base;
+    }
+
+    // fork(): become a copy of `parent`'s address space. Same VMAs, same
+    // break, and every page the parent has backed copied into a fresh frame
+    // of the pool, mapped at the same virtual address with the same
+    // protection. A shell's footprint (a few MiB) copies in about a
+    // millisecond; pages the parent never touched stay lazy in both.
+    [[nodiscard]] bool fork_from(const WhpMm& parent) {
+        if (root_ == 0 && (root_ = vm_.alloc_frame()) == 0) return false;
+        space_ = parent.space_;
+        brk_floor_ = parent.brk_floor_;
+        bool ok = true;
+        const GuestRam& ram = vm_.ram();
+        vm_.for_each_leaf(parent.root_, [&](std::uint64_t gva, std::uint64_t pte) {
+            if (!ok) return;
+            const std::uint64_t frame = vm_.alloc_frame();
+            auto dst = ram.at_table(frame, kPageSize);
+            auto src = ram.at_table(pte & kPteAddrMask, kPageSize);
+            if (frame == 0 || dst.empty() || src.empty()) { ok = false; return; }
+            std::memcpy(dst.data(), src.data(), kPageSize);
+            ok = vm_.map_page_at(root_, gva, frame, (pte & kPteWrite) != 0, (pte & kPteNx) == 0);
+            if (!ok) vm_.free_frame(frame);
+        });
+        return ok;
+    }
+
+    // Guest memory as a KERNEL sees it: a promised-but-untouched page is
+    // faulted in by a copy, as copy_to_user does (see GuestMemView::
+    // with_fill). The syscall layer and the loader both go through this, so
+    // neither can reach memory the guest could not have reached itself.
+    [[nodiscard]] GuestMemView mem() noexcept {
+        return vm_.mem(root_).with_fill(
+            [](void* mm, std::uint64_t gva) {
+                return static_cast<WhpMm*>(mm)->handle_fault(gva);
+            },
+            this);
+    }
+    [[nodiscard]] WhpMachine& machine() noexcept { return vm_; }
+    // This address space's PML4: what a vCPU running it has in CR3.
+    [[nodiscard]] std::uint64_t root() const noexcept { return root_; }
+    // Bumped whenever a translation a vCPU may have cached goes away (a page
+    // unmapped or moved, write or exec dropped). Each vCPU running this space
+    // compares it with the value it last flushed at (WhpCpu::flush_tlb), so
+    // two CLONE_VM processes each catch the other's changes.
+    [[nodiscard]] std::uint64_t tlb_generation() const noexcept { return tlb_gen_; }
 
     // Record a region the LOADER mapped, not us (ELF segments, the startup
     // stack). It must appear in the VMA map even though it sits below the
@@ -165,7 +168,6 @@ public:
 
     [[nodiscard]] std::uint64_t brk_current() const noexcept { return space_.brk(); }
     [[nodiscard]] const AddressSpace& space() const noexcept { return space_; }
-    [[nodiscard]] FrameAllocator& frames() noexcept { return frames_; }
 
     // -- brk(2) ------------------------------------------------------------
     // brk(0) reports the break; brk(addr) moves it. glibc's malloc uses brk
@@ -253,6 +255,39 @@ public:
         return 0;
     }
 
+    // mremap(2), the moving and growing cases glibc's realloc of a large
+    // block relies on: a new range, the pages copied, the old one gone. A
+    // shrink unmaps the tail in place.
+    [[nodiscard]] std::int64_t do_mremap(std::uint64_t old, std::uint64_t old_len,
+                                         std::uint64_t new_len, std::uint64_t flags) {
+        constexpr std::uint64_t kMayMove = 1;
+        if ((old & kPageMask) || new_len == 0) return -win32::LINVAL;
+        old_len = page_up(old_len);
+        new_len = page_up(new_len);
+        const Vma* v = space_.find(old);
+        if (!v || v->end < old + old_len) return -win32::LFAULT;
+        if (new_len <= old_len) {
+            if (new_len < old_len) (void)do_munmap(old + new_len, old_len - new_len);
+            return std::int64_t(old);
+        }
+        if (!(flags & kMayMove)) return -win32::LNOMEM;
+        const GuestProt gp = v->prot;
+        const std::uint64_t at = space_.map(0, new_len, gp, false, true);
+        if (at == AddressSpace::kFail) return -win32::LNOMEM;
+        // Move the frames rather than copy the bytes: re-point each PTE.
+        for (std::uint64_t off = 0; off < old_len; off += kPageSize) {
+            const auto w = vm_.mmu(root_).translate(old + off);
+            if (!w.present) continue;
+            if (!vm_.map_page_at(root_, at + off, w.gpa, has(gp, GuestProt::write),
+                                 has(gp, GuestProt::exec)))
+                return -win32::LNOMEM;
+            vm_.unmap_page(root_, old + off);
+            ++tlb_gen_;
+        }
+        space_.unmap(old, old_len);
+        return std::int64_t(at);
+    }
+
     // -- The soft-fault path ----------------------------------------------
     // A memory-access exit inside a known VMA is a page we promised but have
     // not backed yet (lazy anonymous memory, or a lazily grown brk). Fill it
@@ -278,9 +313,27 @@ public:
                           has(gp, GuestProt::exec));
     }
 
-    // Report free guest memory, for /proc/meminfo and sysinfo(2).
-    [[nodiscard]] std::uint64_t free_bytes() const noexcept {
-        return frames_.free_pages() << kPageShift;
+    // Report free guest memory (the whole machine's), for /proc/meminfo and
+    // sysinfo(2).
+    [[nodiscard]] std::uint64_t free_bytes() const { return vm_.free_bytes(); }
+
+    // mincore(2): one byte per page, 1 if backed. ENOMEM if any page in the
+    // range is not MAPPED -- and that error is the contract, not a detail:
+    // gnulib finds the stack's extent by walking mincore downward until it
+    // fails, so answering 0 for everything sent grep into a walk across the
+    // whole 128 TiB address space at 100% CPU.
+    [[nodiscard]] std::int64_t do_mincore(std::uint64_t addr, std::uint64_t len, std::vector<std::byte>& out) {
+        if (addr & kPageMask) return -win32::LINVAL;
+        const std::uint64_t n = page_up(len) >> kPageShift;
+        if (n > (1u << 20)) return -win32::LNOMEM;
+        out.assign(std::size_t(n), std::byte{0});
+        const Mmu mmu = vm_.mmu(root_);
+        for (std::uint64_t i = 0; i < n; ++i) {
+            const std::uint64_t p = addr + (i << kPageShift);
+            if (!space_.find(p) && !is_in_brk(p)) return -win32::LNOMEM;
+            if (mmu.translate(p).present) out[std::size_t(i)] = std::byte{1};
+        }
+        return 0;
     }
 
 private:
@@ -299,20 +352,18 @@ private:
         return page >= brk_floor_ && page < page_up(space_.brk());
     }
 
-    // Back [base, base+len) with fresh frames and install PTEs. Frames are
-    // zeroed, because a guest must never see another mapping's bytes -- that
-    // is both an information leak and a source of nondeterminism.
+    // Back [base, base+len) with fresh frames and install PTEs. The pool
+    // hands frames out zeroed (WhpMachine::alloc_frame).
     [[nodiscard]] bool back_range(std::uint64_t base, std::uint64_t len,
                                   bool writable, bool executable) {
+        const Mmu mmu = vm_.mmu(root_);
         for (std::uint64_t off = 0; off < len; off += kPageSize) {
             const std::uint64_t gva = base + off;
-            if (vm_.mmu().translate(gva).present) continue;   // already backed
-            const std::uint64_t frame = frames_.alloc();
+            if (mmu.translate(gva).present) continue;   // already backed
+            const std::uint64_t frame = vm_.alloc_frame();
             if (frame == 0) return false;
-            if (auto z = vm_.ram().at_table(frame, kPageSize); !z.empty())
-                std::memset(z.data(), 0, kPageSize);
-            if (!vm_.map_page_at(gva, frame, writable, executable)) {
-                frames_.free(frame);
+            if (!vm_.map_page_at(root_, gva, frame, writable, executable)) {
+                vm_.free_frame(frame);
                 return false;
             }
         }
@@ -320,48 +371,61 @@ private:
     }
 
     void unmap_range(std::uint64_t base, std::uint64_t len) {
+        const Mmu mmu = vm_.mmu(root_);
         for (std::uint64_t off = 0; off < len; off += kPageSize) {
             const std::uint64_t gva = base + off;
-            const auto w = vm_.mmu().translate(gva);
+            const auto w = mmu.translate(gva);
             if (!w.present) continue;
-            // Never recycle a frame belonging to the identity-mapped image:
-            // those were reserved at init and are not ours to hand out.
-            if (w.gpa != gva) frames_.free(w.gpa);
-            vm_.unmap_page(gva);
+            vm_.unmap_page(root_, gva);
+            vm_.free_frame(w.gpa);
+            ++tlb_gen_;
         }
     }
 
     [[nodiscard]] bool reprotect(std::uint64_t base, std::uint64_t len,
                                  bool writable, bool executable) {
+        const Mmu mmu = vm_.mmu(root_);
         for (std::uint64_t off = 0; off < len; off += kPageSize) {
             const std::uint64_t gva = base + off;
-            const auto w = vm_.mmu().translate(gva);
+            const auto w = mmu.translate(gva);
             if (!w.present) continue;   // unbacked; prot lives in the VMA
-            if (!vm_.map_page_at(gva, w.gpa, writable, executable)) return false;
+            if (!vm_.map_page_at(root_, gva, w.gpa, writable, executable)) return false;
+            ++tlb_gen_;
         }
         return true;
     }
 
     [[nodiscard]] bool fill_from_file(std::uint64_t base, std::uint64_t len,
                                       HANDLE file, std::uint64_t offset) {
-        LARGE_INTEGER pos{};
-        pos.QuadPart = LONGLONG(offset);
-        if (!::SetFilePointerEx(file, pos, nullptr, FILE_BEGIN)) return false;
+        // A mapping must not move the descriptor's offset (mmap(2) leaves it
+        // alone), so read positionally and put the pointer back.
+        LARGE_INTEGER here{};
+        if (!::SetFilePointerEx(file, LARGE_INTEGER{}, &here, FILE_CURRENT)) return false;
+        struct Restore {
+            HANDLE f; LARGE_INTEGER at;
+            ~Restore() { ::SetFilePointerEx(f, at, nullptr, FILE_BEGIN); }
+        } restore{file, here};
         for (std::uint64_t off = 0; off < len; off += kPageSize) {
-            auto win = vm_.mem().at(base + off, kPageSize);
+            auto win = vm_.mem(root_).at(base + off, kPageSize);
             if (win.empty()) continue;
+            OVERLAPPED ov{};
+            ov.Offset = DWORD((offset + off) & 0xffffffffu);
+            ov.OffsetHigh = DWORD((offset + off) >> 32);
             DWORD got = 0;
-            if (!::ReadFile(file, win.data(), DWORD(win.size()), &got, nullptr))
+            if (!::ReadFile(file, win.data(), DWORD(win.size()), &got, &ov)) {
+                if (::GetLastError() == ERROR_HANDLE_EOF) break;
                 return false;
+            }
             if (got == 0) break;        // EOF: the rest stays zero
         }
         return true;
     }
 
     WhpMachine& vm_;
-    FrameAllocator frames_;
+    std::uint64_t root_{0};
     AddressSpace space_;
     std::uint64_t brk_floor_{0};
+    std::uint64_t tlb_gen_{0};
 };
 
 } // namespace lx::runtime

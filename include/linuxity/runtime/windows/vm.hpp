@@ -36,12 +36,23 @@
 //     is a syscall, anything else is a real #UD and becomes SIGILL.
 //
 // THE SPLIT, which mirrors hvf_vm.hpp because SMP forces it:
-//   WhpMachine -- the partition + guest RAM + page tables. One per process,
-//                 shared by every vCPU.
+//   WhpMachine -- the partition, guest-PHYSICAL RAM and its frame pool. ONE
+//                 per guest machine, shared by every guest process -- exactly
+//                 a computer's RAM under a kernel. Each guest process is an
+//                 ADDRESS SPACE in it: its own page-table root (CR3), built
+//                 from frames of the shared pool.
 //   WhpCpu     -- one vCPU: its index and run loop. WHP ties a vCPU to no
 //                 particular thread, but we keep the "one guest thread = one
 //                 host thread = one vCPU" model so the OS schedules guest
 //                 threads across real cores.
+//
+// WHY ONE PARTITION, NOT ONE PER PROCESS. Measured on Windows 11: a host
+// process can map guest RAM into ONE partition; WHvMapGpaRange into a second
+// fails with 0xC0370008 whatever the size or vCPU count. A partition per
+// guest process therefore cannot work, and it would be the wrong model
+// anyway -- it gives every process a private copy of "physical" memory and
+// makes fork a copy of the whole machine. One RAM, many page-table roots is
+// what a kernel does, and fork is then "new root, copy the frames".
 //
 // No syscall knowledge lives here. This is the "CPU + RAM" layer that the
 // trap backend (whp_trap.hpp) and the loader build on.
@@ -54,10 +65,14 @@
 #include "linuxity/runtime/windows/mem.hpp"
 #include "linuxity/runtime/windows/regs.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace lx::runtime {
 
@@ -84,9 +99,78 @@ inline constexpr std::uint64_t kGuestFloor  = 0x20'0000;   // 2MiB
 inline constexpr std::uint16_t kSelUserCode = 0x23;  // index 4, RPL 3
 inline constexpr std::uint16_t kSelUserData = 0x1b;  // index 3, RPL 3
 
+// -- Guest physical frame allocator ---------------------------------------
+// A bitmap over the pages of guest RAM. Simple and deliberately so: the
+// interesting correctness lives in the VMA map above it, and a bitmap makes
+// "is this frame free" answerable without walking anything. Every frame --
+// a page of guest memory or a page of some process's page tables -- comes
+// from here, so a frame can never be both.
+class FrameAllocator {
+public:
+    void init(std::uint64_t ram_bytes, std::uint64_t reserved_below,
+              std::uint64_t reserved_above) {
+        pages_ = ram_bytes >> kPageShift;
+        bits_.assign((pages_ + 63) / 64, 0);
+        // Everything below the guest floor (the boot tables, the GDT) is
+        // permanently taken, as is anything above `reserved_above`.
+        reserve_range(0, reserved_below);
+        if (reserved_above < ram_bytes)
+            reserve_range(reserved_above, ram_bytes);
+        low_hint_ = reserved_below >> kPageShift;
+    }
+
+    void reserve_range(std::uint64_t beg, std::uint64_t end) {
+        for (std::uint64_t p = beg >> kPageShift;
+             p < ((end + kPageMask) >> kPageShift) && p < pages_; ++p)
+            set(p);
+    }
+
+    // One free frame, or 0 (never a valid frame: gpa 0 is the boot root).
+    [[nodiscard]] std::uint64_t alloc() {
+        for (std::uint64_t p = low_hint_; p < pages_; ++p)
+            if (!test(p)) { set(p); low_hint_ = p + 1; return p << kPageShift; }
+        // Wrap: a long-running guest frees and reallocates, so starting over
+        // from the floor is required, not optional.
+        for (std::uint64_t p = 0; p < low_hint_ && p < pages_; ++p)
+            if (!test(p)) { set(p); return p << kPageShift; }
+        return 0;
+    }
+
+    void free(std::uint64_t gpa) {
+        const std::uint64_t p = gpa >> kPageShift;
+        if (p < pages_) {
+            clear(p);
+            if (p < low_hint_) low_hint_ = p;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t free_pages() const noexcept {
+        std::uint64_t n = 0;
+        for (std::uint64_t p = 0; p < pages_; ++p) if (!test(p)) ++n;
+        return n;
+    }
+    [[nodiscard]] std::uint64_t total_pages() const noexcept { return pages_; }
+
+private:
+    void set(std::uint64_t p)   { bits_[p >> 6] |=  (1ull << (p & 63)); }
+    void clear(std::uint64_t p) { bits_[p >> 6] &= ~(1ull << (p & 63)); }
+    [[nodiscard]] bool test(std::uint64_t p) const {
+        return (bits_[p >> 6] >> (p & 63)) & 1;
+    }
+
+    std::uint64_t pages_{0};
+    std::uint64_t low_hint_{0};
+    std::vector<std::uint64_t> bits_;
+};
+
 // -- The machine -----------------------------------------------------------
 class WhpMachine {
 public:
+    // The vCPUs one machine can run at once -- the most guest processes
+    // alive together. Slots are recycled as processes exit.
+    static constexpr std::uint32_t kMaxVcpus = 64;
+    static constexpr std::uint32_t kNoVcpu = ~0u;
+
     WhpMachine() = default;
     WhpMachine(const WhpMachine&) = delete;
     WhpMachine& operator=(const WhpMachine&) = delete;
@@ -157,25 +241,38 @@ public:
             return err(Errno::eperm);
         }
 
-        // Back guest RAM with host pages. VirtualAlloc rather than `new`
-        // because WHvMapGpaRange pins whole pages and wants page alignment.
+        // Back guest RAM with host pages: RESERVED for the whole size, and
+        // COMMITTED only where something lives (the private tables now, each
+        // frame as the memory manager hands it out). Committing everything
+        // up front charged every guest process its full RAM size against the
+        // host's commit limit -- 2 GiB for a `ls` -- so a pipeline of a few
+        // processes exhausted a 32 GiB machine. A hypervisor that refuses to
+        // map reserved-only memory gets the old eager commit instead.
         host_ram_ = static_cast<std::byte*>(::VirtualAlloc(
-            nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            nullptr, bytes, MEM_RESERVE, PAGE_READWRITE));
         if (!host_ram_) { destroy(); return err(Errno::enomem); }
         ram_bytes_ = bytes;
-
-        if (FAILED(whp().MapGpaRange(
-                part_, host_ram_, 0, bytes,
-                WHV_MAP_GPA_RANGE_FLAGS(WHvMapGpaRangeFlagRead |
-                                        WHvMapGpaRangeFlagWrite |
-                                        WHvMapGpaRangeFlagExecute)))) {
+        committed_.assign(std::size_t((bytes + kCommitChunk - 1) / kCommitChunk), false);
+        if (!commit(0, kGuestFloor)) {
             destroy();
             return err(Errno::enomem);
+        }
+
+        const auto flags = WHV_MAP_GPA_RANGE_FLAGS(WHvMapGpaRangeFlagRead |
+                                                   WHvMapGpaRangeFlagWrite |
+                                                   WHvMapGpaRangeFlagExecute);
+        if (FAILED(whp().MapGpaRange(part_, host_ram_, 0, bytes, flags))) {
+            if (!commit(0, bytes) ||
+                FAILED(whp().MapGpaRange(part_, host_ram_, 0, bytes, flags))) {
+                destroy();
+                return err(Errno::enomem);
+            }
         }
 
         ram_ = GuestRam{host_ram_, ram_bytes_, kGuestFloor};
         if (auto st = build_tables(); !st) { destroy(); return st; }
         mmu_ = Mmu{ram_, kPml4Gpa};
+        frames_.init(ram_bytes_, kGuestFloor, ram_bytes_);
         return ok();
     }
 
@@ -186,6 +283,9 @@ public:
             host_ram_ = nullptr;
             ram_bytes_ = 0;
         }
+        committed_.clear();
+        frames_ = FrameAllocator{};
+        vcpus_used_ = 0;
         if (part_) {
             (void)whp().DeletePartition(part_);
             part_ = nullptr;
@@ -196,41 +296,47 @@ public:
 
     [[nodiscard]] WHV_PARTITION_HANDLE partition() const noexcept { return part_; }
     [[nodiscard]] const GuestRam& ram() const noexcept { return ram_; }
-    [[nodiscard]] const Mmu& mmu() const noexcept { return mmu_; }
-    [[nodiscard]] GuestMemView mem() const noexcept { return GuestMemView{ram_, mmu_}; }
+    // The view through one address space's page tables (kPml4Gpa: the boot
+    // root, which `check` and the low-level tests use).
+    [[nodiscard]] Mmu mmu(std::uint64_t root = kPml4Gpa) const noexcept { return Mmu{ram_, root}; }
+    [[nodiscard]] GuestMemView mem(std::uint64_t root = kPml4Gpa) const noexcept {
+        return GuestMemView{ram_, mmu(root)};
+    }
     [[nodiscard]] bool live() const noexcept { return part_ != nullptr; }
 
-    // Map [gva, gva+len) as 4KiB user pages onto the identical gpa, with the
-    // requested permissions. The loader calls this for each ELF segment and
-    // for the stack; mmap() calls it for new VMAs. Identity GVA==GPA keeps the
-    // model simple and matches what the flat arm64 space gives us for free --
-    // but it is a mapping we CHOOSE, and the MMU walk above means nothing
-    // depends on it being identity.
+    // Map [gva, gva+len) as 4KiB user pages onto the identical gpa in the
+    // BOOT address space -- for `check` and the low-level tests, which run
+    // raw code with no memory manager. Guest processes never use this: their
+    // pages come from the frame pool (WhpMm).
     [[nodiscard]] Status map_pages(std::uint64_t gva, std::uint64_t len,
                                    bool writable, bool executable) {
         if (!ram_.valid()) return err(Errno::efault);
         const std::uint64_t beg = gva & ~kPageMask;
         const std::uint64_t end = (gva + len + kPageMask) & ~kPageMask;
+        {
+            std::lock_guard l{mu_};
+            frames_.reserve_range(beg, end);
+        }
+        if (!commit(beg, end - beg)) return err(Errno::enomem);
         for (std::uint64_t a = beg; a < end; a += kPageSize) {
-            if (auto st = map_one(a, a, writable, executable); !st) return st;
+            if (auto st = map_one(kPml4Gpa, a, a, writable, executable); !st) return st;
         }
         return ok();
     }
 
-    // Map ONE page at an arbitrary guest-physical frame. Unlike map_pages,
-    // which identity-maps, this is what the memory manager needs: mmap hands
-    // out a VA from the arena and backs it with whatever frame the allocator
-    // produced, so GVA != GPA there.
-    [[nodiscard]] bool map_page_at(std::uint64_t gva, std::uint64_t gpa,
+    // Map ONE page of address space `root` at an arbitrary guest-physical
+    // frame. This is what the memory manager needs: mmap hands out a VA from
+    // the arena and backs it with whatever frame the allocator produced.
+    [[nodiscard]] bool map_page_at(std::uint64_t root, std::uint64_t gva, std::uint64_t gpa,
                                    bool writable, bool executable) {
-        return map_one(gva & ~kPageMask, gpa & ~kPageMask, writable,
+        return map_one(root, gva & ~kPageMask, gpa & ~kPageMask, writable,
                        executable).has_value();
     }
 
     // Drop a page's PTE. The frame itself is the caller's to recycle -- this
     // only removes the guest's access to it.
-    void unmap_page(std::uint64_t gva) {
-        std::uint64_t table = kPml4Gpa;
+    void unmap_page(std::uint64_t root, std::uint64_t gva) {
+        std::uint64_t table = root;
         for (int level = 4; level >= 2; --level) {
             const unsigned shift = unsigned(12 + 9 * (level - 1));
             const std::uint64_t idx = (gva >> shift) & 0x1ff;
@@ -248,19 +354,79 @@ public:
         (void)write_entry(table, (gva >> 12) & 0x1ff, 0);
     }
 
-    // The page-table arena: a FIXED region at the top of guest RAM that the
-    // table bump allocator draws from, growing down.
-    //
-    // Fixed rather than "wherever the allocator has reached", because the
-    // frame allocator must reserve it ONCE at init. If the boundary moved as
-    // tables were allocated, a frame handed out early could later be
-    // overwritten by a page table -- silently corrupting the guest's address
-    // space in a way that surfaces as an impossible fault much later.
-    // 2 MiB of tables maps far more guest memory than this backend supports.
-    static constexpr std::uint64_t kTableArenaSize = 2ull << 20;
+    // -- the frame pool -----------------------------------------------------
+    // One zeroed, committed frame, or 0 when guest RAM is exhausted. Guest
+    // processes run on their own host threads, so the pool is locked.
+    [[nodiscard]] std::uint64_t alloc_frame() {
+        std::uint64_t f = 0;
+        {
+            std::lock_guard l{mu_};
+            f = frames_.alloc();
+        }
+        if (f == 0) return 0;
+        if (!commit(f, kPageSize)) {
+            free_frame(f);
+            return 0;
+        }
+        // A frame must never carry another process's bytes: that is both an
+        // information leak and a source of nondeterminism.
+        if (auto z = ram_.at_table(f, kPageSize); !z.empty()) std::memset(z.data(), 0, kPageSize);
+        return f;
+    }
+    void free_frame(std::uint64_t gpa) {
+        std::lock_guard l{mu_};
+        frames_.free(gpa);
+    }
+    [[nodiscard]] std::uint64_t free_bytes() {
+        std::lock_guard l{mu_};
+        return frames_.free_pages() << kPageShift;
+    }
+    [[nodiscard]] std::uint64_t total_frames() const noexcept { return frames_.total_pages(); }
 
-    [[nodiscard]] std::uint64_t table_arena_base() const noexcept {
-        return ram_bytes_ > kTableArenaSize ? ram_bytes_ - kTableArenaSize : 0;
+    // Every present 4KiB leaf of address space `root`: f(gva, pte).
+    template <class F>
+    void for_each_leaf(std::uint64_t root, F&& f) const {
+        walk_leaves(root, 4, 0, f);
+    }
+
+    // Tear down address space `root`: every frame its leaves name, every
+    // table page, and the root itself go back to the pool.
+    void free_space(std::uint64_t root) {
+        free_tree(root, 4);
+        if (root != kPml4Gpa) free_frame(root);
+    }
+
+    // -- vCPU slots -----------------------------------------------------------
+    // A vCPU index names a processor of THIS partition, so the indices are
+    // the machine's to hand out. A shell that spawns a thousand commands runs
+    // a thousand short-lived vCPUs, a few at a time.
+    [[nodiscard]] std::uint32_t acquire_vcpu() {
+        std::lock_guard l{mu_};
+        for (std::uint32_t i = 0; i < kMaxVcpus; ++i)
+            if (!((vcpus_used_ >> i) & 1)) { vcpus_used_ |= 1ull << i; return i; }
+        return kNoVcpu;
+    }
+    void release_vcpu(std::uint32_t i) {
+        std::lock_guard l{mu_};
+        if (i < kMaxVcpus) vcpus_used_ &= ~(1ull << i);
+    }
+
+    // Make [gpa, gpa+len) usable host memory. Called for every frame before
+    // it is handed to the guest; idempotent, and cheap once a chunk is in.
+    static constexpr std::uint64_t kCommitChunk = 64ull << 10;
+    [[nodiscard]] bool commit(std::uint64_t gpa, std::uint64_t len) {
+        std::lock_guard l{commit_mu_};
+        if (!host_ram_ || len == 0 || gpa >= ram_bytes_) return false;
+        const std::uint64_t end = std::min(gpa + len, ram_bytes_);
+        for (std::uint64_t c = gpa / kCommitChunk; c * kCommitChunk < end; ++c) {
+            if (committed_[std::size_t(c)]) continue;
+            const std::uint64_t at = c * kCommitChunk;
+            const std::uint64_t n = std::min(kCommitChunk, ram_bytes_ - at);
+            if (!::VirtualAlloc(host_ram_ + at, n, MEM_COMMIT, PAGE_READWRITE))
+                return false;
+            committed_[std::size_t(c)] = true;
+        }
+        return true;
     }
 
 private:
@@ -290,18 +456,46 @@ private:
         return ok();
     }
 
-    bool write_entry(std::uint64_t table_gpa, std::uint64_t idx, std::uint64_t e) {
+    bool write_entry(std::uint64_t table_gpa, std::uint64_t idx, std::uint64_t e) const {
         auto cell = ram_.at_table(table_gpa + idx * 8, 8);
         if (cell.empty()) return false;
         std::memcpy(cell.data(), &e, 8);
         return true;
     }
 
-    bool read_entry(std::uint64_t table_gpa, std::uint64_t idx, std::uint64_t& e) {
+    bool read_entry(std::uint64_t table_gpa, std::uint64_t idx, std::uint64_t& e) const {
         auto cell = ram_.at_table(table_gpa + idx * 8, 8);
         if (cell.empty()) return false;
         std::memcpy(&e, cell.data(), 8);
         return true;
+    }
+
+    template <class F>
+    void walk_leaves(std::uint64_t table, int level, std::uint64_t base, F& f) const {
+        const unsigned shift = unsigned(12 + 9 * (level - 1));
+        for (std::uint64_t i = 0; i < 512; ++i) {
+            std::uint64_t e = 0;
+            if (!read_entry(table, i, e) || !(e & kPtePresent)) continue;
+            std::uint64_t va = base | (i << shift);
+            if (level == 4 && (va & (1ull << 47))) va |= 0xffff'0000'0000'0000ull;   // canonical
+            if (level == 1) f(va, e);
+            else if (!(e & kPtePageSize)) walk_leaves(e & kPteAddrMask, level - 1, va, f);
+        }
+    }
+
+    void free_tree(std::uint64_t table, int level) {
+        for (std::uint64_t i = 0; i < 512; ++i) {
+            std::uint64_t e = 0;
+            if (!read_entry(table, i, e) || !(e & kPtePresent)) continue;
+            const std::uint64_t next = e & kPteAddrMask;
+            if (level == 1) {
+                free_frame(next);
+            } else if (!(e & kPtePageSize)) {
+                free_tree(next, level - 1);
+                free_frame(next);
+            }
+            (void)write_entry(table, i, 0);
+        }
     }
 
     // A flat GDT: null, then a 64-bit user code and user data descriptor.
@@ -319,9 +513,9 @@ private:
     }
 
     // Map one 4KiB page, growing the table tree as needed.
-    [[nodiscard]] Status map_one(std::uint64_t gva, std::uint64_t gpa,
+    [[nodiscard]] Status map_one(std::uint64_t root, std::uint64_t gva, std::uint64_t gpa,
                                  bool writable, bool executable) {
-        std::uint64_t table = kPml4Gpa;
+        std::uint64_t table = root;
         for (int level = 4; level >= 2; --level) {
             const unsigned shift = unsigned(12 + 9 * (level - 1));
             const std::uint64_t idx = (gva >> shift) & 0x1ff;
@@ -395,27 +589,23 @@ private:
                                                            : err(Errno::efault);
     }
 
-    // Page-table pages come from a bump allocator inside the FIXED arena at
-    // the top of guest RAM, growing down. They are never mapped into the
-    // guest's virtual space, so the guest has no address for them, and the
-    // frame allocator reserves the whole arena so it can never hand one out.
+    // Page-table pages are frames from the shared pool. They are never
+    // mapped into any guest's virtual space, so no guest has an address for
+    // them, and the pool hands each out once.
     [[nodiscard]] std::uint64_t alloc_table() {
-        if (table_next_ == 0) table_next_ = ram_bytes_;
-        const std::uint64_t floor = table_arena_base();
-        if (table_next_ < floor + kPageSize) return 0;   // arena exhausted
-        table_next_ -= kPageSize;
-        auto p = ram_.at_table(table_next_, kPageSize);
-        if (p.empty()) return 0;
-        std::memset(p.data(), 0, kPageSize);
-        return table_next_;
+        return alloc_frame();
     }
 
     WHV_PARTITION_HANDLE part_{nullptr};
     std::byte* host_ram_{nullptr};
     std::uint64_t ram_bytes_{0};
-    std::uint64_t table_next_{0};
+    std::vector<bool> committed_;   // per kCommitChunk of host_ram_
     GuestRam ram_{};
     Mmu mmu_{};
+    std::mutex mu_;                 // frames_, vcpus_used_
+    std::mutex commit_mu_;          // committed_
+    FrameAllocator frames_;
+    std::uint64_t vcpus_used_{0};
 };
 
 // -- One vCPU --------------------------------------------------------------
@@ -443,6 +633,23 @@ public:
         }
     }
 
+    // Which address space this vCPU runs in: the PML4 enter_user loads into
+    // CR3. The boot root unless a process says otherwise.
+    void set_root(std::uint64_t root) noexcept { root_ = root; }
+    [[nodiscard]] std::uint64_t root() const noexcept { return root_; }
+
+    // The host changed this address space's page tables under a stopped
+    // vCPU -- a page unmapped, write permission dropped, a frame moved. The
+    // vCPU's TLB may still hold the old translation, and nothing in the guest
+    // will execute INVLPG for us, so reload CR3: architecturally that drops
+    // every non-global translation, which is all this guest has.
+    [[nodiscard]] bool flush_tlb() const noexcept {
+        const WHV_REGISTER_NAME n[1]{WHvX64RegisterCr3};
+        WHV_REGISTER_VALUE v[1]{};
+        v[0].Reg64 = root_;
+        return live_ && SUCCEEDED(whp().SetVirtualProcessorRegisters(part_, index_, n, 1, v));
+    }
+
     // Put the vCPU straight into 64-bit long mode at CPL 3, with SCE clear.
     //
     // There is no real-mode bootstrap and no ring-0 code: we simply SET the
@@ -464,7 +671,7 @@ public:
         // CR0: PE (protected) | PG (paging) | NE | MP. Paging is mandatory in
         // long mode, which is why the tables above exist.
         v[0].Reg64 = 0x8000'0033ull;
-        v[1].Reg64 = kPml4Gpa;                 // CR3 -> our PML4
+        v[1].Reg64 = root_;                    // CR3 -> this address space's PML4
         // CR4: PAE (required for 4-level paging) | OSFXSR | OSXMMEXCPT, so SSE
         // works -- every modern libc's memcpy uses it, and without OSFXSR the
         // first SSE instruction would #UD and look like a syscall.
@@ -549,6 +756,40 @@ public:
         return write_regs(part_, index_, r);
     }
 
+    // The guest's WHOLE user-visible register state: what fork() copies into
+    // the child and what a CLONE_VM child starts from. The 16 GPRs, RIP and
+    // RFLAGS, FS/GS (glibc's thread pointer is FS.base), and the SSE/x87
+    // state -- a compiler may keep a value in an XMM register across the
+    // `syscall`, which preserves everything but rcx/r11, so a child that woke
+    // with zeroed XMMs would compute with garbage on its first instructions.
+    static constexpr WHV_REGISTER_NAME kUserRegs[] = {
+        WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+        WHvX64RegisterRsp, WHvX64RegisterRbp, WHvX64RegisterRsi, WHvX64RegisterRdi,
+        WHvX64RegisterR8,  WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11,
+        WHvX64RegisterR12, WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15,
+        WHvX64RegisterRip, WHvX64RegisterRflags, WHvX64RegisterFs, WHvX64RegisterGs,
+        WHvX64RegisterXmm0,  WHvX64RegisterXmm1,  WHvX64RegisterXmm2,  WHvX64RegisterXmm3,
+        WHvX64RegisterXmm4,  WHvX64RegisterXmm5,  WHvX64RegisterXmm6,  WHvX64RegisterXmm7,
+        WHvX64RegisterXmm8,  WHvX64RegisterXmm9,  WHvX64RegisterXmm10, WHvX64RegisterXmm11,
+        WHvX64RegisterXmm12, WHvX64RegisterXmm13, WHvX64RegisterXmm14, WHvX64RegisterXmm15,
+        WHvX64RegisterFpMmx0, WHvX64RegisterFpMmx1, WHvX64RegisterFpMmx2, WHvX64RegisterFpMmx3,
+        WHvX64RegisterFpMmx4, WHvX64RegisterFpMmx5, WHvX64RegisterFpMmx6, WHvX64RegisterFpMmx7,
+        WHvX64RegisterFpControlStatus, WHvX64RegisterXmmControlStatus,
+    };
+    static constexpr std::size_t kUserRegCount = sizeof kUserRegs / sizeof kUserRegs[0];
+    // Positions in kUserRegs a caller edits (the WHV order of the GPRs).
+    enum UserReg : std::size_t { kURax = 0, kURsp = 4, kURip = 16, kUFs = 18 };
+    struct UserState { std::array<WHV_REGISTER_VALUE, kUserRegCount> v{}; };
+
+    [[nodiscard]] bool save_user(UserState& s) const noexcept {
+        return live_ && SUCCEEDED(whp().GetVirtualProcessorRegisters(
+                            part_, index_, kUserRegs, UINT32(kUserRegCount), s.v.data()));
+    }
+    [[nodiscard]] bool load_user(const UserState& s) const noexcept {
+        return live_ && SUCCEEDED(whp().SetVirtualProcessorRegisters(
+                            part_, index_, kUserRegs, UINT32(kUserRegCount), s.v.data()));
+    }
+
     // Force the vCPU out of WHvRunVirtualProcessor from another thread. The
     // run loop sees WHvRunVpExitReasonCanceled. This is how a signal, or a
     // sibling thread's exit_group, interrupts a blocked guest -- the analogue
@@ -575,6 +816,7 @@ public:
 private:
     WHV_PARTITION_HANDLE part_{nullptr};
     std::uint32_t index_{0};
+    std::uint64_t root_{kPml4Gpa};
     bool live_{false};
     WHV_RUN_VP_EXIT_CONTEXT exit_{};
 };

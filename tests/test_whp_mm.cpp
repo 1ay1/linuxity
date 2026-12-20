@@ -140,8 +140,6 @@ static void test_fd_table() {
 // pure string logic, with no filesystem involved.
 static void test_path_containment() {
     WhpMachine vm;            // not created: host_path touches no guest state
-    FrameAllocator dummy_frames;
-    (void)dummy_frames;
     WhpMm mm{vm};
     FdTable fds;
     WhpSys sys{vm, mm, fds, "C:/rootfs"};
@@ -182,22 +180,61 @@ static void test_live_mapping() {
 
     // Mapping a VA to a DIFFERENT frame (what mmap does).
     const std::uint64_t va = 0x1000'0000, frame = 0x50'0000;
-    CHECK(vm.map_page_at(va, frame, true, false));
+    CHECK(vm.map_page_at(kPml4Gpa, va, frame, true, false));
     auto w2 = vm.mmu().translate(va);
     CHECK(w2.present);
     CHECK(w2.gpa == frame);    // NOT identity
     CHECK(w2.writable);
 
     // Unmapping removes access without disturbing neighbours.
-    CHECK(vm.map_page_at(va + kPageSize, frame + kPageSize, true, false));
-    vm.unmap_page(va);
+    CHECK(vm.map_page_at(kPml4Gpa, va + kPageSize, frame + kPageSize, true, false));
+    vm.unmap_page(kPml4Gpa, va);
     CHECK(!vm.mmu().translate(va).present);
     CHECK(vm.mmu().translate(va + kPageSize).present);
 
-    // A page table must never be handed out as a frame. Walk the live tables
-    // and confirm every table page sits in the reserved arena.
-    CHECK(vm.table_arena_base() > 0);
-    CHECK(vm.table_arena_base() < vm.ram().size());
+    // Page tables come from the same pool as guest frames, so the pool must
+    // never hand one out twice: a table page reused as a data frame is an
+    // address space silently rewritten by its own process.
+    std::set<std::uint64_t> seen;
+    for (int i = 0; i < 64; ++i) {
+        const std::uint64_t f = vm.alloc_frame();
+        CHECK(f != 0);
+        CHECK(seen.insert(f).second);
+        CHECK(!vm.mmu().translate(f).present || f == 0x40'0000);
+    }
+}
+
+// -- Live: two address spaces in ONE partition (fork's model) ------------
+static void test_live_spaces() {
+    if (!hypervisor_present() || !exception_exit_supported()) {
+        std::puts("  SKIP live spaces");
+        return;
+    }
+    WhpMachine vm;
+    if (!vm.create(WhpLayout::min_ram, 2)) { std::puts("  SKIP live spaces"); return; }
+    WhpMm a{vm};
+    CHECK(a.init(0x50'0000, WhpLayout::mmap_top));
+    const std::int64_t p = a.do_mmap(0, kPageSize, 3, kMapPrivate | kMapAnonymous, nullptr, 0);
+    CHECK(p > 0);
+    const std::uint32_t v = 0xC0FFEE;
+    CHECK(a.mem().put(std::uint64_t(p), v));
+
+    // fork: the child sees the parent's bytes at the same address...
+    WhpMm b{vm};
+    CHECK(b.fork_from(a));
+    std::uint32_t got = 0;
+    CHECK(b.mem().get(std::uint64_t(p), got));
+    CHECK(got == v);
+    // ...in its OWN frame: a write in one is invisible to the other.
+    CHECK(b.mem().put(std::uint64_t(p), std::uint32_t{7}));
+    CHECK(a.mem().get(std::uint64_t(p), got));
+    CHECK(got == v);
+    CHECK(a.root() != b.root());
+
+    // Exit returns every frame -- data and tables -- to the pool.
+    const std::uint64_t before = vm.free_bytes();
+    { WhpMm c{vm}; CHECK(c.fork_from(a)); }
+    CHECK(vm.free_bytes() == before);
 }
 
 static void test_live_mm() {
@@ -210,7 +247,10 @@ static void test_live_mm() {
 
     const std::uint64_t ram = vm.ram().size();
     WhpMm mm{vm};
-    mm.init(0x50'0000, WhpLayout::mmap_top(ram));
+    CHECK(mm.init(0x50'0000, WhpLayout::mmap_top));
+    (void)ram;
+    const Mmu vmmu = vm.mmu(mm.root());
+    auto tr = [&](std::uint64_t a) { return vmmu.translate(a); };
 
     // brk(0) reports the break; growing it does NOT eagerly back pages
     // (that is the point of lazy allocation), so the page is absent until
@@ -219,10 +259,10 @@ static void test_live_mm() {
     CHECK(b0 >= 0x50'0000);
     const std::uint64_t b1 = mm.do_brk(b0 + 0x10000);
     CHECK(b1 >= b0 + 0x10000);
-    CHECK(!vm.mmu().translate(b0 + 8).present);     // lazy, not yet backed
+    CHECK(!tr(b0 + 8).present);                     // lazy, not yet backed
     CHECK(mm.handle_fault(b0 + 8));                 // the fault fills it
-    CHECK(vm.mmu().translate(b0 + 8).present);
-    CHECK(vm.mmu().translate(b0 + 8).writable);
+    CHECK(tr(b0 + 8).present);
+    CHECK(tr(b0 + 8).writable);
 
     // An anonymous mmap is also lazy, and the fault arbiter must accept any
     // page inside it -- including the LAST one, the case an off-by-one in
@@ -231,9 +271,9 @@ static void test_live_mm() {
                                       kMapPrivate | kMapAnonymous, nullptr, 0);
     CHECK(p > 0);
     const std::uint64_t base = std::uint64_t(p);
-    CHECK(!vm.mmu().translate(base).present);
+    CHECK(!tr(base).present);
     CHECK(mm.handle_fault(base));
-    CHECK(vm.mmu().translate(base).present);
+    CHECK(tr(base).present);
     CHECK(mm.handle_fault(base + (1 << 20) - kPageSize));
 
     // THE CRITICAL DISTINCTION: an address with no mapping behind it must be
@@ -244,8 +284,13 @@ static void test_live_mm() {
 
     // munmap revokes access and returns the frames.
     CHECK(mm.do_munmap(base, 1 << 20) == 0);
-    CHECK(!vm.mmu().translate(base).present);
+    CHECK(!tr(base).present);
     CHECK(!mm.handle_fault(base));    // and it is no longer a known VMA
+
+    // mincore: ENOMEM for an unmapped range -- the answer gnulib's stack
+    // probe walks down until it gets.
+    std::vector<std::byte> vec;
+    CHECK(mm.do_mincore(base, kPageSize, vec) == -lx::runtime::win32::LNOMEM);
 
     // mprotect must actually change the PTE, not just the bookkeeping --
     // otherwise ld.so's "map writable, relocate, drop write" leaves every
@@ -254,9 +299,10 @@ static void test_live_mm() {
                                       kMapPrivate | kMapAnonymous, nullptr, 0);
     CHECK(q > 0);
     CHECK(mm.handle_fault(std::uint64_t(q)));
-    CHECK(vm.mmu().translate(std::uint64_t(q)).writable);
+    CHECK(tr(std::uint64_t(q)).writable);
+    CHECK(mm.do_mincore(std::uint64_t(q), kPageSize, vec) == 0 && vec.size() == 1 && vec[0] == std::byte{1});
     CHECK(mm.do_mprotect(std::uint64_t(q), kPageSize, 1 /*PROT_READ*/) == 0);
-    CHECK(!vm.mmu().translate(std::uint64_t(q)).writable);
+    CHECK(!tr(std::uint64_t(q)).writable);
 }
 
 int main() {
@@ -270,6 +316,8 @@ int main() {
     test_live_mapping();
     std::puts("whp_mm: live memory manager");
     test_live_mm();
+    std::puts("whp_mm: address spaces");
+    test_live_spaces();
 
     if (failures == 0) std::puts("whp_mm: all checks passed");
     return failures ? 1 : 0;

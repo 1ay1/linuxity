@@ -13,6 +13,7 @@
 //   LIVE checks need a real partition, so they SKIP cleanly when WHP is
 //   unavailable rather than failing the suite. A developer without Hyper-V
 //   enabled must still get a green build.
+#include "linuxity/runtime/shared/address_space.hpp"
 #include "linuxity/runtime/windows/api.hpp"
 #include "linuxity/runtime/windows/mem.hpp"
 #include "linuxity/runtime/windows/regs.hpp"
@@ -93,34 +94,44 @@ static void test_stat_translation() {
     b.nNumberOfLinks = 1;
     b.dwVolumeSerialNumber = 0xdeadbeef;
     auto sd = stat_from_win(b);
-    CHECK((sd.st_mode & 0xf000) == kSIfdir);
-    CHECK((sd.st_mode & 0777) == 0755);
+    using lx::abi::wire::FileType;
+    using lx::abi::wire::bits;
+    CHECK((sd.mode & 0xf000) == bits(FileType::dir));
+    CHECK((sd.mode & 0777) == 0755);
 
     b.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
     auto sf = stat_from_win(b);
-    CHECK((sf.st_mode & 0xf000) == kSIfreg);
-    CHECK((sf.st_mode & 0777) == 0644);
+    CHECK((sf.mode & 0xf000) == bits(FileType::regular));
+    CHECK((sf.mode & 0777) == 0644);
 
     // READONLY is the one real permission signal Win32 carries; it must clear
     // the write bits or the guest's `test -w` lies.
     b.dwFileAttributes = FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY;
     auto sr = stat_from_win(b);
-    CHECK((sr.st_mode & 0222) == 0);
+    CHECK((sr.mode & 0222) == 0);
 
     b.dwFileAttributes = FILE_ATTRIBUTE_REPARSE_POINT;
-    CHECK((stat_from_win(b).st_mode & 0xf000) == kSIflnk);
+    CHECK((stat_from_win(b).mode & 0xf000) == bits(FileType::symlink));
 
     // st_blocks is in 512-byte units regardless of st_blksize.
     b.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
     b.nFileSizeLow = 1000;
     auto sb = stat_from_win(b);
-    CHECK(sb.st_blksize == 4096);
-    CHECK(sb.st_blocks == 2);
+    CHECK(sb.blksize == 4096);
+    CHECK(sb.blocks == 2);
 
     // A >4GiB size must survive the hi/lo split.
     b.nFileSizeHigh = 1;
     b.nFileSizeLow = 0;
-    CHECK(stat_from_win(b).st_size == 0x1'0000'0000ll);
+    CHECK(stat_from_win(b).size == 0x1'0000'0000ull);
+
+    // ...and the bytes come from the ONE encoder: st_mode lands at offset 24
+    // of a 144-byte x86-64 struct stat.
+    const auto bytes = lx::abi::wire::encode_stat(lx::abi::Arch::x86_64, sd);
+    CHECK(bytes.size() == 144);
+    std::uint32_t mode_at_24 = 0;
+    std::memcpy(&mode_at_24, bytes.data() + 24, 4);
+    CHECK(mode_at_24 == sd.mode);
 }
 
 static void test_time_translation() {
@@ -181,11 +192,16 @@ static void test_path_translation() {
 }
 
 static void test_prot_translation() {
+    // The one PROT_* -> GuestProt translation (runtime/shared/address_space.hpp),
+    // which the memory manager turns into PTE bits.
     using namespace lx::runtime::win32;
-    CHECK(translate_prot(kProtRead).writable == false);
-    CHECK(translate_prot(kProtRead).executable == false);
-    CHECK(translate_prot(kProtRead | kProtWrite).writable == true);
-    CHECK(translate_prot(kProtRead | kProtExec).executable == true);
+    using lx::runtime::GuestProt;
+    using lx::runtime::has;
+    using lx::runtime::prot_from_linux;
+    CHECK(!has(prot_from_linux(kProtRead), GuestProt::write));
+    CHECK(!has(prot_from_linux(kProtRead), GuestProt::exec));
+    CHECK(has(prot_from_linux(kProtRead | kProtWrite), GuestProt::write));
+    CHECK(has(prot_from_linux(kProtRead | kProtExec), GuestProt::exec));
 }
 
 // -- Offline: the register ABI -------------------------------------------

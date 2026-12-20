@@ -24,6 +24,7 @@
 #include "linuxity/abi/outcome.hpp"
 #include "linuxity/abi/wire/at_flags.hpp"
 #include "linuxity/abi/wire/dirent64.hpp"
+#include "linuxity/abi/wire/fcntl.hpp"
 #include "linuxity/abi/wire/open_flags.hpp"
 #include "linuxity/abi/wire/stat.hpp"
 #include "linuxity/loader/interp.hpp"
@@ -3710,7 +3711,8 @@ private:
             gc.strings = {sa};
             // Moved into the fd band the filter traps sendto for (see
             // kNlFdLo), so sendto on every other socket stays native.
-            const std::uint64_t dupcmd = (r.arg[1] & 0x80000) ? 1030 /*F_DUPFD_CLOEXEC*/ : 0 /*F_DUPFD*/;
+            const std::uint64_t dupcmd = (r.arg[1] & 0x80000) ? wire::bits(wire::Fcntl::dupfd_cloexec)
+                                                              : wire::bits(wire::Fcntl::dupfd);
             gc.steps = {{Sysno::socket, {kAfUnix, kDgram | (r.arg[1] & kKeepFlags), 0, 0, 0, 0}},
                         {Sysno::bind, {GuestCalls::prev_of(0), GuestCalls::str0,
                                        static_cast<std::uint64_t>(sa.size()), 0, 0, 0}},
@@ -3955,8 +3957,8 @@ private:
     // that must inherit fd's bindings; every other cmd (locks, flags, ...) is
     // a plain forward with no fd->path consequence.
     [[nodiscard]] Outcome do_fcntl(const Regs& r) {
-        constexpr std::uint64_t kFDupFd = 0, kFDupFdCloexec = 1030;
-        if (r.arg[1] == kFDupFd || r.arg[1] == kFDupFdCloexec)
+        if (r.arg[1] == wire::bits(wire::Fcntl::dupfd) ||
+            r.arg[1] == wire::bits(wire::Fcntl::dupfd_cloexec))
             return Forward{DupMirror{static_cast<int>(r.arg[0])}};
         return fwd();
     }
@@ -5533,71 +5535,15 @@ private:
     // The HStat form: a REAL host file. See write_statbuf's overload.
     [[nodiscard]] Outcome write_statx(UAddr buf, const wire::StatFields& h,
                                       std::string_view guest = {}) {
-        struct Statx {
-            std::uint32_t stx_mask, stx_blksize;
-            std::uint64_t stx_attributes;
-            std::uint32_t stx_nlink, stx_uid, stx_gid;
-            std::uint16_t stx_mode; std::uint16_t __spare0[1];
-            std::uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
-            struct { std::int64_t tv_sec; std::uint32_t tv_nsec; std::int32_t __pad; }
-                stx_atime, stx_btime, stx_ctime, stx_mtime;
-            std::uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
-            std::uint64_t stx_mnt_id, __spare2;
-            std::uint64_t __spare3[12];
-        } sx{};
-        constexpr std::uint32_t kBasicStats = 0x7ff;  // STATX_BASIC_STATS
-        sx.stx_mask    = kBasicStats;
-        sx.stx_blksize = static_cast<std::uint32_t>(h.blksize);
-        sx.stx_nlink   = static_cast<std::uint32_t>(h.nlink);
-        // uid/gid: a host file's stay 0 here and scrub_ids overlays them;
-        // a virtual node's come from its producer (synth_hstat_of)
-        sx.stx_uid     = h.uid;
-        sx.stx_gid     = h.gid;
-        sx.stx_mode    = static_cast<std::uint16_t>(h.mode);
-        sx.stx_ino     = h.ino;
-        sx.stx_size    = h.size;
-        sx.stx_blocks  = static_cast<std::uint64_t>(h.blocks);
-        auto ts = [](std::int64_t ns) {
-            const auto t = wire::split_ns(ns);
-            return decltype(sx.stx_mtime){t.sec, static_cast<std::uint32_t>(t.nsec), 0};
-        };
-        sx.stx_mtime   = ts(h.mtime_ns);
-        sx.stx_atime   = ts(h.atime_ns);
-        sx.stx_ctime   = ts(h.ctime_ns);
-        sx.stx_btime   = sx.stx_ctime;
-        // Device numbers. statx carries them split into major/minor, and
-        // these were simply never written -- so the one-stop stat reported
-        // EVERY device as 0:0. That broke ttyname(): glibc stats the
-        // /dev/pts/N it found and compares st_rdev against fd 0's, and 0:0
-        // never matched the real 136:N, so script(1)'s child got "not a tty".
-        // Split with the kernel's own new_decode_dev() layout, the inverse of
-        // makedev(): major in bits 8-19 and 32-43, minor in bits 0-7 and 20-31.
-        const auto major_of = [](std::uint64_t d) {
-            return static_cast<std::uint32_t>(((d >> 8) & 0xfffu) |
-                                              ((d >> 32) & 0xfffff000u));
-        };
-        const auto minor_of = [](std::uint64_t d) {
-            return static_cast<std::uint32_t>((d & 0xffu) |
-                                              ((d >> 12) & 0xffffff00u));
-        };
-        sx.stx_rdev_major = major_of(h.rdev);
-        sx.stx_rdev_minor = minor_of(h.rdev);
-        sx.stx_dev_major  = major_of(h.dev);
-        sx.stx_dev_minor  = minor_of(h.dev);
-        // Mount id and mount-root, from our mount table. systemd's path walk
-        // (libudev, so lsusb) demands STATX_MNT_ID back and gave up at "/"
-        // when the mask lacked it.
+        // The bytes are abi/wire's (encode_statx); only the mount facts --
+        // which the namespace alone knows -- are added here.
+        wire::StatxMount mnt;
         if (!guest.empty()) {
             const auto mo = k_.files().mount_of(guest);
-            constexpr std::uint32_t kMntId = 0x1000, kMntIdUnique = 0x4000;
-            constexpr std::uint64_t kMountRoot = 0x2000;
-            sx.stx_mask |= kMntId | kMntIdUnique;
-            sx.stx_mnt_id = mo.id;
-            sx.stx_attributes_mask |= kMountRoot;
-            if (mo.root) sx.stx_attributes |= kMountRoot;
+            mnt = wire::StatxMount{true, mo.id, mo.root};
         }
-        if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&sx), sizeof sx}))
-            return eno(Errno::efault);
+        const auto sx = wire::encode_statx(h, mnt);
+        if (!mem_.copy_out(buf, sx)) return eno(Errno::efault);
         return val(0);
     }
 
@@ -5619,63 +5565,8 @@ private:
     // this encoder with the synthesized form above, so one place knows each
     // ABI's layout.
     [[nodiscard]] Outcome write_statbuf(UAddr buf, const wire::StatFields& h) {
-        const std::uint32_t mode = h.mode;
-        const std::int64_t blocks = h.blocks;
-        const std::uint64_t size = h.size;
-        if (arch_ == Arch::aarch64) {
-            struct StatGeneric {
-                std::uint64_t st_dev, st_ino;
-                std::uint32_t st_mode, st_nlink, st_uid, st_gid;
-                std::uint64_t st_rdev, pad1_;
-                std::int64_t st_size;
-                std::int32_t st_blksize, pad2_;
-                std::int64_t st_blocks;
-                std::int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-                std::uint32_t unused_[2];
-            } st{};
-            static_assert(sizeof(StatGeneric) == 128);
-            st.st_dev = h.dev; st.st_ino = h.ino;
-            st.st_nlink = static_cast<std::uint32_t>(h.nlink);
-            st.st_mode = mode; st.st_rdev = h.rdev;
-            st.st_uid = h.uid; st.st_gid = h.gid;   // see write_statx
-            st.st_size = static_cast<std::int64_t>(size);
-            st.st_blksize = static_cast<std::int32_t>(h.blksize);
-            st.st_blocks = blocks;
-            const auto m = wire::split_ns(h.mtime_ns), a = wire::split_ns(h.atime_ns),
-                       c = wire::split_ns(h.ctime_ns);
-            st.mtime = m.sec; st.mtime_ns = m.nsec;
-            st.atime = a.sec; st.atime_ns = a.nsec;
-            st.ctime = c.sec; st.ctime_ns = c.nsec;
-            if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&st), sizeof st}))
-                return eno(Errno::efault);
-            return val(0);
-        }
-        struct Stat64 {
-            std::uint64_t st_dev; std::uint64_t st_ino; std::uint64_t st_nlink;
-            std::uint32_t st_mode; std::uint32_t st_uid; std::uint32_t st_gid;
-            std::uint32_t __pad0; std::uint64_t st_rdev; std::int64_t st_size;
-            std::int64_t st_blksize; std::int64_t st_blocks;
-            std::int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
-            std::int64_t reserved_[3];
-        } st{};
-        static_assert(sizeof(Stat64) == 144);
-        st.st_dev     = h.dev;
-        st.st_ino     = h.ino;
-        st.st_nlink   = h.nlink;
-        st.st_mode    = mode;
-        st.st_uid     = h.uid;
-        st.st_gid     = h.gid;
-        st.st_rdev    = h.rdev;
-        st.st_size    = static_cast<std::int64_t>(size);
-        st.st_blksize = h.blksize;
-        st.st_blocks  = blocks;
-        const auto m = wire::split_ns(h.mtime_ns), a = wire::split_ns(h.atime_ns),
-                   c = wire::split_ns(h.ctime_ns);
-        st.mtime = m.sec; st.mtime_ns = m.nsec;
-        st.atime = a.sec; st.atime_ns = a.nsec;
-        st.ctime = c.sec; st.ctime_ns = c.nsec;
-        if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&st), sizeof st}))
-            return eno(Errno::efault);
+        const auto st = wire::encode_stat(arch_, h);
+        if (!mem_.copy_out(buf, st)) return eno(Errno::efault);
         return val(0);
     }
 
@@ -5879,14 +5770,14 @@ private:
         // The classic termios requests, and the termios2 ones glibc >= 2.42
         // uses instead. Raw numbers: the TCGETS2 macro needs struct termios2,
         // which isn't in every host's headers, and these are arch-independent.
-        constexpr std::uint64_t kTCGETS   = 0x5401;
-        constexpr std::uint64_t kTCSETS   = 0x5402;
-        constexpr std::uint64_t kTCSETSW  = 0x5403;   // ...after draining
-        constexpr std::uint64_t kTCSETSF  = 0x5404;   // ...after flushing
-        constexpr std::uint64_t kTCGETS2  = 0x802c542a;
-        constexpr std::uint64_t kTCSETS2  = 0x402c542b;
-        constexpr std::uint64_t kTCSETSW2 = 0x402c542c;
-        constexpr std::uint64_t kTCSETSF2 = 0x402c542d;
+        constexpr std::uint64_t kTCGETS   = wire::bits(wire::Ioctl::tcgets);
+        constexpr std::uint64_t kTCSETS   = wire::bits(wire::Ioctl::tcsets);
+        constexpr std::uint64_t kTCSETSW  = wire::bits(wire::Ioctl::tcsetsw);   // ...after draining
+        constexpr std::uint64_t kTCSETSF  = wire::bits(wire::Ioctl::tcsetsf);   // ...after flushing
+        constexpr std::uint64_t kTCGETS2  = wire::bits(wire::Ioctl::tcgets2);
+        constexpr std::uint64_t kTCSETS2  = wire::bits(wire::Ioctl::tcsets2);
+        constexpr std::uint64_t kTCSETSW2 = wire::bits(wire::Ioctl::tcsetsw2);
+        constexpr std::uint64_t kTCSETSF2 = wire::bits(wire::Ioctl::tcsetsf2);
         // An ioctl request is a 32-bit number, but it rides in a 64-bit
         // register and the direction bit makes TCGETS2 (0x802c542a) negative
         // as a signed int -- so a guest that passes it through an int argument

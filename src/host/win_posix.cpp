@@ -13,6 +13,7 @@
 
 #include "linuxity/host/win_posix.hpp"
 #include "linuxity/host/stdio.hpp"
+#include "linuxity/host/win_symlink.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN 1
@@ -146,6 +147,37 @@ int fstatat(int dirfd, const char* path, struct ::stat* st, int flags) noexcept 
         return ::fstat(dirfd, st);
     if (const int e = at_rule(dirfd, path)) return fail(e);
     return (flags & AT_SYMLINK_NOFOLLOW) ? ::lstat(path, st) : ::stat(path, st);
+}
+
+int lstat(const char* path, struct ::stat* st) noexcept {
+    if (path == nullptr) return fail(EFAULT);
+    const std::wstring w = lx::host::winlink::wide_of(path, CP_ACP);
+    if (const auto t = lx::host::winlink::read(w)) {
+        if (::stat(path, st) != 0) *st = {};   // a link file always stats
+        st->st_mode = static_cast<unsigned short>(S_IFLNK | 0777);
+        st->st_size = static_cast<decltype(st->st_size)>(t->size());
+        return 0;
+    }
+    return ::stat(path, st);
+}
+
+ssize_t readlink(const char* path, char* buf, std::size_t n) noexcept {
+    if (path == nullptr || buf == nullptr) return fail(EFAULT);
+    const std::wstring w = lx::host::winlink::wide_of(path, CP_ACP);
+    const DWORD attrs = ::GetFileAttributesW(w.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return fail_win32();
+    const auto t = lx::host::winlink::read(w, attrs);
+    if (!t) return fail(EINVAL);                 // exists, is not a link
+    const std::size_t k = t->size() < n ? t->size() : n;   // truncates, as POSIX
+    std::memcpy(buf, t->data(), k);
+    return static_cast<ssize_t>(k);
+}
+
+int symlink(const char* target, const char* linkpath) noexcept {
+    if (target == nullptr || linkpath == nullptr) return fail(EFAULT);
+    if (!lx::host::winlink::create(target, lx::host::winlink::wide_of(linkpath, CP_ACP)))
+        return fail_win32();
+    return 0;
 }
 
 ssize_t readlinkat(int dirfd, const char* path, char* buf, std::size_t n) noexcept {

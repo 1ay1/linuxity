@@ -72,6 +72,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "linuxity/abi/wire/fcntl.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/runtime/linux/seccomp_arch.hpp"
 #include "linuxity/runtime/linux/inguest_table.hpp"
@@ -537,9 +538,10 @@ inline constexpr int kTrappedX86_64[] = {
         f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(kFcntl), 0,
                              static_cast<std::uint8_t>(kFc - 1)));                 // f0 -> pread check
         f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg1));                   // f1 (cmd is an int)
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, to_trace(2), 0));      // f2 F_DUPFD
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 5, to_trace(3), 0));      // f3 F_GETLK
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1030, to_trace(4), 0));   // f4 F_DUPFD_CLOEXEC
+        constexpr auto cmd = [](abi::wire::Fcntl c) { return static_cast<std::uint32_t>(abi::wire::bits(c)); };
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::dupfd), to_trace(2), 0));         // f2
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::getlk), to_trace(3), 0));         // f3
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::dupfd_cloexec), to_trace(4), 0)); // f4
         f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));                // f5
     }
     // nr == recvfrom (forwarder running): TRACE if src_addr (args[4]) != 0.

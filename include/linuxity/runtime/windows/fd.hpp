@@ -8,80 +8,47 @@
 // wrong in a way that only shows up late: coreutils closes stdout at exit,
 // and with a shared table that closes LINUXITY'S stdout -- every later line
 // the host prints silently vanishes. So the guest gets its own table:
-// guest fd -> refcounted Win32 handle, with stdio DUPLICATED at construction.
+// guest fd -> refcounted open file, with stdio DUPLICATED at construction.
 //
-// This mirrors hvf_fd.hpp deliberately, including two lessons that were
-// expensive to learn there and would be just as expensive to relearn here:
+// THE TWO LEVELS, as Linux has them. An fd names an OPEN FILE DESCRIPTION;
+// dup() and fork() make more fds naming the SAME description. What lives
+// where is not a detail:
 //
-//   * stdio is duplicated, so a guest closing 0/1/2 never touches the host's.
-//   * guest fds 3..8 are RESERVED, so the guest's own descriptors begin at 9,
-//     exactly like a program launched from a real login session (which always
-//     inherits a terminal, journal and dbus socket). This is load-bearing,
-//     not cosmetic -- see reserve_low_fds() below.
+//   description (OpenFile, shared)   the handle and so the file position,
+//                                    O_APPEND / O_NONBLOCK, the directory
+//                                    read position, the path it was opened as
+//   descriptor  (Slot, per fd)       FD_CLOEXEC, and nothing else
 //
-// WHAT DIFFERS FROM POSIX, and why each is handled rather than ignored:
+// Getting this wrong is observable: `(echo a; echo b) >> log` relies on the
+// two children sharing one O_APPEND description, and a shell's `read` after
+// a subshell consumed part of a file relies on the shared position.
 //
-//   NO FILE OFFSET SHARING FOR FREE. On Linux a dup() shares the file offset
-//   because both fds name one "open file description". Win32 keeps the
-//   position in the HANDLE, and DuplicateHandle shares it -- so dup() maps
-//   onto refcounting the SAME handle, which gets the Linux semantics right.
-//   (Opening the path twice would NOT: the offsets would diverge.)
-//
-//   NO O_APPEND. Win32 has FILE_APPEND_DATA but it does not survive the
-//   generic-access mapping cleanly, so append is emulated by seeking to EOF
-//   before each write -- which is what O_APPEND guarantees atomically. We
-//   are single-threaded per guest-fd here, so the emulation is sound.
-//
-//   DIRECTORY HANDLES need FILE_FLAG_BACKUP_SEMANTICS; without it
-//   CreateFileW fails ERROR_ACCESS_DENIED on any directory. The flag is set
-//   in whp_win32.hpp's translate_open, and getdents64 is served by a
-//   FindFirstFileW enumeration cached per directory fd (a guest reads a
-//   directory incrementally and expects a stable sequence across calls).
+// guest fds 3..8 are RESERVED, so the guest's own descriptors begin at 9,
+// exactly like a program launched from a real login session -- see
+// reserve_low_fds() below for the corruption that prevents.
 #pragma once
 
 #if defined(_WIN32)
 
 #include "linuxity/abi/wire/dirent64.hpp"
+#include "linuxity/abi/wire/open_flags.hpp"
+#include "linuxity/runtime/shared/fd_slots.hpp"
 #include "linuxity/runtime/windows/win32.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace lx::runtime {
 
-// One Win32 handle, closed when the last guest fd referring to it goes away.
-// dup()/dup2() share the same WinFd, exactly like the open file description
-// they share on Linux -- including the file position, which lives in the
-// handle.
-class WinFd {
-public:
-    explicit WinFd(HANDLE h) noexcept : h_{h} {}
-    WinFd(const WinFd&) = delete;
-    WinFd& operator=(const WinFd&) = delete;
-    ~WinFd() {
-        if (h_ != INVALID_HANDLE_VALUE && h_ != nullptr) ::CloseHandle(h_);
-    }
-    [[nodiscard]] HANDLE get() const noexcept { return h_; }
-private:
-    HANDLE h_;
-};
-
-// Per-descriptor state that is NOT shared by a dup: Linux keeps O_APPEND and
-// O_NONBLOCK in the open file description (shared), but the directory
-// enumeration cursor is ours and must not be shared, or two guest fds reading
-// the same directory would consume each other's entries.
 // One directory's entries, snapshotted at the first getdents64 so a guest
-// reading across several calls sees a stable sequence.
-//
-// The snapshot keeps the TYPE and INODE, not just the name: FindFirstFileW
-// hands us both for free, and dropping them used to force d_type to
-// DT_UNKNOWN and d_ino to a positional counter. A counter breaks any guest
-// that cross-checks d_ino against a later stat() -- libalpm does exactly
-// that, which made `pacman -Q` report zero packages on an intact database.
+// reading across several calls sees a stable sequence. Keeps TYPE and INODE:
+// a positional d_ino breaks any guest that cross-checks it against a later
+// stat() -- libalpm does, which made `pacman -Q` report zero packages.
 struct DirEntry {
     std::string   name;
     std::uint64_t ino{0};             // 0 => unknown, caller substitutes
@@ -93,29 +60,99 @@ struct DirCursor {
     bool loaded{false};
 };
 
-class FdTable {
+// What an fd is open ON. Decides what read/write/stat/poll mean for it.
+enum class FileKind : std::uint8_t {
+    file,      // a regular file on the rootfs volume
+    dir,       // a directory handle (getdents64, fchdir, *at bases)
+    pipe,      // an anonymous pipe end
+    console,   // a Windows console: the guest's terminal
+    null,      // /dev/null
+    zero,      // /dev/zero
+    random,    // /dev/random, /dev/urandom
+    memory,    // a synthesized read-only file (/proc/cpuinfo, ...)
+};
+
+// The open file description.
+class OpenFile {
 public:
-    static constexpr int kMaxFds = 1024;   // matches the RLIMIT_NOFILE we report
+    OpenFile(HANDLE h, FileKind kind, std::uint64_t flags = 0, std::string path = {}) noexcept
+        : h_{h}, kind_{kind}, flags_{flags}, path_{std::move(path)} {}
+    OpenFile(const OpenFile&) = delete;
+    OpenFile& operator=(const OpenFile&) = delete;
+    ~OpenFile() {
+        if (h_ != INVALID_HANDLE_VALUE && h_ != nullptr) ::CloseHandle(h_);
+    }
+
+    [[nodiscard]] HANDLE handle() const noexcept { return h_; }
+    [[nodiscard]] FileKind kind() const noexcept { return kind_; }
+    [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+    // The O_* status flags F_GETFL reports: the access mode as opened, plus
+    // O_APPEND / O_NONBLOCK, which F_SETFL may change.
+    [[nodiscard]] std::uint64_t flags() const noexcept { return flags_; }
+    void set_status_flags(std::uint64_t f) noexcept {
+        const std::uint64_t mut = abi::wire::bits(abi::wire::OpenFlag::append) |
+                                  abi::wire::bits(abi::wire::OpenFlag::nonblock);
+        flags_ = (flags_ & ~mut) | (f & mut);
+    }
+    [[nodiscard]] bool append() const noexcept {
+        return (flags_ & abi::wire::bits(abi::wire::OpenFlag::append)) != 0;
+    }
+    [[nodiscard]] bool nonblock() const noexcept {
+        return (flags_ & abi::wire::bits(abi::wire::OpenFlag::nonblock)) != 0;
+    }
+    [[nodiscard]] bool is_tty() const noexcept { return kind_ == FileKind::console; }
+
+    // getdents64's position is the description's file offset on Linux, so
+    // it is shared by dup and fork like any other offset.
+    std::mutex dir_mu;
+    DirCursor dir;
+
+    // FileKind::memory: the bytes, and the description's offset into them.
+    std::string mem;
+    std::uint64_t mem_pos{0};
+
+private:
+    HANDLE h_;
+    FileKind kind_;
+    std::uint64_t flags_;
+    std::string path_;
+};
+
+// The kind of an inherited host handle (the guest's stdio).
+[[nodiscard]] inline FileKind kind_of_handle(HANDLE h) noexcept {
+    DWORD mode = 0;
+    switch (::GetFileType(h)) {
+        // NUL is FILE_TYPE_CHAR too; only a console has a console mode.
+        case FILE_TYPE_CHAR: return ::GetConsoleMode(h, &mode) ? FileKind::console : FileKind::null;
+        case FILE_TYPE_PIPE: return FileKind::pipe;
+        default:             return FileKind::file;
+    }
+}
+
+class FdTable {
+    struct NoExtra {};   // every per-fd fact but FD_CLOEXEC is the description's
+    using Slots = FdSlots<OpenFile, NoExtra>;
+
+public:
+    static constexpr int kMaxFds = Slots::kMaxFds;
 
     // Seed 0/1/2 from DUPLICATES of the host's standard handles, so the guest
     // owns its copies and can close or redirect them freely.
     FdTable() {
-        const DWORD std_ids[3]{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-                               STD_ERROR_HANDLE};
+        const DWORD std_ids[3]{STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+        const std::uint64_t modes[3]{0, 1, 1};   // O_RDONLY, O_WRONLY, O_WRONLY
         for (int fd = 0; fd < 3; ++fd) {
             HANDLE src = ::GetStdHandle(std_ids[fd]);
             HANDLE dup = INVALID_HANDLE_VALUE;
             if (src && src != INVALID_HANDLE_VALUE &&
-                ::DuplicateHandle(::GetCurrentProcess(), src,
-                                  ::GetCurrentProcess(), &dup, 0, FALSE,
-                                  DUPLICATE_SAME_ACCESS)) {
-                install_at(fd, std::make_shared<WinFd>(dup), false);
-                slots_[std::size_t(fd)].is_tty =
-                    ::GetFileType(dup) == FILE_TYPE_CHAR;
+                ::DuplicateHandle(::GetCurrentProcess(), src, ::GetCurrentProcess(), &dup, 0,
+                                  FALSE, DUPLICATE_SAME_ACCESS)) {
+                install_at(fd, std::make_shared<OpenFile>(dup, kind_of_handle(dup), modes[fd]),
+                           false);
             } else {
-                // No console (a GUI subsystem parent, or a closed handle).
-                // Leave the slot EMPTY rather than installing a bogus handle:
-                // the guest then gets EBADF, which is truthful, instead of
+                // No console (a GUI parent, a closed handle). Leave the slot
+                // EMPTY: the guest gets EBADF, which is truthful, instead of
                 // writes that silently vanish.
                 install_at(fd, nullptr, false);
             }
@@ -126,152 +163,80 @@ public:
     // descriptors begin at 9 -- exactly like a program launched from a real
     // login session, which always inherits a few (terminal, journal, dbus).
     //
-    // This is load-bearing, not cosmetic. The macOS backend learned it the
-    // hard way: pacman's download worker closes a low descriptor and
-    // immediately reopens that SAME number for core.db, while sibling threads
-    // still believe the number is the old libcurl wakeup channel and keep
-    // writing 8-byte wakeups to it. In a bare 0,1,2-only process the two
-    // collide on fd 3 and the wakeups land INSIDE the database. Both other
-    // backends reserve these slots; this one must agree or it will reproduce
-    // the same corruption.
+    // Load-bearing, not cosmetic. pacman's download worker closes a low
+    // descriptor and immediately reopens that SAME number for core.db, while
+    // sibling threads still believe the number is the old libcurl wakeup
+    // channel and keep writing 8-byte wakeups to it. In a bare 0,1,2-only
+    // process the two collide on fd 3 and the wakeups land INSIDE the
+    // database (learned on the macOS backend).
     void reserve_low_fds() {
         for (int want = 3; want <= 8; ++want) {
             HANDLE h = ::CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                     nullptr, OPEN_EXISTING, 0, nullptr);
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, 0, nullptr);
             if (h == INVALID_HANDLE_VALUE) return;
-            if (install(h, false) != want) return;   // dense from 0, so this holds
+            if (install(std::make_shared<OpenFile>(h, FileKind::null, 2), false) != want) return;
         }
     }
 
-    // Handle backing guest fd `g`, or nullopt (EBADF).
+    // The description behind guest fd `g`, or null (EBADF).
+    [[nodiscard]] std::shared_ptr<OpenFile> get(int g) const noexcept {
+        const auto* s = slots_.at(g);
+        return s ? s->file : nullptr;
+    }
+    // The handle behind guest fd `g`, or nullopt (EBADF).
     [[nodiscard]] std::optional<HANDLE> host(int g) const noexcept {
-        if (g < 0 || std::size_t(g) >= slots_.size()) return std::nullopt;
-        const Slot& s = slots_[std::size_t(g)];
-        if (!s.file) return std::nullopt;
-        return s.file->get();
+        const auto f = get(g);
+        if (!f) return std::nullopt;
+        return f->handle();
     }
 
-    // Adopt a freshly opened handle under the lowest free guest fd (POSIX's
-    // lowest-free rule, which real programs depend on).
+    // Install under the lowest free fd >= `min`. -EMFILE when full.
+    [[nodiscard]] int install(std::shared_ptr<OpenFile> file, bool cloexec, int min = 0) {
+        return slots_.install(std::move(file), cloexec, {}, min);
+    }
+    // A raw handle of a regular file (tests, and callers without a path).
     [[nodiscard]] int install(HANDLE h, bool cloexec) {
-        auto file = std::make_shared<WinFd>(h);
-        for (std::size_t g = 0; g < slots_.size(); ++g)
-            if (!slots_[g].file) {
-                slots_[g] = Slot{std::move(file), cloexec};
-                return int(g);
-            }
-        if (slots_.size() >= kMaxFds) return -win32::LMFILE;
-        slots_.push_back(Slot{std::move(file), cloexec});
-        return int(slots_.size() - 1);
+        return install(std::make_shared<OpenFile>(h, kind_of_handle(h)), cloexec);
     }
 
-    // close(g): drop this guest fd's reference. EBADF if unknown.
-    [[nodiscard]] int close(int g) {
-        if (!host(g)) return -win32::LBADF;
-        slots_[std::size_t(g)] = Slot{};
-        return 0;
+    [[nodiscard]] int close(int g) { return slots_.close(g); }
+
+    // dup(g) -> lowest free >= min; dup2/dup3(g, to) -> exactly `to`.
+    [[nodiscard]] int dup(int g, std::optional<int> to, bool cloexec, int min = 0) {
+        return to ? slots_.dup_to(g, *to, cloexec) : slots_.dup(g, cloexec, {}, min);
     }
 
-    // dup(g) -> lowest free; dup2/dup3(g, to) -> exactly `to`.
-    [[nodiscard]] int dup(int g, std::optional<int> to, bool cloexec) {
-        if (!host(g)) return -win32::LBADF;
-        const Slot& src = slots_[std::size_t(g)];
-        // Share the WinFd, so the file POSITION is shared as Linux requires.
-        auto file = src.file;
-        const bool append = src.append;
-        const bool tty = src.is_tty;
-        if (!to) {
-            for (std::size_t i = 0; i < slots_.size(); ++i)
-                if (!slots_[i].file) {
-                    slots_[i] = Slot{std::move(file), cloexec, append, tty};
-                    return int(i);
-                }
-            if (slots_.size() >= kMaxFds) return -win32::LMFILE;
-            slots_.push_back(Slot{std::move(file), cloexec, append, tty});
-            return int(slots_.size() - 1);
-        }
-        if (*to < 0 || *to >= kMaxFds) return -win32::LBADF;
-        if (*to == g) return g;
-        install_at(*to, std::move(file), cloexec);
-        slots_[std::size_t(*to)].append = append;
-        slots_[std::size_t(*to)].is_tty = tty;
-        return *to;
-    }
+    [[nodiscard]] bool cloexec(int g) const noexcept { return slots_.cloexec(g); }
+    void set_cloexec(int g, bool on) noexcept { slots_.set_cloexec(g, on); }
 
-    [[nodiscard]] bool cloexec(int g) const noexcept {
-        return host(g) && slots_[std::size_t(g)].cloexec;
-    }
-    void set_cloexec(int g, bool on) noexcept {
-        if (host(g)) slots_[std::size_t(g)].cloexec = on;
-    }
-
-    [[nodiscard]] bool is_append(int g) const noexcept {
-        return host(g) && slots_[std::size_t(g)].append;
-    }
-    void set_append(int g, bool on) noexcept {
-        if (host(g)) slots_[std::size_t(g)].append = on;
-    }
-
-    // isatty(3) / the TCGETS ioctl: a guest libc decides whether to
-    // line-buffer based on this, so getting it wrong makes output appear in
-    // the wrong order (or not at all until exit).
     [[nodiscard]] bool is_tty(int g) const noexcept {
-        return host(g) && slots_[std::size_t(g)].is_tty;
-    }
-    void set_tty(int g, bool on) noexcept {
-        if (host(g)) slots_[std::size_t(g)].is_tty = on;
+        const auto f = get(g);
+        return f && f->is_tty();
     }
 
-    // The directory-enumeration cursor for getdents64. Per-fd, not shared by
-    // dup, so two fds on one directory do not consume each other's entries.
-    [[nodiscard]] DirCursor* dir(int g) noexcept {
-        if (!host(g)) return nullptr;
-        Slot& s = slots_[std::size_t(g)];
-        if (!s.dir) s.dir = std::make_unique<DirCursor>();
-        return s.dir.get();
-    }
-
-    // The guest path this fd was opened with. openat(dirfd, relative) needs
-    // it to rebuild the absolute path, and so does /proc/self/fd.
-    void set_path(int g, std::string p) {
-        if (host(g)) slots_[std::size_t(g)].path = std::move(p);
-    }
-    [[nodiscard]] const std::string& path(int g) const noexcept {
-        static const std::string empty;
-        if (!host(g)) return empty;
-        return slots_[std::size_t(g)].path;
+    // The guest path this fd was opened with ("" for pipes and stdio).
+    // openat(dirfd, relative) resolves against it.
+    [[nodiscard]] std::string path(int g) const {
+        const auto f = get(g);
+        return f ? f->path() : std::string{};
     }
 
     // execve: drop every FD_CLOEXEC descriptor.
-    void on_exec() {
-        for (auto& s : slots_)
-            if (s.cloexec) s = Slot{};
-    }
+    void on_exec() { slots_.on_exec(); }
 
     [[nodiscard]] int count() const noexcept {
         int n = 0;
-        for (const auto& s : slots_) if (s.file) ++n;
+        for (const auto& s : slots_.raw()) if (s.occupied()) ++n;
         return n;
     }
 
 private:
-    struct Slot {
-        std::shared_ptr<WinFd> file;
-        bool cloexec{false};
-        bool append{false};
-        bool is_tty{false};
-        std::string path;
-        std::unique_ptr<DirCursor> dir;
-    };
-
-    void install_at(int g, std::shared_ptr<WinFd> file, bool cloexec) {
-        if (std::size_t(g) >= slots_.size())
-            slots_.resize(std::size_t(g) + 1);
-        slots_[std::size_t(g)] = Slot{std::move(file), cloexec};
+    void install_at(int g, std::shared_ptr<OpenFile> file, bool cloexec) {
+        slots_.install_at(g, std::move(file), cloexec);
     }
 
-    std::vector<Slot> slots_;
+    Slots slots_;
 };
 
 } // namespace lx::runtime
