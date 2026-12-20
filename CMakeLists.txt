@@ -201,6 +201,14 @@ elseif(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     # instead of dying in the loader with 0xC0000135.
     add_executable(linuxity ${LX_MAIN_SOURCES} src/run_windows.cpp)
     target_link_libraries(linuxity PRIVATE ${LX_MAIN_LIBS})
+    # The same reasoning for the toolchain runtime: a MinGW build otherwise
+    # needs libstdc++-6.dll, libgcc_s_seh-1.dll and libwinpthread-1.dll on
+    # PATH, and without them Windows refuses to start it (0xC0000135). From
+    # PowerShell that refusal prints NOTHING -- `linuxity new` looked like it
+    # ran and did nothing. Linked in, the exe runs from anywhere.
+    if(MINGW)
+        target_link_options(linuxity PRIVATE -static)
+    endif()
     message(STATUS "linuxity: WHP backend (Windows x86-64); "
                    "WinHvPlatform.dll is loaded on demand at runtime")
 else()
