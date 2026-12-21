@@ -22,6 +22,7 @@
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/kernel/machine.hpp"
 #include "linuxity/kernel/process_table.hpp"
+#include "linuxity/kernel/random_ids.hpp"
 #include "linuxity/vfs/procnet_synth.hpp"
 
 #include <algorithm>
@@ -1222,27 +1223,9 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             return ok(dir_file({{"uuid",false},{"boot_id",false},{"entropy_avail",false},
                                 {"poolsize",false}}));
         if (abs == "/proc/sys/kernel/random/uuid" || abs == "/proc/sys/kernel/random/boot_id") {
-            std::uint8_t b[16];
-            static std::uint8_t boot[16];
-            // host::random_bytes, not arc4random_buf: this is a PORTABLE
-            // header, and arc4random_buf is BSD/glibc-only -- mingw has no
-            // such symbol, so this file could not compile on Windows at all.
-            static const bool seeded = [] {
-                return host::random_bytes(boot, sizeof boot);
-            }();
-            (void)seeded;
-            if (abs.ends_with("uuid")) {
-                if (!host::random_bytes(b, sizeof b))
-                    return err<kernel::VirtualFile>(Errno::eio);
-            } else {
-                std::memcpy(b, boot, sizeof b);
-            }
-            b[6] = static_cast<std::uint8_t>((b[6] & 0x0f) | 0x40);   // version 4
-            b[8] = static_cast<std::uint8_t>((b[8] & 0x3f) | 0x80);   // RFC 4122 variant
-            char s[40];
-            std::snprintf(s, sizeof s, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
-                          b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
-            return ok(text_file(s));
+            const auto t = kernel::random_uuid_text(abs.ends_with("boot_id"));
+            if (!t) return err<kernel::VirtualFile>(Errno::eio);
+            return ok(text_file(*t));
         }
         if (abs == "/proc/sys/kernel/random/entropy_avail") return ok(text_file("256\n"));
         if (abs == "/proc/sys/kernel/random/poolsize")      return ok(text_file("256\n"));

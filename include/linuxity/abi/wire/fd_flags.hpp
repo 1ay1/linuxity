@@ -49,6 +49,8 @@ inline constexpr std::uint64_t kTfdCloexec   = kOCloexec;
 inline constexpr std::uint64_t kSockNonblock = kONonblock;
 inline constexpr std::uint64_t kEfdNonblock  = kONonblock;
 inline constexpr std::uint64_t kTfdNonblock  = kONonblock;
+// eventfd2's own flag: each read takes 1 instead of the whole count.
+inline constexpr std::uint64_t kEfdSemaphore = 1;
 
 // -- the "1" family --------------------------------------------------------
 // These are NOT the bit above. memfd_create takes its own tiny flag space,

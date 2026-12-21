@@ -38,19 +38,24 @@
 #include "linuxity/abi/wire/path.hpp"
 #include "linuxity/abi/wire/signal.hpp"
 #include "linuxity/abi/wire/stat.hpp"
+#include "linuxity/abi/wire/statfs.hpp"
 #include "linuxity/abi/wire/termios.hpp"
 #include "linuxity/abi/wire/time.hpp"
 #include "linuxity/host/stdio.hpp"
+#include "linuxity/host/win_names.hpp"
 #include "linuxity/host/win_symlink.hpp"
 #include "linuxity/kernel/machine.hpp"
+#include "linuxity/kernel/random_ids.hpp"
 #include "linuxity/runtime/trap.hpp"
 #include "linuxity/runtime/windows/fd.hpp"
 #include "linuxity/runtime/windows/hostcalls.hpp"
 #include "linuxity/runtime/windows/mm.hpp"
+#include "linuxity/runtime/windows/net.hpp"
 #include "linuxity/runtime/windows/vm.hpp"
 #include "linuxity/runtime/windows/win32.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -76,6 +81,9 @@ struct SysResult {
 struct WhpSysConfig {
     std::string root;                  // host directory that is the guest's "/"
     kernel::MachineSpec machine;       // uname, CPU count, memory size
+    // /etc/resolv.conf as linuxity serves it (kernel/resolver.hpp's policy),
+    // or empty when the image's own is used.
+    std::string resolv_conf;
 };
 
 // -- the terminal -------------------------------------------------------------
@@ -250,7 +258,7 @@ public:
     // resolution below inherits: no guest path names anything outside root.
     [[nodiscard]] std::string host_path(std::string_view guest) const {
         const std::string g = lxw::absolutize_path(guest, cwd_);
-        return g == "/" ? root_ : root_ + g;
+        return g == "/" ? root_ : root_ + host::winname::path_to_host(g);
     }
 
     // A path resolved through the guest's namespace.
@@ -260,6 +268,7 @@ public:
         DWORD attrs{INVALID_FILE_ATTRIBUTES};
         Errno err{Errno::ok};              // enoent: only the LAST component is missing
         bool link{false};                  // the final component is an unfollowed link
+        bool virt{false};                  // `guest` is a synthesized node (/proc, /dev): no host file
         [[nodiscard]] bool exists() const noexcept { return attrs != INVALID_FILE_ATTRIBUTES; }
         [[nodiscard]] bool is_dir() const noexcept {
             return exists() && !link && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -290,6 +299,22 @@ public:
                 continue;
             }
             done.push_back(std::move(c));
+            // Entering the synthesized trees (/proc, /dev) -- typically through
+            // a link, like the rootfs's /etc/mtab -> ../proc/self/mounts: the
+            // rest of the path names a node virt() serves, not a host file.
+            // Without this, open("/etc/mtab") was ENOENT and pacman could not
+            // determine its mount points.
+            if (done.size() == 1 && (done[0] == "proc" || done[0] == "dev")) {
+                std::string full = "/" + done[0];
+                for (auto it = todo.rbegin(); it != todo.rend(); ++it)
+                    if (!it->empty() && *it != ".") { full += '/'; full += *it; }
+                full = lxw::normalize_path(full);
+                if (virt(full).kind != Dev::none) {
+                    out.guest = std::move(full);
+                    out.virt = true;
+                    return out;
+                }
+            }
             const bool last = todo.empty() ||
                 std::all_of(todo.begin(), todo.end(), [](const std::string& s) { return s.empty() || s == "."; });
             const std::string host = join(done);
@@ -445,7 +470,20 @@ public:
             case S::faccessat2: return ret(do_access(int(a[0]), a[1], a[2], a[3]));
             case S::readlink:   return ret(do_readlink(lxw::kAtFdCwd, a[0], a[1], a[2]));
             case S::readlinkat: return ret(do_readlink(int(a[0]), a[1], a[2], a[3]));
-            case S::statfs: case S::fstatfs: return ret(do_statfs(a[1]));
+            case S::statfs: {
+                const std::string g = guest_abs(lxw::kAtFdCwd, mem.cstr(a[0]));
+                if (virt(g).kind == Dev::none) {
+                    const GPath p = resolve(g, true);
+                    if (p.err != Errno::ok || !p.exists()) return ret(err_of(p));
+                    return ret(do_statfs(p.guest, a[1]));
+                }
+                return ret(do_statfs(g, a[1]));
+            }
+            case S::fstatfs: {
+                auto of = fds_->get(int(a[0]));
+                if (!of) return ret(-win32::LBADF);
+                return ret(do_statfs(of->path().empty() ? "/" : of->path(), a[1]));
+            }
             case S::chmod: case S::fchmod: case S::fchmodat: case S::fchmodat2:
             case S::chown: case S::fchown: case S::lchown: case S::fchownat: {
                 // HONEST no-op: NTFS has no POSIX owner or mode to store, so
@@ -453,8 +491,17 @@ public:
                 if (sc == S::fchmod || sc == S::fchown)
                     return ret(fds_->get(int(a[0])) ? 0 : -win32::LBADF);
                 const bool at = sc == S::fchmodat || sc == S::fchmodat2 || sc == S::fchownat;
-                const GPath p = resolve(mem.cstr(at ? a[1] : a[0]), sc != S::lchown,
+                // fchmodat2/fchownat take AT_SYMLINK_NOFOLLOW (glibc's lchmod)
+                const bool nofollow = sc == S::lchown ||
+                    ((sc == S::fchmodat2 || sc == S::fchownat) &&
+                     lxw::has_at(a[3], lxw::AtFlag::symlink_nofollow));
+                const GPath p = resolve(mem.cstr(at ? a[1] : a[0]), !nofollow,
                                         at ? int(a[0]) : lxw::kAtFdCwd);
+                // A link's own mode cannot change on Linux either: chmod on a
+                // symlink with NOFOLLOW is EOPNOTSUPP, which libarchive takes
+                // as "fine". Following the link instead failed on a dangling
+                // one, and pacman printed thousands of "Can't set permissions".
+                if (sc == S::fchmodat2 && nofollow && p.link) return ret(neg(Errno::enotsup));
                 return ret(p.err == Errno::ok && p.exists() ? 0 : err_of(p));
             }
             case S::utimensat:  return ret(do_utimensat(int(a[0]), a[1], a[2], a[3]));
@@ -616,23 +663,55 @@ public:
             // -- kernel features a libc probes --------------------------------
             case S::set_robust_list:
                 return ret(0);
+            case S::eventfd:  return ret(do_eventfd(std::uint32_t(a[0]), 0));
+            case S::eventfd2: return ret(do_eventfd(std::uint32_t(a[0]), a[1]));
             case S::rseq: case S::io_uring_setup: case S::userfaultfd:
-            case S::epoll_create: case S::epoll_create1: case S::eventfd: case S::eventfd2:
+            case S::epoll_create: case S::epoll_create1:
             case S::inotify_init: case S::inotify_init1: case S::timerfd_create:
             case S::signalfd: case S::signalfd4: case S::fanotify_init:
                 return ret(-std::int64_t(Errno::enosys));
-            case S::socket: case S::socketpair:
-                return ret(-std::int64_t(Errno::eafnosupport));
-            // Every other socket call names an fd, and no fd here is a
-            // socket: ENOTSOCK, or EBADF for no fd at all. The difference
-            // is load-bearing -- bash asks getpeername(0) whether it was run
-            // by sshd, and reads ANY failure but ENOTSOCK/EINVAL/EBADF as
-            // "yes": with ENOSYS here every `bash -c` sourced bash.bashrc.
-            case S::getpeername: case S::getsockname: case S::getsockopt: case S::setsockopt:
-            case S::connect: case S::bind: case S::listen: case S::accept: case S::accept4:
-            case S::sendto: case S::recvfrom: case S::sendmsg: case S::recvmsg: case S::shutdown:
-            case S::sendmmsg: case S::recvmmsg:
-                return ret(fds_->get(int(a[0])) ? -std::int64_t(Errno::enotsock) : -win32::LBADF);
+            // -- sockets (runtime/windows/net.hpp) ------------------------------
+            case S::socket:      return ret(do_socket(std::uint32_t(a[0]), std::uint32_t(a[1]), std::uint32_t(a[2])));
+            case S::socketpair:  return ret(do_socketpair(std::uint32_t(a[0]), std::uint32_t(a[1]), std::uint32_t(a[2]), a[3]));
+            case S::bind:        return ret(do_bind(int(a[0]), a[1], std::uint32_t(a[2])));
+            case S::listen:      return ret(do_listen(int(a[0]), int(a[1])));
+            case S::connect:     return ret(do_connect(int(a[0]), a[1], std::uint32_t(a[2])));
+            case S::accept:      return ret(do_accept(int(a[0]), a[1], a[2], 0));
+            case S::accept4:     return ret(do_accept(int(a[0]), a[1], a[2], std::uint32_t(a[3])));
+            case S::getsockname: return ret(do_sockname(int(a[0]), a[1], a[2], false));
+            case S::getpeername: return ret(do_sockname(int(a[0]), a[1], a[2], true));
+            case S::setsockopt:  return ret(do_setsockopt(int(a[0]), int(a[1]), int(a[2]), a[3], std::uint32_t(a[4])));
+            case S::getsockopt:  return ret(do_getsockopt(int(a[0]), int(a[1]), int(a[2]), a[3], a[4]));
+            case S::shutdown:    return ret(do_shutdown(int(a[0]), int(a[1])));
+            case S::sendto: {
+                lxw::Iovec one{a[1], a[2]};
+                return do_send(int(a[0]), std::span<const lxw::Iovec>{&one, 1}, a[4], std::uint32_t(a[5]),
+                               std::uint32_t(a[3]));
+            }
+            case S::recvfrom: {
+                lxw::Iovec one{a[1], a[2]};
+                std::uint32_t got_flags = 0;
+                return ret(do_recv(int(a[0]), std::span<const lxw::Iovec>{&one, 1}, a[4], a[5],
+                                   std::uint32_t(a[3]), got_flags));
+            }
+            case S::sendmsg:     return do_sendmsg(int(a[0]), a[1], std::uint32_t(a[2]));
+            case S::recvmsg:     return ret(do_recvmsg(int(a[0]), a[1], std::uint32_t(a[2])));
+            case S::sendmmsg: case S::recvmmsg: {
+                // One message at a time, as the kernel's loop does; the count
+                // of the ones that went through, or the first one's error.
+                constexpr std::uint64_t kStride = sizeof(lxw::MmsgHdr);
+                const bool send = sc == S::sendmmsg;
+                std::int64_t n = 0;
+                for (std::uint64_t i = 0; i < std::min<std::uint64_t>(a[2], 1024); ++i) {
+                    const std::uint64_t at = a[1] + i * kStride;
+                    const std::uint32_t fl = std::uint32_t(a[3]) | (i ? lxw::kMsgDontwait : 0);
+                    const std::int64_t r = send ? do_sendmsg(int(a[0]), at, fl).ret : do_recvmsg(int(a[0]), at, fl);
+                    if (r < 0) return ret(n ? n : r);
+                    (void)mem.put(at + offsetof(lxw::MmsgHdr, len), std::uint32_t(r));
+                    ++n;
+                }
+                return ret(n);
+            }
 
             default:
                 last_unimplemented_ = f.regs.nr;
@@ -691,7 +770,7 @@ private:
     }
     [[nodiscard]] std::string join(const std::vector<std::string>& parts) const {
         std::string out = root_;
-        for (const auto& s : parts) { out += '/'; out += s; }
+        for (const auto& s : parts) { out += '/'; out += host::winname::to_host(s); }
         return out;
     }
     [[nodiscard]] static std::string guest_of(const std::vector<std::string>& parts) {
@@ -739,6 +818,11 @@ private:
             v.kind = Dev::tty; v.rdev = g == "/dev/tty" ? makedev(5, 0) : makedev(136, 0); return v;
         }
         if (g == "/dev/stdin")  { v.kind = Dev::fd; v.fd = 0; return v; }
+        if (g == "/etc/resolv.conf" && !cfg_->resolv_conf.empty()) {
+            v.kind = Dev::proc_file;
+            v.text = cfg_->resolv_conf;
+            return v;
+        }
         if (g == "/dev/stdout") { v.kind = Dev::fd; v.fd = 1; return v; }
         if (g == "/dev/stderr") { v.kind = Dev::fd; v.fd = 2; return v; }
         for (const std::string_view pre : {"/dev/fd/", "/proc/self/fd/", "/proc/thread-self/fd/"}) {
@@ -770,11 +854,17 @@ private:
             case FileKind::random:  return "/dev/urandom";
             case FileKind::pipe:
                 return "pipe:[" + std::to_string(reinterpret_cast<std::uintptr_t>(of.get()) & 0xffffff) + "]";
+            case FileKind::socket:
+                return "socket:[" + std::to_string(reinterpret_cast<std::uintptr_t>(of->handle()) & 0xffffff) + "]";
+            case FileKind::eventfd:
+                return "anon_inode:[eventfd]";
             default: return of->path();
         }
     }
     [[nodiscard]] std::optional<std::string> proc_text(const std::string& p) const {
         const auto& m = cfg_->machine;
+        if (p == "/proc/sys/kernel/random/uuid" || p == "/proc/sys/kernel/random/boot_id")
+            return kernel::random_uuid_text(p.ends_with("boot_id"));
         if (p == "/proc/cpuinfo") {
             std::string s;
             for (long c = 0; c < std::max(1L, m.ncpu); ++c)
@@ -791,8 +881,15 @@ private:
         }
         if (p == "/proc/version")
             return "Linux version " + m.release + " (linuxity) #1 SMP PREEMPT_DYNAMIC\n";
-        if (p == "/proc/mounts" || p == "/proc/self/mounts" || p == "/etc/mtab")
-            return std::string{"rootfs / ntfs rw,relatime 0 0\n"};
+        // The mounts statfs reports (abi/wire/statfs.hpp's synthetic_fs_type).
+        // /etc/mtab is the rootfs's own link to /proc/self/mounts: serving it
+        // here as a file hid that link from systemd-tmpfiles' check.
+        if (p == "/proc/mounts" || p == "/proc/self/mounts")
+            return std::string{"/dev/root / ext4 rw,relatime 0 0\n"
+                               "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+                               "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
+                               "devtmpfs /dev devtmpfs rw,nosuid,mode=755 0 0\n"
+                               "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620 0 0\n"};
         if (p == "/proc/uptime") {
             const double up = double(::GetTickCount64()) / 1000.0;
             char b[64];
@@ -879,6 +976,20 @@ private:
                 s.dev = 4;
                 return ok(s);
             }
+            case FileKind::socket: {
+                auto s = device_fields(type_bits(lxw::FileType::sock) | 0777, 0);
+                s.ino = reinterpret_cast<std::uintptr_t>(h) & 0xffffff;
+                s.dev = 8;
+                s.blksize = 4096;
+                return ok(s);
+            }
+            case FileKind::eventfd: {
+                // An anonymous inode, as Linux reports it (mode 0600, no type).
+                auto s = device_fields(0600, 0);
+                s.dev = 14;
+                s.blksize = 4096;
+                return ok(s);
+            }
             case FileKind::dir:
             case FileKind::file:
                 break;
@@ -900,6 +1011,7 @@ private:
     [[nodiscard]] Result<lxw::StatFields> stat_fd(int fd) const {
         auto of = fds_->get(fd);
         if (!of) return err<lxw::StatFields>(Errno::ebadf);
+        if (of->kind() == FileKind::link) return stat_path(lxw::kAtFdCwd, of->path(), false);
         if (of->kind() == FileKind::memory) {
             auto s = *stat_handle(nullptr, FileKind::memory);
             s.size = of->mem.size();
@@ -909,6 +1021,11 @@ private:
     }
 
     [[nodiscard]] Result<lxw::StatFields> stat_resolved(const GPath& p) const {
+        if (p.virt) {
+            const Virt v = virt(p.guest);
+            if (v.kind == Dev::proc_link) return stat_path(lxw::kAtFdCwd, v.text, true);
+            return stat_virtual(v);
+        }
         if (p.err != Errno::ok) return err<lxw::StatFields>(p.err);
         if (!p.exists()) return err<lxw::StatFields>(Errno::enoent);
         const std::wstring w = win32::to_win_path(p.host);
@@ -1047,9 +1164,20 @@ private:
         const bool creat = lxw::has(flags, O::creat);
         const bool excl = creat && lxw::has(flags, O::excl);
         const GPath p = resolve(path, !(lxw::has(flags, O::nofollow) || excl), dirfd);
+        if (p.virt) return open_virtual(virt(p.guest), flags);
         if (p.err != Errno::ok && !(p.err == Errno::enoent && creat && !p.host.empty()))
             return err_of(p);
-        if (p.link) return neg(excl ? Errno::eexist : Errno::eloop);
+        if (p.link) {
+            // O_PATH|O_NOFOLLOW opens the LINK itself: an fd that fstat,
+            // readlinkat(fd, "") and *at(fd, "", AT_EMPTY_PATH) answer for
+            // the link. systemd-tmpfiles verifies each symlink it makes this
+            // way; ELOOP here made it report "Too many levels of symbolic
+            // links" for links it had just created.
+            if (!excl && lxw::has(flags, O::path))
+                return install(std::make_shared<OpenFile>(INVALID_HANDLE_VALUE, FileKind::link, flags, p.guest),
+                               flags);
+            return neg(excl ? Errno::eexist : Errno::eloop);
+        }
         if (excl && p.exists()) return neg(Errno::eexist);
         if (!p.exists() && !creat) return neg(Errno::enoent);
 
@@ -1112,6 +1240,11 @@ private:
             }
             case FileKind::dir:     return neg(Errno::eisdir);
             case FileKind::console: return WhpConsole::get().read(of.handle(), buf, n, interrupt_);
+            case FileKind::eventfd: return eventfd_read(of, buf, n);
+            case FileKind::socket: {
+                std::uint32_t got_flags = 0;
+                return recv_bytes(of, buf, n, 0, nullptr, nullptr, got_flags);
+            }
             case FileKind::pipe:
                 if (!wait_readable(of)) return of.nonblock() ? neg(Errno::eagain) : -win32::LINTR;
                 [[fallthrough]];
@@ -1162,6 +1295,10 @@ private:
                 return std::int64_t(n);
             case FileKind::memory: case FileKind::dir:
                 return neg(Errno::ebadf);
+            case FileKind::socket:
+                return send_bytes(of, p, n, 0, nullptr);
+            case FileKind::eventfd:
+                return eventfd_write(of, p, n);
             default: break;
         }
         if (of.append() && of.kind() == FileKind::file) {
@@ -1413,6 +1550,9 @@ private:
                     if (::PeekNamedPipe(of->handle(), nullptr, 0, nullptr, &avail, nullptr)) n = std::int32_t(avail);
                 } else if (of->kind() == FileKind::console) {
                     n = WhpConsole::key_ready(of->handle()) ? 1 : 0;
+                } else if (of->kind() == FileKind::socket) {
+                    u_long avail = 0;
+                    if (::ioctlsocket(of->sock(), FIONREAD, &avail) == 0) n = std::int32_t(avail);
                 } else if (of->kind() == FileKind::file) {
                     LARGE_INTEGER here{}, size{};
                     if (::SetFilePointerEx(of->handle(), LARGE_INTEGER{}, &here, FILE_CURRENT) &&
@@ -1480,38 +1620,50 @@ private:
     [[nodiscard]] std::int64_t do_readlink(int dirfd, std::uint64_t pathp, std::uint64_t buf,
                                            std::uint64_t size) {
         const std::string path = mm_->mem().cstr(pathp);
-        if (path.empty()) return neg(Errno::enoent);
         if (static_cast<std::int64_t>(size) <= 0) return neg(Errno::einval);
         std::string target;
-        if (const Virt v = virt(guest_abs(dirfd, path)); v.kind != Dev::none) {
+        if (path.empty()) {
+            // readlinkat(fd, ""): the link an O_PATH|O_NOFOLLOW fd names
+            auto of = fds_->get(dirfd);
+            if (!of) return neg(Errno::ebadf);
+            if (of->kind() != FileKind::link) return neg(Errno::enoent);
+            const GPath p = resolve(of->path(), false);
+            if (!p.link) return neg(Errno::einval);
+            const auto t = host::winlink::read(win32::to_win_path(p.host), p.attrs);
+            if (!t) return neg(Errno::einval);
+            target = *t;
+        } else if (const Virt v = virt(guest_abs(dirfd, path)); v.kind != Dev::none) {
             if (v.kind == Dev::proc_link || (v.kind == Dev::fd && !v.text.empty())) target = v.text;
             else return neg(Errno::einval);
         } else {
             const GPath p = resolve(path, false, dirfd);
             if (p.err != Errno::ok) return err_of(p);
+            if (p.virt) {
+                const Virt v = virt(p.guest);
+                if (v.kind != Dev::proc_link && !(v.kind == Dev::fd && !v.text.empty())) return neg(Errno::einval);
+                target = v.text;
+            } else {
             if (!p.exists()) return neg(Errno::enoent);
             if (!p.link) return neg(Errno::einval);
             const auto t = host::winlink::read(win32::to_win_path(p.host), p.attrs);
             if (!t) return neg(Errno::einval);
             target = *t;
+            }
         }
         const std::size_t k = std::min<std::size_t>(target.size(), std::size_t(size));
         const std::span<const std::byte> s{reinterpret_cast<const std::byte*>(target.data()), k};
         return mm_->mem().copy_out(buf, s) == k ? std::int64_t(k) : -win32::LFAULT;
     }
 
-    [[nodiscard]] std::int64_t do_statfs(std::uint64_t buf) {
-        // struct statfs (x86-64): f_type f_bsize f_blocks f_bfree f_bavail
-        // f_files f_ffree f_fsid[2] f_namelen f_frsize f_flags f_spare[4].
-        struct {
-            std::int64_t type, bsize;
-            std::uint64_t blocks, bfree, bavail, files, ffree;
-            std::int32_t fsid[2];
-            std::int64_t namelen, frsize, flags, spare[4];
-        } s{};
+    // The mount a guest path is on decides f_type (abi/wire/statfs.hpp):
+    // /proc, /sys and /dev are synthesized; everything else is the root
+    // volume, reported as what a Linux root usually is (NTFS has no Linux
+    // magic of its own).
+    [[nodiscard]] std::int64_t do_statfs(std::string_view guest, std::uint64_t buf) {
+        lxw::Statfs s{};
+        s.type = static_cast<std::int64_t>(lxw::synthetic_fs_type(guest, lxw::FsMagic::ext4));
         ULARGE_INTEGER avail{}, total{}, free{};
         (void)::GetDiskFreeSpaceExW(win32::to_win_path(root_ + "/").c_str(), &avail, &total, &free);
-        s.type = 0xEF53;   // what a Linux root usually is; NTFS has no Linux magic of its own
         s.bsize = s.frsize = 4096;
         s.blocks = total.QuadPart / 4096;
         s.bfree = free.QuadPart / 4096;
@@ -1558,7 +1710,20 @@ private:
             use[i] = &ft[i];
         }
         const BOOL okset = ::SetFileTime(h, nullptr, use[0], use[1]);
-        const DWORD e = ::GetLastError();
+        DWORD e = ::GetLastError();
+        // futimens on an fd opened for reading: Linux needs only ownership,
+        // NTFS needs FILE_WRITE_ATTRIBUTES on the handle. Reopen the same file
+        // with that right rather than fail EACCES (libarchive restores times
+        // through the fd it extracted with).
+        if (!okset && !own && e == ERROR_ACCESS_DENIED) {
+            HANDLE w = ::ReOpenFile(h, FILE_WRITE_ATTRIBUTES, kShareAll, FILE_FLAG_BACKUP_SEMANTICS);
+            if (w != INVALID_HANDLE_VALUE) {
+                const BOOL ok2 = ::SetFileTime(w, nullptr, use[0], use[1]);
+                e = ::GetLastError();
+                ::CloseHandle(w);
+                if (ok2) return 0;
+            }
+        }
         if (own) ::CloseHandle(h);
         return okset ? 0 : win32::fail(e);
     }
@@ -1578,13 +1743,14 @@ private:
             for (std::size_t at = 0;;) {
                 const auto* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buf.data() + at);
                 DirEntry d;
-                d.name = win32::from_win_path(std::wstring_view{e->FileName, e->FileNameLength / sizeof(wchar_t)});
+                d.name = host::winname::to_guest(
+                    win32::from_win_path(std::wstring_view{e->FileName, e->FileNameLength / sizeof(wchar_t)}));
                 d.ino = std::uint64_t(e->FileId.QuadPart);
                 if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     d.type = lxw::DType::dir;
                 } else if (host::winlink::may_be_link(e->FileAttributes) &&
-                           host::winlink::read(win32::to_win_path(of.path() == "/" ? root_ + "/" + d.name
-                                                                   : root_ + of.path() + "/" + d.name),
+                           host::winlink::read(win32::to_win_path(host_path(of.path() == "/" ? "/" + d.name
+                                                                            : of.path() + "/" + d.name)),
                                                e->FileAttributes)) {
                     d.type = lxw::DType::symlink;
                 } else {
@@ -1689,20 +1855,10 @@ private:
         if (to.exists() && to.is_dir() && !from.is_dir()) return neg(Errno::eisdir);
         if (to.exists() && !to.is_dir() && from.is_dir()) return neg(Errno::enotdir);
         // The one rename seam (host/stdio.hpp): POSIX replace-in-place over
-        // an existing target, which plain MoveFileEx refuses for open files.
-        if (host::rename(narrow_of(from.host).c_str(), narrow_of(to.host).c_str()) == 0) return 0;
-        const DWORD flags_w = MOVEFILE_REPLACE_EXISTING | (from.is_dir() ? 0 : MOVEFILE_COPY_ALLOWED);
-        return ::MoveFileExW(win32::to_win_path(from.host).c_str(), win32::to_win_path(to.host).c_str(),
-                             flags_w)
-                   ? 0 : win32::fail();
-    }
-    // host::rename takes the CRT's narrow (ANSI) paths.
-    [[nodiscard]] static std::string narrow_of(const std::string& utf8) {
-        const std::wstring w = host::winlink::wide_of(utf8);
-        const int n = ::WideCharToMultiByte(CP_ACP, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-        std::string s(std::size_t(n > 0 ? n : 0), '\0');
-        if (n > 0) ::WideCharToMultiByte(CP_ACP, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
-        return s;
+        // an existing target, open or read-only, on wide paths so mapped
+        // names (host/win_names.hpp) survive.
+        const unsigned long e = host::win::rename_wide(win32::to_win_path(from.host), win32::to_win_path(to.host));
+        return e == 0 ? 0 : win32::fail(DWORD(e));
     }
 
     [[nodiscard]] std::int64_t do_link(int ofd, std::uint64_t oldp, int nfd, std::uint64_t newp,
@@ -1833,6 +1989,559 @@ private:
         }
     }
 
+    // -- eventfd --------------------------------------------------------------------
+    // A 64-bit counter: write adds, read takes it all (or 1, EFD_SEMAPHORE)
+    // and blocks at zero. libcurl wakes its poll loop with one, which is how
+    // `curl` -- and pacman's downloader -- failed at once with "Out of
+    // memory" (its catch-all for any setup failure) while it was ENOSYS.
+    static constexpr std::uint64_t kEfdMax = ~std::uint64_t{0} - 1;
+
+    [[nodiscard]] std::int64_t do_eventfd(std::uint32_t initval, std::uint64_t flags) {
+        if (flags & ~(lxw::kEfdCloexec | lxw::kEfdNonblock | lxw::kEfdSemaphore)) return neg(Errno::einval);
+        auto of = std::make_shared<OpenFile>(INVALID_HANDLE_VALUE, FileKind::eventfd,
+                                             2 | (flags & lxw::kEfdNonblock), "anon_inode:[eventfd]");
+        of->efd_count = initval;
+        of->efd_semaphore = (flags & lxw::kEfdSemaphore) != 0;
+        return fds_->install(std::move(of), (flags & lxw::kEfdCloexec) != 0);
+    }
+    [[nodiscard]] std::int64_t eventfd_read(OpenFile& of, char* buf, std::size_t n) {
+        if (n < 8) return neg(Errno::einval);
+        for (DWORD nap = 0;; nap = std::min<DWORD>(nap + 1, 10)) {
+            {
+                std::lock_guard l{of.efd_mu};
+                if (of.efd_count > 0) {
+                    const std::uint64_t v = of.efd_semaphore ? 1 : of.efd_count;
+                    of.efd_count -= v;
+                    std::memcpy(buf, &v, 8);
+                    return 8;
+                }
+            }
+            if (of.nonblock()) return neg(Errno::eagain);
+            if (interrupt_ && ::WaitForSingleObject(interrupt_, nap) == WAIT_OBJECT_0) return -win32::LINTR;
+            if (!interrupt_) ::Sleep(nap);
+        }
+    }
+    [[nodiscard]] std::int64_t eventfd_write(OpenFile& of, const char* p, std::size_t n) {
+        if (n < 8) return neg(Errno::einval);
+        std::uint64_t v = 0;
+        std::memcpy(&v, p, 8);
+        if (v == ~std::uint64_t{0}) return neg(Errno::einval);
+        for (DWORD nap = 0;; nap = std::min<DWORD>(nap + 1, 10)) {
+            {
+                std::lock_guard l{of.efd_mu};
+                if (kEfdMax - of.efd_count >= v) {
+                    of.efd_count += v;
+                    return 8;
+                }
+            }
+            if (of.nonblock()) return neg(Errno::eagain);
+            if (interrupt_ && ::WaitForSingleObject(interrupt_, nap) == WAIT_OBJECT_0) return -win32::LINTR;
+            if (!interrupt_) ::Sleep(nap);
+        }
+    }
+
+    // -- sockets ------------------------------------------------------------------
+    // The Linux socket calls over Winsock (runtime/windows/net.hpp has the
+    // translation and the why). A socket is an OpenFile of kind socket, so
+    // dup, fork, close-on-exec and poll treat it like any other descriptor.
+
+    // The socket behind `fd`: EBADF for no fd, ENOTSOCK for another kind --
+    // a distinction bash depends on (it asks getpeername(0) whether sshd
+    // started it, and reads any other failure as "yes").
+    [[nodiscard]] std::shared_ptr<OpenFile> sock_of(int fd, std::int64_t& e) const {
+        auto of = fds_->get(fd);
+        if (!of) { e = neg(Errno::ebadf); return nullptr; }
+        if (of->kind() != FileKind::socket) { e = neg(Errno::enotsock); return nullptr; }
+        return of;
+    }
+
+    // Where a guest AF_UNIX name lives on the host (wnet::short_unix_path
+    // for abstract names and paths too long for Windows' sun_path).
+    [[nodiscard]] std::string unix_host(std::string_view name) const {
+        if (!name.empty() && name.front() == '\0') return wnet::short_unix_path(name);
+        const std::string guest = lxw::absolutize_path(name, cwd_);
+        const GPath p = resolve(guest, false);
+        std::string h = p.host.empty() ? host_path(guest) : p.host;
+        std::replace(h.begin(), h.end(), '/', '\\');
+        if (h.size() >= sizeof(sockaddr_un::sun_path)) return wnet::short_unix_path(guest);
+        return h;
+    }
+
+    [[nodiscard]] std::int64_t install_socket(SOCKET s, std::uint16_t family, std::uint32_t type,
+                                              std::uint32_t proto, std::uint32_t flags) {
+        u_long on = 1;
+        (void)::ioctlsocket(s, FIONBIO, &on);   // always: waits are ours (net.hpp)
+        auto of = std::make_shared<OpenFile>(reinterpret_cast<HANDLE>(s), FileKind::socket,
+                                             2 | (flags & lxw::kSockNonblock));
+        of->si.family = family;
+        of->si.type = type;
+        of->si.protocol = proto;
+        const int fd = fds_->install(std::move(of), (flags & lxw::kSockCloexec) != 0);
+        return fd;
+    }
+
+    // A guest sockaddr, read and translated.
+    [[nodiscard]] Result<wnet::HostAddr> guest_addr(std::uint64_t p, std::uint32_t len) const {
+        if (len > 128 || len < 2) return err<wnet::HostAddr>(Errno::einval);
+        std::vector<std::byte> g(len);
+        if (mm_->mem().copy_in(p, g) != g.size()) return err<wnet::HostAddr>(Errno::efault);
+        return wnet::addr_to_host(std::span<const std::byte>{g}, [&](std::string_view n) { return unix_host(n); });
+    }
+    // Store an address for the guest: as much as its buffer holds, and the
+    // full length in *lenp (accept, getsockname, recvfrom).
+    [[nodiscard]] std::int64_t put_addr(std::uint64_t addrp, std::uint64_t lenp, const std::vector<std::byte>& a) {
+        if (!addrp || !lenp) return 0;
+        auto mem = mm_->mem();
+        std::uint32_t cap = 0;
+        if (!mem.get(lenp, cap)) return -win32::LFAULT;
+        const std::size_t n = std::min<std::size_t>(cap, a.size());
+        if (n && mem.copy_out(addrp, std::span<const std::byte>{a.data(), n}) != n) return -win32::LFAULT;
+        return mem.put(lenp, std::uint32_t(a.size())) ? 0 : -win32::LFAULT;
+    }
+
+    [[nodiscard]] std::int64_t do_socket(std::uint32_t domain, std::uint32_t type, std::uint32_t proto) {
+        if (!wnet::startup()) return neg(Errno::enetdown);
+        const std::uint32_t t = type & lxw::kSockTypeMask;
+        const auto fam = wnet::af_to_host(std::uint16_t(domain));
+        if (!fam || domain == lxw::kAfUnspec) return neg(Errno::eafnosupport);
+        if (t != lxw::kSockStream && t != lxw::kSockDgram && t != lxw::kSockRaw && t != lxw::kSockSeqpacket)
+            return neg(Errno::einval);
+        // Windows' AF_UNIX is stream-only.
+        if (domain == lxw::kAfUnix && t != lxw::kSockStream) return neg(Errno::esocktnosupport);
+        if (t == lxw::kSockSeqpacket) return neg(Errno::esocktnosupport);
+        const SOCKET s = ::WSASocketW(*fam, int(t), domain == lxw::kAfUnix ? 0 : int(proto), nullptr, 0,
+                                      WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if (s == INVALID_SOCKET) return wnet::fail();
+        // Linux's AF_INET6 sockets are dual-stack by default; Windows' are not.
+        if (domain == lxw::kAfInet6) {
+            DWORD off = 0;
+            (void)::setsockopt(s, IPPROTO_IPV6, wnet::kWinIpv6V6only, reinterpret_cast<const char*>(&off), sizeof off);
+        }
+        const std::int64_t fd = install_socket(s, std::uint16_t(domain), t, proto, type);
+        return fd;
+    }
+
+    // socketpair(AF_UNIX): Windows has none, so build it: a stream pair is a
+    // listener on a throwaway unix path, connected and accepted; a datagram
+    // pair is two loopback UDP sockets connected to each other (message
+    // edges kept, which is the datagram contract).
+    [[nodiscard]] std::int64_t do_socketpair(std::uint32_t domain, std::uint32_t type, std::uint32_t proto,
+                                             std::uint64_t svp) {
+        if (!wnet::startup()) return neg(Errno::enetdown);
+        if (domain != lxw::kAfUnix) return neg(Errno::enotsup);
+        const std::uint32_t t = type & lxw::kSockTypeMask;
+        SOCKET a = INVALID_SOCKET, b = INVALID_SOCKET;
+        auto bail = [&](std::int64_t e) {
+            if (a != INVALID_SOCKET) ::closesocket(a);
+            if (b != INVALID_SOCKET) ::closesocket(b);
+            return e;
+        };
+        if (t == lxw::kSockStream || t == lxw::kSockSeqpacket) {
+            static std::atomic<std::uint64_t> seq{0};
+            const std::string path = wnet::short_unix_path("pair-" + std::to_string(::GetCurrentProcessId()) + "-" +
+                                                           std::to_string(seq++));
+            ::DeleteFileA(path.c_str());
+            SOCKET l = ::WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            if (l == INVALID_SOCKET) return wnet::fail();
+            sockaddr_un sa{};
+            sa.sun_family = AF_UNIX;
+            std::memcpy(sa.sun_path, path.data(), std::min(path.size(), sizeof sa.sun_path - 1));
+            const int sl = int(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+            std::int64_t e = 0;
+            if (::bind(l, reinterpret_cast<sockaddr*>(&sa), sl) != 0 || ::listen(l, 1) != 0) e = wnet::fail();
+            if (!e) {
+                a = ::WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+                if (a == INVALID_SOCKET || ::connect(a, reinterpret_cast<sockaddr*>(&sa), sl) != 0) e = wnet::fail();
+            }
+            if (!e && (b = ::accept(l, nullptr, nullptr)) == INVALID_SOCKET) e = wnet::fail();
+            ::closesocket(l);
+            ::DeleteFileA(path.c_str());
+            if (e) return bail(e);
+        } else if (t == lxw::kSockDgram) {
+            sockaddr_in lo{};
+            lo.sin_family = AF_INET;
+            lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            a = ::WSASocketW(AF_INET, SOCK_DGRAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            b = ::WSASocketW(AF_INET, SOCK_DGRAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+            if (a == INVALID_SOCKET || b == INVALID_SOCKET) return bail(wnet::fail());
+            sockaddr_in na{}, nb{};
+            int la = sizeof na, lb = sizeof nb;
+            if (::bind(a, reinterpret_cast<sockaddr*>(&lo), sizeof lo) != 0 ||
+                ::bind(b, reinterpret_cast<sockaddr*>(&lo), sizeof lo) != 0 ||
+                ::getsockname(a, reinterpret_cast<sockaddr*>(&na), &la) != 0 ||
+                ::getsockname(b, reinterpret_cast<sockaddr*>(&nb), &lb) != 0 ||
+                ::connect(a, reinterpret_cast<sockaddr*>(&nb), lb) != 0 ||
+                ::connect(b, reinterpret_cast<sockaddr*>(&na), la) != 0)
+                return bail(wnet::fail());
+        } else {
+            return neg(Errno::eprotonosupport);
+        }
+        const std::int64_t fa = install_socket(a, lxw::kAfUnix, t, proto, type);
+        if (fa < 0) return bail(fa);
+        a = INVALID_SOCKET;   // owned by the table now
+        const std::int64_t fb = install_socket(b, lxw::kAfUnix, t, proto, type);
+        if (fb < 0) { (void)fds_->close(int(fa)); return bail(fb); }
+        b = INVALID_SOCKET;
+        const std::int32_t sv[2]{std::int32_t(fa), std::int32_t(fb)};
+        if (!mm_->mem().put(svp, sv)) {
+            (void)fds_->close(int(fa));
+            (void)fds_->close(int(fb));
+            return -win32::LFAULT;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] std::int64_t do_bind(int fd, std::uint64_t addrp, std::uint32_t len) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        auto ha = guest_addr(addrp, len);
+        if (!ha) return neg(ha.error());
+        if (::bind(of->sock(), reinterpret_cast<const sockaddr*>(&ha->ss), ha->len) != 0) return wnet::fail();
+        if (!ha->unix_guest.empty()) of->si.unix_name = ha->unix_guest;
+        return 0;
+    }
+
+    [[nodiscard]] std::int64_t do_listen(int fd, int backlog) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        return ::listen(of->sock(), backlog < 0 ? SOMAXCONN : backlog) == 0 ? 0 : wnet::fail();
+    }
+
+    [[nodiscard]] std::int64_t do_connect(int fd, std::uint64_t addrp, std::uint32_t len) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        auto ha = guest_addr(addrp, len);
+        if (!ha) return neg(ha.error());
+        const SOCKET s = of->sock();
+        if (::connect(s, reinterpret_cast<const sockaddr*>(&ha->ss), ha->len) == 0) {
+            of->si.unix_peer = ha->unix_guest;
+            return 0;
+        }
+        const int w = ::WSAGetLastError();
+        if (w != WSAEWOULDBLOCK) return -std::int64_t(wnet::from_wsa(w));
+        // In progress: a non-blocking guest learns that; a blocking one waits
+        // for the outcome, which SO_ERROR reports.
+        if (of->nonblock()) {
+            of->si.unix_peer = ha->unix_guest;
+            return neg(Errno::einprogress);
+        }
+        switch (wnet::wait(s, true, false, interrupt_)) {
+            case wnet::Wait::intr: return -win32::LINTR;
+            default: break;
+        }
+        int soerr = 0, sl = sizeof soerr;
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soerr), &sl) != 0) return wnet::fail();
+        if (soerr) return -std::int64_t(wnet::from_wsa(soerr));
+        of->si.unix_peer = ha->unix_guest;
+        return 0;
+    }
+
+    [[nodiscard]] std::int64_t do_accept(int fd, std::uint64_t addrp, std::uint64_t lenp, std::uint32_t flags) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        if (flags & ~(lxw::kSockNonblock | lxw::kSockCloexec)) return neg(Errno::einval);
+        for (;;) {
+            sockaddr_storage ss{};
+            int sl = sizeof ss;
+            const SOCKET c = ::accept(of->sock(), reinterpret_cast<sockaddr*>(&ss), &sl);
+            if (c != INVALID_SOCKET) {
+                const std::int64_t nfd = install_socket(c, of->si.family, of->si.type, of->si.protocol, flags);
+                if (nfd < 0) { ::closesocket(c); return nfd; }
+                if (auto nf = fds_->get(int(nfd))) nf->si.unix_name = of->si.unix_name;
+                if (const std::int64_t r = put_addr(addrp, lenp, wnet::addr_to_guest(reinterpret_cast<sockaddr*>(&ss), sl));
+                    r < 0) {
+                    (void)fds_->close(int(nfd));
+                    return r;
+                }
+                return nfd;
+            }
+            const int w = ::WSAGetLastError();
+            if (w != WSAEWOULDBLOCK) return -std::int64_t(wnet::from_wsa(w));
+            switch (wnet::wait(of->sock(), false, of->nonblock(), interrupt_)) {
+                case wnet::Wait::again: return neg(Errno::eagain);
+                case wnet::Wait::intr:  return -win32::LINTR;
+                default: break;
+            }
+        }
+    }
+
+    [[nodiscard]] std::int64_t do_sockname(int fd, std::uint64_t addrp, std::uint64_t lenp, bool peer) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        sockaddr_storage ss{};
+        int sl = sizeof ss;
+        const int r = peer ? ::getpeername(of->sock(), reinterpret_cast<sockaddr*>(&ss), &sl)
+                           : ::getsockname(of->sock(), reinterpret_cast<sockaddr*>(&ss), &sl);
+        if (of->si.family == lxw::kAfUnix) {
+            // A unix socket's names are the guest's, not the host paths.
+            if (r != 0 && peer) return wnet::fail();
+            ss.ss_family = AF_UNIX;
+            return put_addr(addrp, lenp, wnet::addr_to_guest(reinterpret_cast<sockaddr*>(&ss), int(sizeof(sockaddr_un)),
+                                                              peer ? of->si.unix_peer : of->si.unix_name));
+        }
+        if (r != 0) return wnet::fail();
+        return put_addr(addrp, lenp, wnet::addr_to_guest(reinterpret_cast<sockaddr*>(&ss), sl));
+    }
+
+    [[nodiscard]] std::int64_t do_shutdown(int fd, int how) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        if (how < 0 || how > 2) return neg(Errno::einval);
+        if (::shutdown(of->sock(), how) != 0) return wnet::fail();
+        if (how != 0) of->si.shut_wr = true;
+        return 0;
+    }
+
+    [[nodiscard]] std::int64_t do_setsockopt(int fd, int level, int name, std::uint64_t valp, std::uint32_t len) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        auto mem = mm_->mem();
+        using S = lxw::SockOpt;
+        if (level == lxw::kSolSocket) {
+            switch (static_cast<S>(name)) {
+                // Accepted as Linux does, no host counterpart needed: SO_PASSCRED
+                // only matters with SCM_CREDENTIALS, SO_REUSEPORT's balancing
+                // has no Winsock equivalent (and SO_REUSEADDR already lets a
+                // server rebind).
+                case S::passcred: case S::reuseport: case S::debug: case S::rcvlowat: case S::sndlowat:
+                    return 0;
+                case S::rcvtimeo: case S::sndtimeo: {
+                    lxw::SockTimeval tv{};
+                    if (len < sizeof tv || !mem.get(valp, tv)) return len < sizeof tv ? neg(Errno::einval) : -win32::LFAULT;
+                    const std::int64_t ms = tv.sec || tv.usec ? tv.sec * 1000 + (tv.usec + 999) / 1000 : -1;
+                    (static_cast<S>(name) == S::rcvtimeo ? of->si.rcvtimeo_ms : of->si.sndtimeo_ms) = ms;
+                    return 0;
+                }
+                default: break;
+            }
+        }
+        // IP(V6)_RECVERR: glibc's resolver asks for it and carries on
+        // without; Winsock has no error queue to turn on.
+        if ((level == int(lxw::kIpprotoIp) && name == int(lxw::IpOpt::recverr)) ||
+            (level == int(lxw::kIpprotoIpv6) && name == int(lxw::Ipv6Opt::recverr)))
+            return 0;
+        const auto ho = wnet::opt_to_host(level, name);
+        if (!ho) return neg(Errno::enoprotoopt);
+        if (ho->shape == wnet::HostOpt::Shape::linger) {
+            lxw::Linger l{};
+            if (len < sizeof l || !mem.get(valp, l)) return neg(Errno::einval);
+            LINGER hl{u_short(l.onoff ? 1 : 0), u_short(std::clamp(l.linger, 0, 65535))};
+            return ::setsockopt(of->sock(), ho->level, ho->name, reinterpret_cast<const char*>(&hl), sizeof hl) == 0
+                       ? 0 : wnet::fail();
+        }
+        std::int32_t v = 0;
+        if (len < 1 || !mem.copy_in(valp, std::span<std::byte>{reinterpret_cast<std::byte*>(&v), std::min<std::size_t>(len, 4)}))
+            return neg(Errno::einval);
+        DWORD hv = DWORD(v);
+        return ::setsockopt(of->sock(), ho->level, ho->name, reinterpret_cast<const char*>(&hv), sizeof hv) == 0
+                   ? 0 : wnet::fail();
+    }
+
+    [[nodiscard]] std::int64_t do_getsockopt(int fd, int level, int name, std::uint64_t valp, std::uint64_t lenp) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        auto mem = mm_->mem();
+        std::uint32_t cap = 0;
+        if (!mem.get(lenp, cap)) return -win32::LFAULT;
+        if (std::int32_t(cap) < 0) return neg(Errno::einval);
+        auto give = [&](const void* p, std::uint32_t n) -> std::int64_t {
+            const std::uint32_t k = std::min(cap, n);
+            if (k && mem.copy_out(valp, std::span<const std::byte>{static_cast<const std::byte*>(p), k}) != k)
+                return -win32::LFAULT;
+            return mem.put(lenp, k) ? 0 : -win32::LFAULT;
+        };
+        using S = lxw::SockOpt;
+        if (level == lxw::kSolSocket) {
+            switch (static_cast<S>(name)) {
+                case S::type:     { const std::int32_t v = std::int32_t(of->si.type); return give(&v, 4); }
+                case S::domain:   { const std::int32_t v = of->si.family; return give(&v, 4); }
+                case S::protocol: { const std::int32_t v = std::int32_t(of->si.protocol); return give(&v, 4); }
+                case S::peercred: {
+                    // The peer is a guest process of this machine: the guest
+                    // world is root's, and the pid is the closest we know.
+                    const lxw::Ucred c{pid_, 0, 0};
+                    return give(&c, sizeof c);
+                }
+                case S::passcred: case S::reuseport: { const std::int32_t v = 0; return give(&v, 4); }
+                case S::rcvtimeo: case S::sndtimeo: {
+                    const std::int64_t ms = static_cast<S>(name) == S::rcvtimeo ? of->si.rcvtimeo_ms : of->si.sndtimeo_ms;
+                    const lxw::SockTimeval tv{ms > 0 ? ms / 1000 : 0, ms > 0 ? (ms % 1000) * 1000 : 0};
+                    return give(&tv, sizeof tv);
+                }
+                default: break;
+            }
+        }
+        const auto ho = wnet::opt_to_host(level, name);
+        if (!ho) return neg(Errno::enoprotoopt);
+        if (ho->shape == wnet::HostOpt::Shape::linger) {
+            LINGER hl{};
+            int hn = sizeof hl;
+            if (::getsockopt(of->sock(), ho->level, ho->name, reinterpret_cast<char*>(&hl), &hn) != 0) return wnet::fail();
+            const lxw::Linger l{hl.l_onoff, hl.l_linger};
+            return give(&l, sizeof l);
+        }
+        DWORD hv = 0;
+        int hn = sizeof hv;
+        if (::getsockopt(of->sock(), ho->level, ho->name, reinterpret_cast<char*>(&hv), &hn) != 0) return wnet::fail();
+        std::int32_t v = std::int32_t(hv);
+        if (level == lxw::kSolSocket && static_cast<S>(name) == S::error) v = std::int32_t(wnet::from_wsa(int(hv)));
+        if (level == lxw::kSolSocket && static_cast<S>(name) == S::error && hv == 0) v = 0;
+        return give(&v, 4);
+    }
+
+    // Send the bytes of `iov` (to `addrp` when given). Blocks like Linux
+    // unless the socket or MSG_DONTWAIT says not to; a broken connection is
+    // EPIPE and SIGPIPE, unless MSG_NOSIGNAL.
+    [[nodiscard]] SysResult do_send(int fd, std::span<const lxw::Iovec> iov, std::uint64_t addrp,
+                                    std::uint32_t addrlen, std::uint32_t flags) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return ret(e);
+        std::vector<char> buf;
+        auto mem = mm_->mem();
+        for (const auto& v : iov) {
+            if (buf.size() + v.len > kIoChunk * 4) break;
+            const std::size_t at = buf.size();
+            buf.resize(at + std::size_t(v.len));
+            if (v.len && mem.copy_in(v.base, std::span<std::byte>{reinterpret_cast<std::byte*>(buf.data() + at), std::size_t(v.len)}) != v.len)
+                return ret(-win32::LFAULT);
+        }
+        std::optional<wnet::HostAddr> to;
+        if (addrp) {
+            auto ha = guest_addr(addrp, addrlen);
+            if (!ha) return ret(neg(ha.error()));
+            to = std::move(*ha);
+        }
+        const std::int64_t r = send_bytes(*of, buf.data(), buf.size(), flags, to ? &*to : nullptr);
+        const bool sigpipe = r == neg(Errno::epipe) && !(flags & lxw::kMsgNosignal);
+        return SysResult{r, sigpipe ? lxw::kSigPipe : 0};
+    }
+    [[nodiscard]] std::int64_t send_bytes(OpenFile& of, const char* p, std::size_t n, std::uint32_t flags,
+                                          const wnet::HostAddr* to) {
+        const int hflags = (flags & lxw::kMsgOob) ? MSG_OOB : 0;
+        const bool nonblock = of.nonblock() || (flags & lxw::kMsgDontwait);
+        for (;;) {
+            const int k = to ? ::sendto(of.sock(), p, int(std::min<std::size_t>(n, INT32_MAX)), hflags,
+                                        reinterpret_cast<const sockaddr*>(&to->ss), to->len)
+                             : ::send(of.sock(), p, int(std::min<std::size_t>(n, INT32_MAX)), hflags);
+            if (k >= 0) return k;
+            const int w = ::WSAGetLastError();
+            if (w == WSAECONNRESET || w == WSAECONNABORTED || w == WSAESHUTDOWN) {
+                // A stream whose peer is gone is EPIPE on Linux.
+                if (of.si.type == lxw::kSockStream) return neg(Errno::epipe);
+            }
+            if (w != WSAEWOULDBLOCK) return -std::int64_t(wnet::from_wsa(w));
+            switch (wnet::wait(of.sock(), true, nonblock, interrupt_, of.si.sndtimeo_ms)) {
+                case wnet::Wait::again: case wnet::Wait::timeout: return neg(Errno::eagain);
+                case wnet::Wait::intr: return -win32::LINTR;
+                default: break;
+            }
+        }
+    }
+
+    // Receive into `iov`; the sender's address to `addrp`/`lenp`, and
+    // MSG_TRUNC in `got_flags` when a datagram did not fit.
+    [[nodiscard]] std::int64_t do_recv(int fd, std::span<const lxw::Iovec> iov, std::uint64_t addrp,
+                                       std::uint64_t lenp, std::uint32_t flags, std::uint32_t& got_flags) {
+        std::int64_t e = 0;
+        auto of = sock_of(fd, e);
+        if (!of) return e;
+        std::size_t total = 0;
+        for (const auto& v : iov) total += std::size_t(v.len);
+        std::vector<char> buf(std::min<std::size_t>(total, kIoChunk * 4));
+        sockaddr_storage ss{};
+        int sl = sizeof ss;
+        const std::int64_t k = recv_bytes(*of, buf.data(), buf.size(), flags, addrp ? &ss : nullptr, &sl, got_flags);
+        if (k < 0) return k;
+        auto mem = mm_->mem();
+        std::size_t done = 0;
+        for (const auto& v : iov) {
+            if (done >= std::size_t(k)) break;
+            const std::size_t n = std::min<std::size_t>(std::size_t(v.len), std::size_t(k) - done);
+            if (mem.copy_out(v.base, std::span<const std::byte>{reinterpret_cast<const std::byte*>(buf.data() + done), n}) != n)
+                return -win32::LFAULT;
+            done += n;
+        }
+        if (addrp) {
+            std::vector<std::byte> a = of->si.family == lxw::kAfUnix
+                                           ? std::vector<std::byte>{}
+                                           : wnet::addr_to_guest(reinterpret_cast<sockaddr*>(&ss), sl);
+            if (const std::int64_t r = put_addr(addrp, lenp, a); r < 0) return r;
+        }
+        return k;
+    }
+    [[nodiscard]] std::int64_t recv_bytes(OpenFile& of, char* p, std::size_t n, std::uint32_t flags,
+                                          sockaddr_storage* from, int* fromlen, std::uint32_t& got_flags) {
+        int hflags = 0;
+        if (flags & lxw::kMsgPeek) hflags |= MSG_PEEK;
+        if (flags & lxw::kMsgOob) hflags |= MSG_OOB;
+        // MSG_WAITALL is looped here: Winsock refuses it on a non-blocking
+        // socket, and every host socket is non-blocking (net.hpp).
+        const bool waitall = (flags & lxw::kMsgWaitall) && of.si.type == lxw::kSockStream && !(flags & lxw::kMsgPeek);
+        const bool nonblock = of.nonblock() || (flags & lxw::kMsgDontwait);
+        std::size_t have = 0;
+        for (;;) {
+            const int k = from ? ::recvfrom(of.sock(), p + have, int(std::min<std::size_t>(n - have, INT32_MAX)), hflags,
+                                            reinterpret_cast<sockaddr*>(from), fromlen)
+                               : ::recv(of.sock(), p + have, int(std::min<std::size_t>(n - have, INT32_MAX)), hflags);
+            if (k > 0 && waitall && have + std::size_t(k) < n) { have += std::size_t(k); continue; }
+            if (k >= 0) return std::int64_t(have) + k;
+            const int w = ::WSAGetLastError();
+            if (w == WSAEMSGSIZE) {   // a datagram cut to fit: Linux returns the part, flags it
+                got_flags |= lxw::kMsgTrunc;
+                return std::int64_t(n);
+            }
+            // A reset stream reads as ECONNRESET, a shut-down one as EOF.
+            if (w == WSAESHUTDOWN) return std::int64_t(have);
+            if (w != WSAEWOULDBLOCK) return have ? std::int64_t(have) : -std::int64_t(wnet::from_wsa(w));
+            switch (wnet::wait(of.sock(), false, nonblock, interrupt_, of.si.rcvtimeo_ms)) {
+                case wnet::Wait::again: case wnet::Wait::timeout: return have ? std::int64_t(have) : neg(Errno::eagain);
+                case wnet::Wait::intr: return have ? std::int64_t(have) : -win32::LINTR;
+                default: break;
+            }
+        }
+    }
+
+    [[nodiscard]] SysResult do_sendmsg(int fd, std::uint64_t msgp, std::uint32_t flags) {
+        auto mem = mm_->mem();
+        lxw::MsgHdr m{};
+        if (!mem.get(msgp, m)) return ret(-win32::LFAULT);
+        if (m.iovlen > lxw::kIovMax) return ret(neg(Errno::emsgsize));
+        // Ancillary data (SCM_RIGHTS, SCM_CREDENTIALS) has no Winsock
+        // carrier; refusing beats silently dropping a passed descriptor.
+        if (m.controllen) return ret(neg(Errno::enotsup));
+        std::vector<lxw::Iovec> iov(static_cast<std::size_t>(m.iovlen));
+        for (std::size_t i = 0; i < iov.size(); ++i)
+            if (!mem.get(m.iov + i * sizeof(lxw::Iovec), iov[i])) return ret(-win32::LFAULT);
+        return do_send(fd, iov, m.name, m.namelen, flags);
+    }
+
+    [[nodiscard]] std::int64_t do_recvmsg(int fd, std::uint64_t msgp, std::uint32_t flags) {
+        auto mem = mm_->mem();
+        lxw::MsgHdr m{};
+        if (!mem.get(msgp, m)) return -win32::LFAULT;
+        if (m.iovlen > lxw::kIovMax) return neg(Errno::emsgsize);
+        std::vector<lxw::Iovec> iov(static_cast<std::size_t>(m.iovlen));
+        for (std::size_t i = 0; i < iov.size(); ++i)
+            if (!mem.get(m.iov + i * sizeof(lxw::Iovec), iov[i])) return -win32::LFAULT;
+        std::uint32_t got_flags = 0;
+        const std::uint64_t lenp = msgp + offsetof(lxw::MsgHdr, namelen);
+        const std::int64_t r = do_recv(fd, iov, m.name, m.name ? lenp : 0, flags, got_flags);
+        if (r < 0) return r;
+        // No ancillary data comes back; the flags say what happened.
+        (void)mem.put(msgp + offsetof(lxw::MsgHdr, controllen), std::uint64_t{0});
+        (void)mem.put(msgp + offsetof(lxw::MsgHdr, flags), std::int32_t(got_flags));
+        return r;
+    }
+
     // -- waiting for I/O ----------------------------------------------------------
     static constexpr std::int16_t kPollIn = 0x1, kPollPri = 0x2, kPollOut = 0x4, kPollErr = 0x8,
                                   kPollHup = 0x10, kPollNval = 0x20, kPollRdNorm = 0x40,
@@ -1854,6 +2563,12 @@ private:
             }
             case FileKind::console:
                 return std::int16_t(out | (reader && WhpConsole::key_ready(of->handle()) ? in : 0));
+            case FileKind::socket:
+                return wnet::ready(of->sock(), want);
+            case FileKind::eventfd: {
+                std::lock_guard l{of->efd_mu};
+                return std::int16_t((of->efd_count > 0 ? in : 0) | (of->efd_count < kEfdMax ? out : 0));
+            }
             default:
                 return std::int16_t(in | out);
         }

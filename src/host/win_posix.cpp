@@ -398,15 +398,26 @@ int lx::host::win::rename(const char* from, const char* to) noexcept {
     const std::wstring src = verbatim(wide(from)), dst = verbatim(wide(to));
     const DWORD sa = ::GetFileAttributesW(src.c_str());
     if (sa == INVALID_FILE_ATTRIBUTES) return fail_win32();
-    if (src == dst) return 0;   // POSIX: renaming a file onto itself does nothing
-    if (const DWORD da = ::GetFileAttributesW(dst.c_str()); da != INVALID_FILE_ATTRIBUTES) {
+    if (const DWORD da = ::GetFileAttributesW(dst.c_str()); da != INVALID_FILE_ATTRIBUTES && src != dst) {
         const bool sdir = sa & FILE_ATTRIBUTE_DIRECTORY, ddir = da & FILE_ATTRIBUTE_DIRECTORY;
         if (sdir && !ddir) return fail(ENOTDIR);
         if (!sdir && ddir) return fail(EISDIR);
+    }
+    const unsigned long e = rename_wide(src, dst);
+    return e == 0 ? 0 : fail(errno_of(DWORD(e)));
+}
+
+unsigned long lx::host::win::rename_wide(const std::wstring& from, const std::wstring& to) noexcept {
+    const std::wstring src = verbatim(from), dst = verbatim(to);
+    const DWORD sa = ::GetFileAttributesW(src.c_str());
+    if (sa == INVALID_FILE_ATTRIBUTES) return ::GetLastError();
+    if (src == dst) return 0;   // POSIX: renaming a file onto itself does nothing
+    if (const DWORD da = ::GetFileAttributesW(dst.c_str()); da != INVALID_FILE_ATTRIBUTES) {
         // Directory over directory: POSIX replaces an EMPTY one. No Win32
         // rename replaces a directory, so remove it first -- which fails
         // ENOTEMPTY exactly when POSIX would.
-        if (sdir && ddir && !::RemoveDirectoryW(dst.c_str())) return fail_win32();
+        if ((sa & FILE_ATTRIBUTE_DIRECTORY) && (da & FILE_ATTRIBUTE_DIRECTORY) && !::RemoveDirectoryW(dst.c_str()))
+            return ::GetLastError();
     }
     // POSIX semantics (Windows 10 1709+, NTFS/ReFS): replaces a target that
     // is still open and unlinks the old name at once -- what a guest's
@@ -427,12 +438,14 @@ int lx::host::win::rename(const char* from, const char* to) noexcept {
             DWORD  name_bytes;
             WCHAR  name[1];
         };
-        constexpr DWORD kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
+        constexpr DWORD kReplaceIfExists = 0x1, kPosixSemantics = 0x2, kIgnoreReadonly = 0x40;
         constexpr auto kFileRenameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
         const std::size_t bytes = dst.size() * sizeof(WCHAR);
         std::vector<unsigned char> buf(sizeof(RenameInfo) + bytes);
         auto* ri = reinterpret_cast<RenameInfo*>(buf.data());
-        ri->flags = kReplaceIfExists | kPosixSemantics;
+        // POSIX rename ignores the target's mode; NTFS refuses a read-only
+        // target unless told not to (p11-kit's 0444 CA bundle: EACCES).
+        ri->flags = kReplaceIfExists | kPosixSemantics | kIgnoreReadonly;
         ri->root = nullptr;
         ri->name_bytes = static_cast<DWORD>(bytes);
         std::memcpy(ri->name, dst.c_str(), bytes + sizeof(WCHAR));
@@ -444,11 +457,11 @@ int lx::host::win::rename(const char* from, const char* to) noexcept {
         // Anything but "this filesystem/OS can't do that" is the answer.
         if (err != ERROR_INVALID_PARAMETER && err != ERROR_NOT_SUPPORTED &&
             err != ERROR_INVALID_FUNCTION)
-            return fail(errno_of(err));
+            return err;
     }
     // FAT/exFAT or an older Windows: the classic replacing move. Atomic on
     // NTFS, but refused (EACCES) while the target is open elsewhere.
-    if (!::MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return fail_win32();
+    if (!::MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) return ::GetLastError();
     return 0;
 }
 

@@ -113,7 +113,7 @@ inline std::atomic<std::uint16_t>& dns_proxy_port_ref() noexcept {
 // Where a resolver list came from, so the caller can tell the user. The guest
 // never sees this; it exists because "DNS silently did nothing" is the bug
 // this module was written to kill.
-enum class ResolverOrigin { none, env, host_file, guest_file, host_proxy, fallback };
+enum class ResolverOrigin { none, env, host_file, host_api, guest_file, host_proxy, fallback };
 
 struct ResolverChoice {
     Nameservers     servers{};
@@ -127,6 +127,7 @@ struct ResolverChoice {
         case ResolverOrigin::none:       return "none";
         case ResolverOrigin::env:        return "LINUXITY_DNS";
         case ResolverOrigin::host_file:  return "host /etc/resolv.conf";
+        case ResolverOrigin::host_api:   return "the host's network settings";
         case ResolverOrigin::guest_file: return "rootfs /etc/resolv.conf";
         case ResolverOrigin::host_proxy: return "the host's resolver";
         case ResolverOrigin::fallback:   return "public resolvers";
@@ -141,7 +142,8 @@ struct ResolverChoice {
 // One ordered policy, evaluated the same way on every host. A host that
 // grows a better discovery source adds it here and every platform gets it.
 [[nodiscard]] inline ResolverChoice choose_nameservers(
-    const char* env_spec, const char* host_resolv, const std::string& guest_resolv) {
+    const char* env_spec, const char* host_resolv, const std::string& guest_resolv,
+    const Nameservers& host_api = {}) {
 
     if (auto v = nameservers_from_env(env_spec); !v.empty())
         return {std::move(v), ResolverOrigin::env};
@@ -154,6 +156,10 @@ struct ResolverChoice {
     if (host_resolv && *host_resolv)
         if (auto v = nameservers_from_file(host_resolv); !v.empty())
             return {std::move(v), ResolverOrigin::host_file};
+
+    // A host whose resolvers are configuration, not a file (Windows: per
+    // adapter, host/dns_servers.hpp): the caller enumerates them.
+    if (!host_api.empty()) return {host_api, ResolverOrigin::host_api};
 
     // A host whose resolver isn't a file (Android's netd): linuxity proxies
     // it at kDnsGuestAddr, which the trap redirects (runtime/linux/dns_proxy.hpp).

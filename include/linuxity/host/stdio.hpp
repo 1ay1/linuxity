@@ -23,14 +23,21 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace lx::host {
 
 #if defined(_WIN32)
 namespace win {
 // src/host/win_posix.cpp: SetFileInformationByHandle(FileRenameInfoEx,
-// REPLACE_IF_EXISTS | POSIX_SEMANTICS), falling back to MoveFileEx.
+// REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE), falling
+// back to MoveFileEx.
 int rename(const char* from, const char* to) noexcept;
+// The same, on wide paths: 0, or the Win32 error. For callers whose names
+// are not representable in the ANSI code page -- the WHP backend's guest
+// names (host/win_names.hpp maps ':' to U+F03A), which the narrow form
+// mangled into '?'.
+unsigned long rename_wide(const std::wstring& from, const std::wstring& to) noexcept;
 }  // namespace win
 #endif
 

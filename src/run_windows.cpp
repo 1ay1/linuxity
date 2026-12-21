@@ -34,12 +34,15 @@
 // #! scripts and PT_INTERP), wait, pipes, signals with handlers, a terminal
 // with a line discipline, and symbolic links (stored in the Cygwin/MSYS2
 // format, which needs no privilege). See runtime/windows/proc.hpp for the
-// process model and runtime/windows/sys.hpp for the file layer. Not yet:
-// threads (CLONE_THREAD), sockets, and a copy-on-write --persist layer --
+// process model and runtime/windows/sys.hpp for the file layer. Threads,
+// sockets (Winsock, runtime/windows/net.hpp) and the host's DNS servers too:
+// `pacman -Syu` runs. Not yet: epoll, and a copy-on-write --persist layer --
 // writes land in --root itself.
 #include "linuxity/abi/wire/signal.hpp"
+#include "linuxity/host/dns_servers.hpp"
 #include "linuxity/host/win_posix.hpp"
 #include "linuxity/kernel/kernel.hpp"
+#include "linuxity/kernel/resolver.hpp"
 #include "linuxity/runtime/windows/api.hpp"
 #include "linuxity/runtime/windows/load.hpp"
 #include "linuxity/runtime/windows/proc.hpp"
@@ -220,6 +223,19 @@ int lx::cli::host_run(Options& o, int, char**) {
     for (auto& c : cfg->root) if (c == '\\') c = '/';
     cfg->machine.nodename = o.hostname;
     cfg->machine.release = o.release;
+    // DNS through the one policy every host runs (kernel/resolver.hpp), with
+    // Windows' per-adapter servers as the host's source -- the same choice
+    // guest_files.hpp makes on the POSIX hosts.
+    if (o.manage_dns && !std::getenv("LINUXITY_NO_DNS")) {
+        std::string dns_spec;
+        for (const auto& s : o.dns) dns_spec += (dns_spec.empty() ? "" : ",") + s;
+        const std::string guest_resolv = o.root + "/etc/resolv.conf";
+        const auto choice = kernel::choose_nameservers(
+            dns_spec.empty() ? std::getenv("LINUXITY_DNS") : dns_spec.c_str(), nullptr, guest_resolv,
+            host::dns_servers());
+        if (choice.origin != kernel::ResolverOrigin::guest_file && !choice.empty())
+            cfg->resolv_conf = kernel::render_resolv_conf(choice.servers);
+    }
     cfg->machine.mem_total = ram;
     {
         SYSTEM_INFO si{};
@@ -305,9 +321,13 @@ int lx::cli::host_run(Options& o, int, char**) {
         return 1;
     }
 
-    const int ws = init.run();
+    const int run_st = init.run();
     std::fflush(stdout);
-    tasks.exited(pid, ws);
+    // pid 1's main thread is done; the process is done when its last thread
+    // is (a thread's exit_group decides the status for all of them).
+    init.finish(run_st);
+    tasks.task_ended(pid, run_st);
+    const int ws = tasks.wait_exit(pid);
     // Anything pid 1 left running goes with it, before the machine does.
     if (!tasks.shutdown(std::chrono::seconds(5))) {
         std::fflush(nullptr);

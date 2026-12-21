@@ -58,6 +58,7 @@
 #include "linuxity/abi/wire/mmap.hpp"
 #include "linuxity/abi/wire/open_flags.hpp"
 #include "linuxity/host/long_path.hpp"
+#include "linuxity/kernel/seccomp_mode.hpp"
 #include "linuxity/runtime/backend.hpp"
 #include "linuxity/runtime/darwin/darwin.hpp"
 #include "linuxity/runtime/darwin/epoll.hpp"
@@ -4503,12 +4504,9 @@ private:
                     case kGetPdeathsig:
                         return ram.put(a1, std::int32_t{pdeathsig_}) ? 0 : -14;
                     case kSetSeccomp:
-                        // PR_SET_SECCOMP(SECCOMP_MODE_STRICT=1) is enforced;
-                        // a filter (2) is accepted, see S::seccomp below.
-                        if (a1 == 1) enter_seccomp_strict();
-                        else if (a1 == 2) seccomp_mode_ = 2;
-                        else return -22;
-                        return 0;
+                        // kernel/seccomp_mode.hpp: strict enforced, a filter accepted
+                        return apply_seccomp(kernel::seccomp::on_prctl_set(
+                            a1, a2 == 0, kernel::seccomp::Mode(seccomp_mode_)));
                     case kGetSeccomp:
                         return seccomp_mode_;
                     case kCapbsetRead:
@@ -4535,15 +4533,8 @@ private:
             //    OpenSSH and Chrome all treat a seccomp failure as fatal,
             //    so ENOSYS turns "no extra hardening" into "cannot run".
             case S::seccomp: {
-                constexpr std::uint64_t kSetModeStrict = 0,
-                                        kSetModeFilter = 1,
-                                        kGetActionAvail = 2;
-                switch (a0) {
-                    case kSetModeStrict: if (a1 || a2) return -22; enter_seccomp_strict(); return 0;
-                    case kSetModeFilter: seccomp_mode_ = 2; return 0;
-                    case kGetActionAvail: return 0;    // every action "available"
-                    default: return -22;
-                }
+                return apply_seccomp(kernel::seccomp::on_seccomp(
+                    a0, a1, a2 == 0, kernel::seccomp::Mode(seccomp_mode_)));
             }
 
             // -- capget/capset: uid 0 holds everything, and nothing here
@@ -8170,6 +8161,16 @@ private:
     void enter_seccomp_strict() {
         seccomp_mode_ = 1;
         machine_.clear_all_guest_answers();
+    }
+    // A seccomp step's outcome (kernel/seccomp_mode.hpp) made real here.
+    [[nodiscard]] std::int64_t apply_seccomp(kernel::seccomp::Step s) {
+        if (s.ret < 0) return s.ret;
+        if (s.next == kernel::seccomp::Mode::strict) {
+            if (seccomp_mode_ != 1) enter_seccomp_strict();
+        } else {
+            seccomp_mode_ = std::int64_t(s.next);
+        }
+        return s.ret;
     }
     // Open directory streams for getdents64, keyed by guest fd.
     struct Entry {

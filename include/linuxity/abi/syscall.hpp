@@ -24,6 +24,7 @@
 #include "linuxity/abi/identity.hpp"
 #include "linuxity/abi/outcome.hpp"
 #include "linuxity/abi/wire/at_flags.hpp"
+#include "linuxity/abi/wire/statfs.hpp"
 #include "linuxity/abi/wire/dirent64.hpp"
 #include "linuxity/abi/wire/fcntl.hpp"
 #include "linuxity/abi/wire/open_flags.hpp"
@@ -5576,36 +5577,19 @@ private:
     // this before trusting /proc). Caught by diffing against the live
     // kernel once the statfs path had a probe at all.
     [[nodiscard]] Outcome write_statfs(UAddr buf, std::string_view path) {
-        struct Statfs {
-            std::int64_t  f_type;
-            std::int64_t  f_bsize;
-            std::uint64_t f_blocks, f_bfree, f_bavail;
-            std::uint64_t f_files, f_ffree;
-            struct { std::int32_t v[2]; } f_fsid;
-            std::int64_t  f_namelen;
-            std::int64_t  f_frsize;
-            std::int64_t  f_flags;
-            std::int64_t  f_spare[4];
-        } sf{};
-        // The magic each of these filesystems really reports.
-        constexpr std::int64_t kProcMagic  = 0x9fa0;
-        constexpr std::int64_t kSysfsMagic = 0x62656572;
-        constexpr std::int64_t kDevtmpfs   = 0x01021994;   // devtmpfs IS tmpfs
-        constexpr std::int64_t kTmpfsMagic = 0x01021994;
-        sf.f_type    = path.starts_with("/proc") ? kProcMagic
-                     : path.starts_with("/sys")  ? kSysfsMagic
-                     : path.starts_with("/dev")  ? kDevtmpfs
-                                                 : kTmpfsMagic;
-        sf.f_bsize   = 4096;
-        sf.f_frsize  = 4096;
-        sf.f_namelen = 255;
+        wire::Statfs sf{};
+        // Everything here is synthesized in memory: tmpfs unless a known mount.
+        sf.type      = static_cast<std::int64_t>(wire::synthetic_fs_type(path, wire::FsMagic::tmpfs));
+        sf.bsize     = 4096;
+        sf.frsize    = 4096;
+        sf.namelen   = 255;
         // A synthesized in-memory fs: advertise capacity but report it as
         // fully free (procfs/sysfs never "fill up").
-        sf.f_blocks  = 1u << 20;   // 4 GiB @ 4 KiB blocks
-        sf.f_bfree   = sf.f_blocks;
-        sf.f_bavail  = sf.f_blocks;
-        sf.f_files   = 1u << 16;
-        sf.f_ffree   = sf.f_files;
+        sf.blocks    = 1u << 20;   // 4 GiB @ 4 KiB blocks
+        sf.bfree     = sf.blocks;
+        sf.bavail    = sf.blocks;
+        sf.files     = 1u << 16;
+        sf.ffree     = sf.files;
         if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&sf), sizeof sf}))
             return eno(Errno::efault);
         return val(0);
@@ -7899,11 +7883,11 @@ public:
     [[nodiscard]] Outcome do_ll_create_ruleset(const Regs& r) {
         namespace ll = kernel::landlock;
         const std::uint64_t flags = r.arg[2];
-        if (flags == 1 /*VERSION*/) {
+        if (flags == ll::kCreateVersion) {
             if (r.arg[0] || r.arg[1]) return eno(Errno::einval);
             return val(ll::kAbi);
         }
-        if (flags == 2 /*ERRATA*/) return val(0);
+        if (flags == ll::kCreateErrata) return val(0);
         if (flags != 0) return eno(Errno::einval);
         const std::size_t size = static_cast<std::size_t>(r.arg[1]);
         if (size < 8) return eno(Errno::einval);
@@ -7912,10 +7896,7 @@ public:
         rs.handled_fs = u64_at(r.arg[0]);
         if (size >= 16) rs.handled_net = u64_at(r.arg[0] + 8);
         if (size >= 24) rs.scoped = u64_at(r.arg[0] + 16);
-        if ((rs.handled_fs & ~ll::kAllFs) || (rs.handled_net & ~ll::kAllNet) ||
-            (rs.scoped & ~ll::kAllScope))
-            return eno(Errno::einval);
-        if (!rs.handled_fs && !rs.handled_net && !rs.scoped) return eno(Errno::enomsg);
+        if (const Errno e = ll::check_ruleset(rs); e != Errno::ok) return eno(e);
         GuestCalls gc;
         gc.strings = {"landlock-ruleset"};
         gc.steps = {{Sysno::memfd_create, {GuestCalls::str0, 1u /*MFD_CLOEXEC*/, 0, 0, 0, 0}}};
@@ -7935,13 +7916,13 @@ public:
         ll::Ruleset& rs = it->second;
         if (r.arg[2] == 0) return eno(Errno::efault);
         const std::uint64_t access = u64_at(r.arg[2]);
-        if (r.arg[1] == 1 /*PATH_BENEATH*/) {
+        if (r.arg[1] == ll::kRulePathBeneath) {
             std::array<std::byte, 4> fb{};
             if (!mem_.copy_in(uaddr(r.arg[2] + 8), fb)) return eno(Errno::efault);
             std::int32_t pfd = 0;
             std::memcpy(&pfd, fb.data(), 4);
-            if (access == 0) return eno(Errno::enomsg);
-            if (access & ~rs.handled_fs) return eno(Errno::einval);
+            // access first, then the fd, then the file type: the kernel's order
+            if (const Errno e = ll::check_path_rule(rs, access, /*dir=*/true); e != Errno::ok) return eno(e);
             std::string gp{k_.files().path_of_fd(pfd)};
             if (gp.empty()) return eno(Errno::ebadf);
             gp = k_.files().resolve_links(gp);
@@ -7954,15 +7935,13 @@ public:
             } else if (pc.realm == kernel::Realm2::virtual_file) {
                 if (auto vf = k_.files().produce(gp)) dir = vf->is_dir;
             }
-            if (!dir && (access & ll::kDirOnly)) return eno(Errno::einval);
+            if (const Errno e = ll::check_path_rule(rs, access, dir); e != Errno::ok) return eno(e);
             rs.paths.push_back({std::move(gp), access});
             return val(0);
         }
-        if (r.arg[1] == 2 /*NET_PORT*/) {
+        if (r.arg[1] == ll::kRuleNetPort) {
             const std::uint64_t port = u64_at(r.arg[2] + 8);
-            if (access == 0) return eno(Errno::enomsg);
-            if (access & ~rs.handled_net) return eno(Errno::einval);
-            if (port > 65535) return eno(Errno::einval);
+            if (const Errno e = ll::check_port_rule(rs, access, port); e != Errno::ok) return eno(e);
             rs.ports.push_back({port, access});
             return val(0);
         }
@@ -7978,10 +7957,10 @@ public:
         auto& p = me();
         // the kernel's rule: no_new_privs, or CAP_SYS_ADMIN in the namespace
         if (!p.no_new_privs && !creds::capable(p, 21)) return eno(Errno::eperm);
-        auto layers = p.landlock ? *p.landlock : std::vector<ll::Layer>{};
-        if (layers.size() >= 16) return eno(Errno::e2big);
-        layers.push_back({it->second, ll_next_domain_++});
-        p.landlock = std::make_shared<const std::vector<ll::Layer>>(std::move(layers));
+        ll::Domain d = p.landlock;
+        if (const Errno e = ll::stack(d, it->second, ll_next_domain_); e != Errno::ok) return eno(e);
+        ++ll_next_domain_;
+        p.landlock = std::move(d);
         ++ll_layers_;
         return val(0);
     }
@@ -7997,10 +7976,7 @@ public:
         auto obj = [&](int arg, bool at, bool follow = true) {
             return k_.files().resolve_links(resolve_arg(r, arg, at, follow));
         };
-        auto parent = [](const std::string& p) {
-            const auto s = p.rfind('/');
-            return s == 0 || s == std::string::npos ? std::string{"/"} : p.substr(0, s);
-        };
+        auto parent = [](const std::string& p) { return ll::parent_of(p); };
         auto exists = [&](const std::string& p, bool* dir = nullptr) {
             const auto pc = k_.files().classify(p, false, /*follow=*/false);
             if (pc.realm == kernel::Realm2::virtual_file) {
@@ -8015,16 +7991,7 @@ public:
         auto need = [&](const std::string& p, std::uint64_t want) {
             return ll::allows(d, p, want) ? Errno::ok : Errno::eacces;
         };
-        // the make-right a new node of mknod `mode` needs on its directory
-        auto make_right = [](std::uint32_t mode) -> std::uint64_t {
-            switch (mode & 0170000u) {
-                case 0020000u: return ll::kMakeChar;
-                case 0060000u: return ll::kMakeBlock;
-                case 0010000u: return ll::kMakeFifo;
-                case 0140000u: return ll::kMakeSock;
-                default:       return ll::kMakeReg;
-            }
-        };
+        auto make_right = [](std::uint32_t mode) { return ll::make_right(mode); };
         auto open_check = [&](int arg, bool at, std::uint64_t flags) {
             if (wire::has_for(arch_, flags, wire::OpenFlag::path)) return Errno::ok;
             const bool nofollow = wire::has_for(arch_, flags, wire::OpenFlag::nofollow);
@@ -8034,15 +8001,7 @@ public:
                 if (!wire::has(flags, wire::OpenFlag::creat)) return Errno::ok;   // ENOENT is the host's
                 return need(parent(p), ll::kMakeReg);
             }
-            std::uint64_t want = 0;
-            const std::uint64_t acc = flags & 3u;
-            if (dir) want |= ll::kReadDir;
-            else {
-                if (acc == 0 || acc == 2) want |= ll::kReadFile;
-                if (acc == 1 || acc == 2) want |= ll::kWriteFile;
-                if (wire::has(flags, wire::OpenFlag::trunc)) want |= ll::kTruncate;
-            }
-            return need(p, want);
+            return need(p, ll::open_rights(flags & 3u, dir, wire::has(flags, wire::OpenFlag::trunc)));
         };
         // rename/link: make-rights where it lands, remove-rights where it
         // leaves (rename), and REFER when it changes directory
@@ -8050,16 +8009,7 @@ public:
             const std::string src = obj(a1, at, false), dst = obj(a2, at, false);
             bool dir = false;
             if (!exists(src, &dir)) return Errno::ok;
-            const std::uint64_t make = dir ? ll::kMakeDir : ll::kMakeReg;
-            if (const Errno e = need(parent(dst), make); e != Errno::ok) return e;
-            if (!keep_src)
-                if (const Errno e = need(parent(src), dir ? ll::kRemoveDir : ll::kRemoveFile); e != Errno::ok)
-                    return e;
-            if (parent(src) != parent(dst)) {
-                if (const Errno e = need(parent(src), ll::kRefer); e != Errno::ok) return Errno::exdev;
-                if (const Errno e = need(parent(dst), ll::kRefer); e != Errno::ok) return Errno::exdev;
-            }
-            return Errno::ok;
+            return ll::move_allowed(d, src, dst, dir, keep_src);
         };
         switch (sc) {
             case Sysno::open:    return open_check(0, false, r.arg[1]);

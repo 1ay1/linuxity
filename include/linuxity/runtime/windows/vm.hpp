@@ -716,6 +716,23 @@ public:
                 part_, index_, names,
                 UINT32(sizeof(names) / sizeof(names[0])), v)))
             return err(Errno::einval);
+        // Every other GPR is ZERO at entry, as Linux's ELF_PLAT_INIT leaves
+        // it. Not hygiene: the x86-64 entry contract makes %rdx a function
+        // for __libc_start_main to register with atexit (ld.so puts _dl_fini
+        // there; the kernel puts 0). A fresh vCPU holds its reset state,
+        // where EDX is the CPU signature (0x90675 on this box), so every
+        // STATIC program -- ldconfig, the one pacman runs after each
+        // upgrade -- registered that number and jumped to it at exit.
+        const WHV_REGISTER_NAME gprs[]{
+            WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+            WHvX64RegisterRbp, WHvX64RegisterRsi, WHvX64RegisterRdi, WHvX64RegisterR8,
+            WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11, WHvX64RegisterR12,
+            WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15,
+        };
+        const WHV_REGISTER_VALUE zero[sizeof(gprs) / sizeof(gprs[0])]{};
+        if (FAILED(whp().SetVirtualProcessorRegisters(part_, index_, gprs,
+                                                      UINT32(sizeof(gprs) / sizeof(gprs[0])), zero)))
+            return err(Errno::einval);
         return ok();
     }
 

@@ -41,6 +41,7 @@
 #include "linuxity/abi/wire/signal.hpp"
 #include "linuxity/conform/sysno_names.hpp"
 #include "linuxity/kernel/process_table.hpp"
+#include "linuxity/kernel/seccomp_mode.hpp"
 #include "linuxity/kernel/tty_foreground.hpp"
 #include "linuxity/loader/interp.hpp"
 #include "linuxity/runtime/windows/fd.hpp"
@@ -59,6 +60,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -70,6 +72,61 @@
 
 namespace lx::runtime {
 
+// -- futexes ---------------------------------------------------------------------
+// The wait queues of one address space, keyed by guest virtual address (a
+// private futex's key on Linux too). Threads block here in FUTEX_WAIT and
+// are released by FUTEX_WAKE from another vCPU: what pthread mutexes,
+// condition variables, joins and once-guards are built on.
+class WhpFutexes {
+public:
+    struct Waiter {
+        std::uint64_t addr;
+        std::uint32_t bits;
+        HANDLE ev;
+        bool woken{false};
+    };
+    std::mutex mu;
+
+    // Under `mu`: queue a waiter (its event reset, so only this wait's wake
+    // can signal it) / take it back out if nobody woke it.
+    void enqueue(Waiter& w) {
+        ::ResetEvent(w.ev);
+        q_.push_back(&w);
+    }
+    void dequeue(Waiter& w) { q_.remove(&w); }
+
+    // Wake up to `n` waiters on `addr` whose bitset meets `bits`.
+    int wake(std::uint64_t addr, int n, std::uint32_t bits = ~0u) {
+        std::lock_guard l{mu};
+        return wake_locked(addr, n, bits);
+    }
+    int wake_locked(std::uint64_t addr, int n, std::uint32_t bits = ~0u) {
+        int k = 0;
+        for (auto it = q_.begin(); it != q_.end() && k < n;) {
+            Waiter* w = *it;
+            if (w->addr == addr && (w->bits & bits)) {
+                w->woken = true;
+                ::SetEvent(w->ev);
+                it = q_.erase(it);
+                ++k;
+            } else {
+                ++it;
+            }
+        }
+        return k;
+    }
+    // FUTEX_REQUEUE: wake `n`, move up to `m` more over to `to`.
+    int requeue_locked(std::uint64_t addr, int n, std::uint64_t to, int m) {
+        int k = wake_locked(addr, n);
+        for (Waiter* w : q_)
+            if (m > 0 && w->addr == addr) { w->addr = to; --m; ++k; }
+        return k;
+    }
+
+private:
+    std::list<Waiter*> q_;
+};
+
 // -- one address space ----------------------------------------------------------
 // A process's memory: a page-table root and its VMAs, in the machine's one
 // partition. Shared (shared_ptr) by the processes a CLONE_VM ties together;
@@ -79,6 +136,24 @@ struct WhpSpace {
 
     WhpMachine& machine;
     WhpMm mm;
+    WhpFutexes futex;
+
+    // The vCPUs running this space. After a translation goes away (munmap,
+    // mprotect dropping a right) the others are kicked out of guest code so
+    // they reload CR3 before touching memory again -- a TLB shootdown.
+    void attach(WhpCpu* c) {
+        std::lock_guard l{cpus_mu_};
+        cpus_.push_back(c);
+    }
+    void detach(WhpCpu* c) {
+        std::lock_guard l{cpus_mu_};
+        std::erase(cpus_, c);
+    }
+    void shootdown(const WhpCpu* self) {
+        std::lock_guard l{cpus_mu_};
+        for (WhpCpu* c : cpus_)
+            if (c != self) c->kick();
+    }
 
     [[nodiscard]] static Result<std::shared_ptr<WhpSpace>> create(WhpMachine& m) {
         auto s = std::make_shared<WhpSpace>(m);
@@ -86,6 +161,10 @@ struct WhpSpace {
             return err<std::shared_ptr<WhpSpace>>(Errno::enomem);
         return ok(std::move(s));
     }
+
+private:
+    std::mutex cpus_mu_;
+    std::vector<WhpCpu*> cpus_;
 };
 
 // -- signals ---------------------------------------------------------------------
@@ -142,6 +221,9 @@ public:
     // The console's terminal number in ProcessTable's ctty bookkeeping.
     static constexpr std::int32_t kConsoleTty = 0;
 
+    // A fresh Landlock domain id (scoping compares them). Under `mu`.
+    [[nodiscard]] std::uint64_t next_ll_domain() noexcept { return ++ll_domain_; }
+
     // A signal the terminal itself generates (^C, ^\): to the console's
     // foreground group, as the line discipline does. Without this a ^C
     // reached the host's default handler and ended linuxity, guest and all.
@@ -154,9 +236,16 @@ public:
         if (pg > 0) (void)kill(procs.init_pid(), -pg, sig);
     }
 
+    // One entry per TASK (a process's main thread, or another of its
+    // threads), keyed by its tid. A process is its thread group: the entry
+    // keyed by its pid (= the main thread's tid, = tgid) is also where its
+    // exit status waits for the parent, as a zombie.
     struct Life {
-        std::int32_t ppid{0};
-        bool exited{false};
+        std::int32_t ppid{0};          // the PROCESS's parent (same in every thread)
+        std::int32_t tgid{0};          // the process this task belongs to
+        bool exited{false};            // the PROCESS is gone (a zombie until reaped)
+        bool gone{false};              // this TASK has stopped running
+        bool quiet{false};             // ended by a sibling's execve, not by its process
         int wstatus{0};
         HANDLE interrupt{nullptr};     // set while alive: wakes a blocked call
         WhpCpu* cpu{nullptr};          // kicked out of guest code on a signal
@@ -165,7 +254,15 @@ public:
     };
     std::map<std::int32_t, Life> life;
 
-    // A new pid, child of `ppid` (0 for init), recorded everywhere.
+    // A thread group's shared fate: how many of its tasks still run, and
+    // the status exit_group or a fatal signal decided for all of them.
+    struct Group {
+        int live{0};
+        std::optional<int> status;
+    };
+    std::map<std::int32_t, Group> groups;
+
+    // A new process, child of `ppid` (0 for init), recorded everywhere.
     [[nodiscard]] std::int32_t add(std::int32_t ppid) {
         std::lock_guard l{mu};
         const std::int32_t pid = next_pid_++;
@@ -179,13 +276,33 @@ public:
         }
         Life lf;
         lf.ppid = ppid;
+        lf.tgid = pid;
         lf.ignored = default_ignored();
         if (auto it = life.find(ppid); it != life.end()) {
             lf.blocked = it->second.blocked;
             lf.ignored = it->second.ignored;
         }
         life[pid] = lf;
+        groups[pid].live = 1;
         return pid;
+    }
+
+    // A new thread in process `tgid`, started by task `creator` (whose mask
+    // it inherits). Returns its tid.
+    [[nodiscard]] std::int32_t add_thread(std::int32_t tgid, std::int32_t creator) {
+        std::lock_guard l{mu};
+        const std::int32_t tid = next_pid_++;
+        procs.add_thread(tgid, tid);
+        Life lf;
+        const Life& lead = life[tgid];
+        lf.ppid = lead.ppid;
+        lf.tgid = tgid;
+        lf.ignored = lead.ignored;
+        lf.autoreap = lead.autoreap;
+        lf.blocked = life[creator].blocked;
+        life[tid] = lf;
+        ++groups[tgid].live;
+        return tid;
     }
 
     [[nodiscard]] static constexpr std::uint64_t default_ignored() noexcept {
@@ -195,10 +312,10 @@ public:
         return m;
     }
 
-    // Post `sig` to `pid`. 0, or ESRCH.
-    Errno send(std::int32_t pid, int sig, std::unique_lock<std::mutex>&) {
-        auto it = life.find(pid);
-        if (it == life.end()) return Errno::esrch;
+    // Post `sig` to the one task `tid` (tkill, tgkill, a fault). 0 or ESRCH.
+    Errno send_thread(std::int32_t tid, int sig, std::unique_lock<std::mutex>&) {
+        auto it = life.find(tid);
+        if (it == life.end() || it->second.gone) return it == life.end() ? Errno::esrch : Errno::ok;
         Life& t = it->second;
         if (t.exited || sig == 0) return Errno::ok;
         const std::uint64_t b = sigbit(sig);
@@ -207,13 +324,33 @@ public:
         if (!(t.blocked & b) || (b & kUnblockable)) wake(t);
         return Errno::ok;
     }
+
+    // Post `sig` to the PROCESS `pid` (kill): any one of its threads that
+    // does not block it takes it, the main thread first, as Linux picks.
+    Errno send(std::int32_t pid, int sig, std::unique_lock<std::mutex>& l) {
+        auto it = life.find(pid);
+        if (it == life.end()) return Errno::esrch;
+        const std::int32_t tg = it->second.tgid;
+        if (sig == 0) return Errno::ok;
+        const std::uint64_t b = sigbit(sig);
+        std::int32_t pick = 0, fallback = 0;
+        for (const auto& [tid, t] : life) {
+            if (t.tgid != tg || t.gone || t.exited) continue;
+            if (!fallback) fallback = tid;
+            if (!(t.blocked & b) || (b & kUnblockable)) { pick = tid; break; }
+        }
+        if (!pick) pick = fallback;
+        if (!pick) return Errno::ok;   // a zombie: nothing left to signal
+        return send_thread(pick, sig, l);
+    }
     Errno send(std::int32_t pid, int sig) {
         std::unique_lock l{mu};
         return send(pid, sig, l);
     }
 
     // kill(2)'s targeting: pid > 0 one process, 0 the caller's group, -1
-    // everyone but init and the caller, < -1 the group -pid.
+    // everyone but init and the caller, < -1 the group -pid. Processes, so
+    // each thread group is counted once (by its main entry).
     [[nodiscard]] Errno kill(std::int32_t caller, std::int32_t pid, int sig) {
         if (sig < 0 || sig > 64) return Errno::einval;
         std::unique_lock l{mu};
@@ -221,13 +358,79 @@ public:
         std::vector<std::int32_t> targets;
         const std::int32_t pg = pid == 0 ? procs.pgid_of(caller) : -pid;
         for (const auto& [p, t] : life) {
-            if (t.exited) continue;
+            if (t.exited || t.tgid != p) continue;
             if (pid == -1) { if (p != 1 && p != caller) targets.push_back(p); }
             else if (procs.pgid_of(p) == pg) targets.push_back(p);
         }
         if (targets.empty()) return Errno::esrch;
         for (std::int32_t p : targets) (void)send(p, sig, l);
         return Errno::ok;
+    }
+    // tgkill/tkill: one thread (of `tgid`, when given).
+    [[nodiscard]] Errno tkill(std::int32_t tgid, std::int32_t tid, int sig) {
+        if (sig < 0 || sig > 64 || tid <= 0) return Errno::einval;
+        std::unique_lock l{mu};
+        auto it = life.find(tid);
+        if (it == life.end() || it->second.gone || (tgid > 0 && it->second.tgid != tgid)) return Errno::esrch;
+        return send_thread(tid, sig, l);
+    }
+
+    // exit_group, a fatal signal, execve: the whole process ends with
+    // `wstatus` (the first decision stands), every other thread killed.
+    void group_exit(std::int32_t tgid, int wstatus, std::int32_t except) {
+        std::unique_lock l{mu};
+        auto& g = groups[tgid];
+        if (!g.status) g.status = wstatus;
+        for (const auto& [tid, t] : life)
+            if (t.tgid == tgid && tid != except && !t.gone) (void)send_thread(tid, abi::wire::kSigKill, l);
+    }
+    // execve: the other threads go, but the process lives on (so their
+    // deaths decide nothing for it: `quiet`).
+    void kill_siblings(std::int32_t tgid, std::int32_t except) {
+        std::unique_lock l{mu};
+        for (auto& [tid, t] : life)
+            if (t.tgid == tgid && tid != except && !t.gone) {
+                t.quiet = true;
+                (void)send_thread(tid, abi::wire::kSigKill, l);
+            }
+    }
+    [[nodiscard]] bool quiet(std::int32_t tid) {
+        std::lock_guard l{mu};
+        auto it = life.find(tid);
+        return it != life.end() && it->second.quiet;
+    }
+
+    // Task `tid` stopped running with `wstatus`. The last task of a process
+    // ends the process (with the group's status if one was decided).
+    void task_ended(std::int32_t tid, int wstatus) {
+        std::int32_t tg = 0;
+        int st = wstatus;
+        {
+            std::lock_guard l{mu};
+            auto it = life.find(tid);
+            if (it == life.end()) return;
+            tg = it->second.tgid;
+            it->second.gone = true;
+            it->second.interrupt = nullptr;
+            it->second.cpu = nullptr;
+            if (tid != tg) {
+                life.erase(it);
+                procs.drop_thread(tid);
+            }
+            auto& g = groups[tg];
+            if (--g.live > 0) return;
+            st = g.status.value_or(wstatus);
+            groups.erase(tg);
+        }
+        exited(tg, st);
+    }
+
+    // Wait until process `pid` has exited; its status.
+    [[nodiscard]] int wait_exit(std::int32_t pid) {
+        std::unique_lock l{mu};
+        cv.wait(l, [&] { auto it = life.find(pid); return it == life.end() || it->second.exited; });
+        auto it = life.find(pid);
+        return it == life.end() ? 0 : it->second.wstatus;
     }
 
     // A process is gone with `wstatus`. Its children go to init; its parent
@@ -237,6 +440,7 @@ public:
         auto it = life.find(pid);
         if (it == life.end()) return;
         it->second.exited = true;
+        it->second.gone = true;
         it->second.wstatus = wstatus;
         it->second.interrupt = nullptr;
         it->second.cpu = nullptr;
@@ -268,7 +472,7 @@ public:
         {
             std::unique_lock l{mu};
             for (auto& [p, t] : life)
-                if (!t.exited) (void)send(p, abi::wire::kSigKill, l);
+                if (!t.gone) (void)send_thread(p, abi::wire::kSigKill, l);
         }
         std::unique_lock l{mu};
         return cv.wait_for(l, patience, [&] { return running.load() == 0; });
@@ -278,6 +482,7 @@ private:
     std::shared_ptr<const WhpSysConfig> cfg_;
     bool verbose_;
     std::int32_t next_pid_{1};
+    std::uint64_t ll_domain_{0};
 };
 
 // What a loaded program needs to start running.
@@ -343,7 +548,8 @@ public:
         : tasks_{tasks}, pid_{pid}, space_{std::move(space)}, fds_{std::move(fds)},
           sys_{parent_sys ? WhpSys{*parent_sys, space_->mm, *fds_}
                           : WhpSys{space_->mm, *fds_, tasks.config()}},
-          interrupt_{::CreateEventW(nullptr, TRUE, FALSE, nullptr)} {
+          interrupt_{::CreateEventW(nullptr, TRUE, FALSE, nullptr)},
+          futex_ev_{::CreateEventW(nullptr, TRUE, FALSE, nullptr)} {
         sys_.set_interrupt(interrupt_);
         std::int32_t ppid = 0;
         {
@@ -351,8 +557,9 @@ public:
             auto& t = tasks_.life[pid_];
             t.interrupt = interrupt_;
             ppid = t.ppid;
+            tgid_ = t.tgid ? t.tgid : pid_;
         }
-        sys_.set_identity(pid_, ppid);
+        sys_.set_identity(tgid_, ppid);
     }
     WhpProcess(const WhpProcess&) = delete;
     WhpProcess& operator=(const WhpProcess&) = delete;
@@ -368,11 +575,26 @@ public:
         if (vfork_done_) ::SetEvent(vfork_done_);
         release_cpu();
         if (interrupt_) ::CloseHandle(interrupt_);
+        if (futex_ev_) ::CloseHandle(futex_ev_);
     }
 
+    // The TASK id (a thread's tid; for a process's main thread, its pid).
     [[nodiscard]] std::int32_t pid() const noexcept { return pid_; }
+    [[nodiscard]] std::int32_t tgid() const noexcept { return tgid_; }
     [[nodiscard]] WhpSys& sys() noexcept { return sys_; }
     [[nodiscard]] WhpTasks& tasks() noexcept { return tasks_; }
+
+    // This task stopped running with `st` (run()'s result). A thread that
+    // called exit(2) ends alone; anything else -- exit_group, a fatal
+    // signal -- ends its whole process. CLONE_CHILD_CLEARTID's word is
+    // cleared and its futex woken, which is how pthread_join learns of it.
+    void finish(int st) {
+        if (!thread_exit_ && !tasks_.quiet(pid_)) tasks_.group_exit(tgid_, st, pid_);
+        if (clear_tid_ && space_) {
+            (void)space_->mm.mem().put(clear_tid_, std::int32_t{0});
+            (void)space_->futex.wake(clear_tid_, 1);
+        }
+    }
 
     // Adopt a loaded image as this process's (pid 1, and execve).
     [[nodiscard]] Status adopt(WhpLoaded img) {
@@ -396,14 +618,14 @@ public:
         const std::string comm = img.exe.substr(img.exe.rfind('/') + 1);
         {
             std::lock_guard l{tasks_.mu};
-            tasks_.procs.set_comm(pid_, comm.substr(0, 15));
-            if (auto* p = tasks_.procs.find_mut(pid_)) {
+            tasks_.procs.set_comm(tgid_, comm.substr(0, 15));
+            if (auto* p = tasks_.procs.find_mut(tgid_)) {
                 p->exe = img.exe;
                 std::string cmd;
                 for (const auto& a : img.argv) { cmd += a; cmd += '\0'; }
                 p->cmdline = cmd;
             }
-            abi::creds::exec_happened(tasks_.procs, pid_);
+            abi::creds::exec_happened(tasks_.procs, tgid_);
         }
         sys_.set_exe(img.exe, img.argv);
         return ok();
@@ -433,9 +655,24 @@ public:
                         const std::uint64_t at = trap_->fault_addr();
                         if (!trap_->fault_was_protection() && space_->mm.handle_fault(at)) continue;
                         if (tasks_.verbose())
-                            std::fprintf(stderr, "linuxity: pid %d faulted at 0x%llx (SIGSEGV)%s\n", pid_,
-                                         (unsigned long long)at,
+                            std::fprintf(stderr, "linuxity: pid %d faulted at 0x%llx, rip=0x%llx (SIGSEGV)%s\n", pid_,
+                                         static_cast<unsigned long long>(at),
+                                         static_cast<unsigned long long>(cpu_->last_exit().VpContext.Rip),
                                          trap_->fault_was_protection() ? " [protection]" : "");
+                        if (tasks_.verbose()) {
+                            WhpCpu::UserState us{};
+                            if (cpu_->save_user(us)) {
+                                const std::uint64_t sp = us.v[WhpCpu::kURsp].Reg64;
+                                std::fprintf(stderr, "linuxity:   rsp=0x%llx fs=0x%llx stack:", static_cast<unsigned long long>(sp),
+                                             static_cast<unsigned long long>(us.v[WhpCpu::kUFs].Segment.Base));
+                                for (int k = 0; k < 6; ++k) {
+                                    std::uint64_t q = 0;
+                                    (void)space_->mm.mem().get(sp + 8 * std::uint64_t(k), q);
+                                    std::fprintf(stderr, " %llx", static_cast<unsigned long long>(q));
+                                }
+                                std::fprintf(stderr, "\n");
+                            }
+                        }
                         if (const int st = synchronous(abi::wire::kSigSegv); st >= 0) return st;
                         continue;
                     }
@@ -453,6 +690,7 @@ public:
             if (!*got) return exit_status_;
 
             const Step s = service(f);
+            trace(f, s.kind == Step::resume ? s.ret : 0);
             switch (s.kind) {
                 case Step::exit:
                     return s.wstatus;
@@ -478,8 +716,10 @@ public:
     [[nodiscard]] Result<std::unique_ptr<WhpProcess>> fork_child(std::uint64_t flags, std::uint64_t newsp,
                                                                  std::uint64_t ptid, std::uint64_t ctid,
                                                                  std::uint64_t tls) {
-        constexpr std::uint64_t kCloneVm = 0x100, kCloneFiles = 0x400, kCloneSetTls = 0x80000,
-                                kCloneParentSetTid = 0x100000, kCloneChildSetTid = 0x1000000;
+        constexpr std::uint64_t kCloneVm = 0x100, kCloneFiles = 0x400, kCloneSighand = 0x800,
+                                kCloneThread = 0x10000, kCloneSetTls = 0x80000,
+                                kCloneParentSetTid = 0x100000, kCloneChildClearTid = 0x200000,
+                                kCloneChildSetTid = 0x1000000;
         WhpCpu::UserState st{};
         if (!cpu_->save_user(st)) return err<std::unique_ptr<WhpProcess>>(Errno::eio);
 
@@ -497,18 +737,24 @@ public:
         }
         auto fds = (flags & kCloneFiles) ? fds_ : std::make_shared<FdTable>(*fds_);
 
-        const std::int32_t cpid = tasks_.add(pid_);
+        // A thread joins this process; anything else is a new process whose
+        // parent is this one (not this thread: any thread may wait for it).
+        const bool thread = (flags & kCloneThread) != 0;
+        const std::int32_t cpid = thread ? tasks_.add_thread(tgid_, pid_) : tasks_.add(tgid_);
         auto child = std::make_unique<WhpProcess>(tasks_, cpid, space, std::move(fds), &sys_);
-        child->act_ = act_;
+        // Dispositions are the process's (CLONE_SIGHAND shares the table).
+        child->act_ = (flags & kCloneSighand) ? act_ : std::make_shared<SigTable>(*act_);
         child->blocked_ = blocked_;
-        child->altstack_ = altstack_;
+        child->seccomp_ = seccomp_;
+        if (!thread) child->altstack_ = altstack_;
+        if (flags & kCloneChildClearTid) child->clear_tid_ = ctid;
 
         auto cpu = std::make_unique<WhpCpu>();
         const std::uint32_t idx = space->machine.acquire_vcpu();
         if (idx == WhpMachine::kNoVcpu || !cpu->create(space->machine, idx)) {
             space->machine.release_vcpu(idx);
             child.reset();
-            tasks_.exited(cpid, wstatus_signaled(abi::wire::kSigKill));
+            tasks_.task_ended(cpid, wstatus_signaled(abi::wire::kSigKill));
             return err<std::unique_ptr<WhpProcess>>(Errno::eagain);
         }
         cpu->set_root(space->mm.root());
@@ -549,6 +795,7 @@ private:
         cpu_ = std::move(cpu);
         space_ = std::move(space);
         vcpu_ = vcpu;
+        space_->attach(cpu_.get());
         tlb_seen_ = space_->mm.tlb_generation();
         sys_.rebind(space_->mm);
         sys_.bind_cpu(cpu_.get());
@@ -556,6 +803,7 @@ private:
     }
     // Delete this process's vCPU and give its slot back.
     void release_cpu() {
+        if (space_ && cpu_) space_->detach(cpu_.get());
         trap_.reset();
         cpu_.reset();
         if (space_ && vcpu_ != WhpMachine::kNoVcpu) space_->machine.release_vcpu(vcpu_);
@@ -568,19 +816,30 @@ private:
         const auto& a = f.regs.arg;
         const S sc = abi::decode(abi::Arch::x86_64, f.regs.nr);
         auto neg = [](Errno e) { return resume_with(-std::int64_t(e)); };
+        // SECCOMP_MODE_STRICT: anything but read/write/exit/sigreturn is SIGKILL.
+        if (seccomp_ == kernel::seccomp::Mode::strict && !kernel::seccomp::strict_allows(sc))
+            return Step{Step::exit, 0, 0, wstatus_signaled(abi::wire::kSigKill)};
+        // A Landlock-restricted process: refuse what its domain does not allow
+        // before anything acts on it.
+        if (const Errno e = ll_gate(sc, a); e != Errno::ok) return neg(e);
         switch (sc) {
-            case S::exit: case S::exit_group:
+            case S::exit:
+                // One thread ends; the process lives on while others run.
+                thread_exit_ = true;
+                return Step{Step::exit, 0, 0, wstatus_exited(int(a[0]))};
+            case S::exit_group:
                 return Step{Step::exit, 0, 0, wstatus_exited(int(a[0]))};
 
             case S::getpid: case S::gettid: case S::getppid: {
                 std::int32_t ppid = 0;
                 {
                     std::lock_guard l{tasks_.mu};
-                    ppid = tasks_.life[pid_].ppid;
+                    ppid = tasks_.life[tgid_].ppid;
                 }
-                return resume_with(*abi::identity_answer(sc, abi::TaskIdentity{pid_, pid_, ppid}));
+                return resume_with(*abi::identity_answer(sc, abi::TaskIdentity{tgid_, pid_, ppid}));
             }
             case S::set_tid_address:
+                clear_tid_ = a[0];
                 return resume_with(pid_);
 
             case S::fork: case S::vfork: case S::clone:
@@ -597,11 +856,11 @@ private:
                 return do_waitid(int(a[0]), std::int32_t(a[1]), a[2], int(a[3]));
 
             case S::kill:
-                return resume_with(-std::int64_t(tasks_.kill(pid_, std::int32_t(a[0]), int(a[1]))));
+                return resume_with(-std::int64_t(tasks_.kill(tgid_, std::int32_t(a[0]), int(a[1]))));
             case S::tkill:
-                return resume_with(-std::int64_t(tasks_.kill(pid_, std::int32_t(a[0]), int(a[1]))));
+                return resume_with(-std::int64_t(tasks_.tkill(0, std::int32_t(a[0]), int(a[1]))));
             case S::tgkill:
-                return resume_with(-std::int64_t(tasks_.kill(pid_, std::int32_t(a[1]), int(a[2]))));
+                return resume_with(-std::int64_t(tasks_.tkill(std::int32_t(a[0]), std::int32_t(a[1]), int(a[2]))));
             case S::rt_sigaction:    return do_sigaction(int(a[0]), a[1], a[2]);
             case S::rt_sigprocmask:  return do_sigprocmask(int(a[0]), a[1], a[2]);
             case S::rt_sigpending: {
@@ -630,13 +889,13 @@ private:
             // -- groups and sessions (kernel::ProcessTable) -------------------
             case S::getpgrp: case S::getpgid: case S::getsid: {
                 std::lock_guard l{tasks_.mu};
-                const std::int32_t who = (sc == S::getpgrp || a[0] == 0) ? pid_ : std::int32_t(a[0]);
+                const std::int32_t who = (sc == S::getpgrp || a[0] == 0) ? tgid_ : std::int32_t(a[0]);
                 if (!tasks_.life.count(who)) return neg(Errno::esrch);
                 return resume_with(sc == S::getsid ? tasks_.procs.sid_of(who) : tasks_.procs.pgid_of(who));
             }
             case S::setpgid: {
                 std::lock_guard l{tasks_.mu};
-                const std::int32_t who = a[0] ? std::int32_t(a[0]) : pid_;
+                const std::int32_t who = a[0] ? std::int32_t(a[0]) : tgid_;
                 const std::int32_t pg = a[1] ? std::int32_t(a[1]) : who;
                 if (!tasks_.life.count(who)) return neg(Errno::esrch);
                 if (tasks_.procs.sid_of(who) == who) return neg(Errno::eperm);   // a session leader
@@ -645,19 +904,42 @@ private:
             }
             case S::setsid: {
                 std::lock_guard l{tasks_.mu};
-                if (tasks_.procs.pgid_of(pid_) == pid_) return neg(Errno::eperm);
-                tasks_.procs.set_sid(pid_);
-                return resume_with(pid_);
+                if (tasks_.procs.pgid_of(tgid_) == tgid_) return neg(Errno::eperm);
+                tasks_.procs.set_sid(tgid_);
+                return resume_with(tgid_);
             }
             case S::ioctl:
                 if (sys_.fds().is_tty(int(a[0])))
                     if (auto r = job_control_ioctl(a[1] & 0xffffffffu, a[2])) return resume_with(*r);
                 break;
 
+            // -- Landlock (kernel/landlock.hpp's rules, on the process record) --
+            case S::landlock_create_ruleset: return resume_with(ll_create(a));
+            case S::landlock_add_rule:       return resume_with(ll_add(a));
+            case S::landlock_restrict_self:  return resume_with(ll_restrict(a));
+            case S::seccomp:
+                return resume_with(apply_seccomp(kernel::seccomp::on_seccomp(a[0], a[1], a[2] == 0, seccomp_,
+                                                                            may_filter())));
+            case S::prctl: {
+                constexpr std::uint64_t kSetNoNewPrivs = 38, kGetNoNewPrivs = 39;
+                if (a[0] == kernel::seccomp::kPrGetSeccomp) return resume_with(std::int64_t(seccomp_));
+                if (a[0] == kernel::seccomp::kPrSetSeccomp)
+                    return resume_with(apply_seccomp(kernel::seccomp::on_prctl_set(a[1], a[2] == 0, seccomp_,
+                                                                                  may_filter())));
+                if (a[0] != kSetNoNewPrivs && a[0] != kGetNoNewPrivs) break;
+                std::lock_guard l{tasks_.mu};
+                auto* p = tasks_.procs.find_mut(tgid_);
+                if (a[0] == kGetNoNewPrivs) return resume_with(p && p->no_new_privs ? 1 : 0);
+                // one-way, and inherited across fork and exec, as on Linux
+                if (a[1] != 1 || a[2] || a[3] || a[4]) return neg(Errno::einval);
+                if (p) p->no_new_privs = true;
+                return resume_with(0);
+            }
+
             // -- credentials (abi/creds.hpp's rules over the shared record) ---
             case S::getuid: case S::geteuid: case S::getgid: case S::getegid: {
                 std::lock_guard l{tasks_.mu};
-                const auto* p = tasks_.procs.find(pid_);
+                const auto* p = tasks_.procs.find(tgid_);
                 if (!p) return resume_with(*abi::root_credentials_answer(sc));
                 const std::uint32_t v = sc == S::getuid ? p->uids[0] : sc == S::geteuid ? p->uids[1]
                                       : sc == S::getgid ? p->gids[0] : p->gids[1];
@@ -667,7 +949,7 @@ private:
                 std::array<std::uint32_t, 3> v{};
                 {
                     std::lock_guard l{tasks_.mu};
-                    if (const auto* p = tasks_.procs.find(pid_)) {
+                    if (const auto* p = tasks_.procs.find(tgid_)) {
                         const auto& ids = sc == S::getresuid ? p->uids : p->gids;
                         v = {ids[0], ids[1], ids[2]};
                     }
@@ -684,7 +966,7 @@ private:
                 std::vector<std::uint32_t> g;
                 {
                     std::lock_guard l{tasks_.mu};
-                    g = tasks_.procs.groups_of(pid_);
+                    g = tasks_.procs.groups_of(tgid_);
                 }
                 if (a[0] == 0) return resume_with(std::int64_t(g.size()));
                 if (a[0] < g.size()) return neg(Errno::einval);
@@ -698,9 +980,9 @@ private:
                 const std::span<std::byte> s{reinterpret_cast<std::byte*>(g.data()), g.size() * 4};
                 if (sys_.mm().mem().copy_in(a[1], s) != s.size()) return resume_with(-win32::LFAULT);
                 std::lock_guard l{tasks_.mu};
-                const auto* p = tasks_.procs.find(pid_);
+                const auto* p = tasks_.procs.find(tgid_);
                 if (p && !abi::creds::capable(*p, abi::creds::kCapSetgid)) return neg(Errno::eperm);
-                tasks_.procs.set_groups(pid_, std::move(g));
+                tasks_.procs.set_groups(tgid_, std::move(g));
                 return resume_with(0);
             }
             case S::capget: {
@@ -708,7 +990,7 @@ private:
                 std::uint64_t e = 0, pr = 0, in = 0;
                 {
                     std::lock_guard l{tasks_.mu};
-                    if (const auto* p = tasks_.procs.find(pid_)) { e = p->cap_eff; pr = p->cap_prm; in = p->cap_inh; }
+                    if (const auto* p = tasks_.procs.find(tgid_)) { e = p->cap_eff; pr = p->cap_prm; in = p->cap_inh; }
                 }
                 if (!a[1]) return resume_with(0);
                 const std::uint32_t d[6]{std::uint32_t(e), std::uint32_t(pr), std::uint32_t(in),
@@ -720,11 +1002,19 @@ private:
             default:
                 break;
         }
+        const std::uint64_t gen = space_->mm.tlb_generation();
         const SysResult r = sys_.service(f);
+        // A translation went away (munmap, mprotect, mremap): the space's
+        // other vCPUs may hold it in their TLBs. Kick them so they reload CR3
+        // before running on (run()'s loop flushes on a generation change).
+        if (space_->mm.tlb_generation() != gen) {
+            tlb_seen_ = space_->mm.tlb_generation();
+            (void)cpu_->flush_tlb();
+            space_->shootdown(cpu_.get());
+        }
         if (r.ret == -std::int64_t(Errno::enosys) && tasks_.verbose())
             std::fprintf(stderr, "linuxity: pid %d: ENOSYS for syscall %llu\n", pid_,
                          static_cast<unsigned long long>(f.regs.nr));
-        trace(f, r.ret);
         return Step{Step::resume, r.ret, r.raise, 0};
     }
 
@@ -738,33 +1028,33 @@ private:
         auto mem = sys_.mm().mem();
         std::lock_guard l{tasks_.mu};
         auto& p = tasks_.procs;
-        const bool ours = p.ctty_of(pid_) == con;
+        const bool ours = p.ctty_of(tgid_) == con;
         switch (static_cast<I>(req)) {
             case I::tiocsctty: {
                 // Only a session leader may claim it; another session's
                 // terminal only by stealing (arg 1), as on Linux.
-                if (p.sid_of(pid_) != pid_) return neg_ret(Errno::eperm);
+                if (p.sid_of(tgid_) != tgid_) return neg_ret(Errno::eperm);
                 if (!ours && arg != 1)
                     for (const std::int32_t q : p.pids())
-                        if (q != pid_ && p.sid_of(q) == q && p.find(q) && p.find(q)->ctty == con &&
+                        if (q != tgid_ && p.sid_of(q) == q && p.find(q) && p.find(q)->ctty == con &&
                             tasks_.life.count(q) && !tasks_.life[q].exited)
                             return neg_ret(Errno::eperm);
-                p.set_ctty(pid_, con);
+                p.set_ctty(tgid_, con);
                 tasks_.tty_fg.forget(con);
                 return 0;
             }
             case I::tiocnotty:
                 if (!ours) return neg_ret(Errno::enotty);
-                p.clear_ctty(pid_);
+                p.clear_ctty(tgid_);
                 return 0;
             case I::tiocgpgrp: {
                 if (!ours) return neg_ret(Errno::enotty);
-                const std::int32_t fg = tasks_.tty_fg.of(p, con, pid_);
+                const std::int32_t fg = tasks_.tty_fg.of(p, con, tgid_);
                 return mem.put(arg, fg) ? 0 : -win32::LFAULT;
             }
             case I::tiocgsid: {
                 if (!ours) return neg_ret(Errno::enotty);
-                const std::int32_t sid = p.sid_of(pid_);
+                const std::int32_t sid = p.sid_of(tgid_);
                 return mem.put(arg, sid) ? 0 : -win32::LFAULT;
             }
             case I::tiocspgrp: {
@@ -772,7 +1062,7 @@ private:
                 std::int32_t want = 0;
                 if (!mem.get(arg, want)) return -win32::LFAULT;
                 using H = kernel::TtyForeground::Handoff;
-                switch (kernel::TtyForeground::vet(p, pid_, want)) {
+                switch (kernel::TtyForeground::vet(p, tgid_, want)) {
                     case H::unclaim: tasks_.tty_fg.forget(con); return 0;
                     case H::einval:  return neg_ret(Errno::einval);
                     case H::eperm:   return neg_ret(Errno::eperm);
@@ -785,6 +1075,173 @@ private:
         }
     }
     [[nodiscard]] static constexpr std::int64_t neg_ret(Errno e) noexcept { return -std::int64_t(e); }
+
+    // -- seccomp (kernel/seccomp_mode.hpp: strict enforced, a filter recorded) --
+    [[nodiscard]] bool may_filter() {
+        std::lock_guard l{tasks_.mu};
+        const auto* p = tasks_.procs.find(tgid_);
+        return !p || p->no_new_privs || abi::creds::capable(*p, 21 /*CAP_SYS_ADMIN*/);
+    }
+    [[nodiscard]] std::int64_t apply_seccomp(kernel::seccomp::Step s) {
+        if (s.ret == 0) seccomp_ = s.next;
+        return s.ret;
+    }
+
+    // -- Landlock -------------------------------------------------------------------
+    // The rules are kernel/landlock.hpp's, shared with the ptrace backend;
+    // here are only the plumbing (a ruleset is an fd of kind landlock, a
+    // domain lives on the process record) and the gate.
+    [[nodiscard]] std::int64_t ll_create(const std::array<std::uint64_t, 6>& a) {
+        namespace ll = kernel::landlock;
+        if (a[2] == ll::kCreateVersion) return a[0] || a[1] ? neg_ret(Errno::einval) : ll::kAbi;
+        if (a[2] == ll::kCreateErrata) return 0;
+        if (a[2] != 0) return neg_ret(Errno::einval);
+        if (a[1] < 8) return neg_ret(Errno::einval);
+        if (a[1] > 4096) return neg_ret(Errno::e2big);
+        auto mem = sys_.mm().mem();
+        ll::Ruleset rs;
+        if (!mem.get(a[0], rs.handled_fs)) return -win32::LFAULT;
+        if (a[1] >= 16 && !mem.get(a[0] + 8, rs.handled_net)) return -win32::LFAULT;
+        if (a[1] >= 24 && !mem.get(a[0] + 16, rs.scoped)) return -win32::LFAULT;
+        if (const Errno e = ll::check_ruleset(rs); e != Errno::ok) return neg_ret(e);
+        auto of = std::make_shared<OpenFile>(INVALID_HANDLE_VALUE, FileKind::landlock, 2,
+                                             "anon_inode:landlock-ruleset");
+        of->ll = std::move(rs);
+        return sys_.fds().install(std::move(of), /*cloexec=*/true);
+    }
+    [[nodiscard]] std::int64_t ll_add(const std::array<std::uint64_t, 6>& a) {
+        namespace ll = kernel::landlock;
+        if (a[3] != 0) return neg_ret(Errno::einval);
+        auto of = sys_.fds().get(int(a[0]));
+        if (!of || of->kind() != FileKind::landlock) return neg_ret(Errno::ebadf);
+        if (a[2] == 0) return -win32::LFAULT;
+        auto mem = sys_.mm().mem();
+        std::uint64_t access = 0;
+        if (!mem.get(a[2], access)) return -win32::LFAULT;
+        if (a[1] == ll::kRulePathBeneath) {
+            std::int32_t pfd = 0;
+            if (!mem.get(a[2] + 8, pfd)) return -win32::LFAULT;
+            if (const Errno e = ll::check_path_rule(of->ll, access, true); e != Errno::ok) return neg_ret(e);
+            auto parent = sys_.fds().get(pfd);
+            if (!parent) return neg_ret(Errno::ebadf);
+            const auto at = sys_.resolve(parent->path().empty() ? "/" : parent->path(), true);
+            if (const Errno e = ll::check_path_rule(of->ll, access, at.is_dir()); e != Errno::ok) return neg_ret(e);
+            of->ll.paths.push_back({at.guest, access});
+            return 0;
+        }
+        if (a[1] == ll::kRuleNetPort) {
+            std::uint64_t port = 0;
+            if (!mem.get(a[2] + 8, port)) return -win32::LFAULT;
+            if (const Errno e = ll::check_port_rule(of->ll, access, port); e != Errno::ok) return neg_ret(e);
+            of->ll.ports.push_back({port, access});
+            return 0;
+        }
+        return neg_ret(Errno::einval);
+    }
+    [[nodiscard]] std::int64_t ll_restrict(const std::array<std::uint64_t, 6>& a) {
+        namespace ll = kernel::landlock;
+        if (a[1] != 0) return neg_ret(Errno::einval);
+        auto of = sys_.fds().get(int(a[0]));
+        if (!of || of->kind() != FileKind::landlock) return neg_ret(Errno::ebadf);
+        std::lock_guard l{tasks_.mu};
+        auto* p = tasks_.procs.find_mut(tgid_);
+        if (!p) return neg_ret(Errno::esrch);
+        // the kernel's rule: no_new_privs, or CAP_SYS_ADMIN (21)
+        if (!p->no_new_privs && !abi::creds::capable(*p, 21)) return neg_ret(Errno::eperm);
+        ll::Domain d = p->landlock;
+        if (const Errno e = ll::stack(d, of->ll, tasks_.next_ll_domain()); e != Errno::ok) return neg_ret(e);
+        p->landlock = std::move(d);
+        return 0;
+    }
+
+    // What a call needs under the caller's Landlock domain, as fs/landlock
+    // checks it. EACCES (EXDEV for a refused cross-directory move, EPERM for
+    // a scoped signal) when refused.
+    [[nodiscard]] Errno ll_gate(abi::Sysno sc, const std::array<std::uint64_t, 6>& a) {
+        namespace ll = kernel::landlock;
+        using S = abi::Sysno;
+        ll::Domain d;
+        {
+            std::lock_guard l{tasks_.mu};
+            if (const auto* p = tasks_.procs.find(tgid_)) d = p->landlock;
+        }
+        if (!d) return Errno::ok;
+        auto mem = sys_.mm().mem();
+        auto obj = [&](std::uint64_t pathp, int dirfd, bool follow) {
+            return sys_.resolve(mem.cstr(pathp), follow, dirfd);
+        };
+        auto need = [&](const std::string& p, std::uint64_t want) {
+            return ll::allows(d, p, want) ? Errno::ok : Errno::eacces;
+        };
+        auto open_check = [&](std::uint64_t pathp, int dirfd, std::uint64_t flags) {
+            if (lxw::has(flags, lxw::OpenFlag::path)) return Errno::ok;
+            const auto p = obj(pathp, dirfd, !lxw::has(flags, lxw::OpenFlag::nofollow));
+            if (!p.exists()) {
+                if (!lxw::has(flags, lxw::OpenFlag::creat)) return Errno::ok;   // ENOENT is the file layer's
+                return need(ll::parent_of(p.guest), ll::kMakeReg);
+            }
+            return need(p.guest, ll::open_rights(flags & 3u, p.is_dir(), lxw::has(flags, lxw::OpenFlag::trunc)));
+        };
+        auto move_check = [&](std::uint64_t sp, int sfd, std::uint64_t dp, int dfd, bool keep_src) {
+            const auto src = obj(sp, sfd, false), dst = obj(dp, dfd, false);
+            if (!src.exists()) return Errno::ok;
+            return ll::move_allowed(d, src.guest, dst.guest, src.is_dir(), keep_src);
+        };
+        constexpr int cwd = lxw::kAtFdCwd;
+        switch (sc) {
+            case S::open:     return open_check(a[0], cwd, a[1]);
+            case S::openat:   return open_check(a[1], int(a[0]), a[2]);
+            case S::creat:    return open_check(a[0], cwd, 0101u | 01000u);
+            case S::execve:   return need(obj(a[0], cwd, true).guest, ll::kExecute);
+            case S::execveat: return need(obj(a[1], int(a[0]), true).guest, ll::kExecute);
+            case S::truncate: return need(obj(a[0], cwd, true).guest, ll::kTruncate);
+            case S::mkdir:    return need(ll::parent_of(obj(a[0], cwd, false).guest), ll::kMakeDir);
+            case S::mkdirat:  return need(ll::parent_of(obj(a[1], int(a[0]), false).guest), ll::kMakeDir);
+            case S::mknod:    return need(ll::parent_of(obj(a[0], cwd, false).guest), ll::make_right(std::uint32_t(a[1])));
+            case S::mknodat:  return need(ll::parent_of(obj(a[1], int(a[0]), false).guest), ll::make_right(std::uint32_t(a[2])));
+            case S::symlink:  return need(ll::parent_of(obj(a[1], cwd, false).guest), ll::kMakeSym);
+            case S::symlinkat:return need(ll::parent_of(obj(a[2], int(a[1]), false).guest), ll::kMakeSym);
+            case S::unlink:   return need(ll::parent_of(obj(a[0], cwd, false).guest), ll::kRemoveFile);
+            case S::rmdir:    return need(ll::parent_of(obj(a[0], cwd, false).guest), ll::kRemoveDir);
+            case S::unlinkat:
+                return need(ll::parent_of(obj(a[1], int(a[0]), false).guest),
+                            lxw::has_at(a[2], lxw::AtFlag::removedir) ? ll::kRemoveDir : ll::kRemoveFile);
+            case S::rename:   return move_check(a[0], cwd, a[1], cwd, false);
+            case S::renameat: case S::renameat2:
+                return move_check(a[1], int(a[0]), a[3], int(a[2]), false);
+            case S::link:     return move_check(a[0], cwd, a[1], cwd, true);
+            case S::linkat:   return move_check(a[1], int(a[0]), a[3], int(a[2]), true);
+            case S::kill: case S::tkill: case S::tgkill: {
+                if (!ll::scopes(d, ll::kScopeSignal)) return Errno::ok;
+                const auto target = std::int32_t(a[sc == S::tgkill ? 1 : 0]);
+                if (target <= 0 || target == tgid_ || target == pid_) return Errno::ok;
+                std::lock_guard l{tasks_.mu};
+                auto it = tasks_.life.find(target);
+                const std::int32_t tg = it == tasks_.life.end() ? target : it->second.tgid;
+                const auto* t = tasks_.procs.find(tg);
+                if (!t || tg == tgid_) return Errno::ok;
+                return ll::within(t->landlock, d) ? Errno::ok : Errno::eperm;
+            }
+            case S::bind: case S::connect: {
+                // TCP ports, for an inet stream socket
+                const std::uint64_t want = sc == S::bind ? ll::kBindTcp : ll::kConnectTcp;
+                if (std::none_of(d->begin(), d->end(), [&](const ll::Layer& l) { return l.rules.handled_net & want; }))
+                    return Errno::ok;
+                auto of = sys_.fds().get(int(a[0]));
+                if (!of || of->kind() != FileKind::socket || of->si.type != lxw::kSockStream) return Errno::ok;
+                std::uint8_t sa[4]{};
+                if (!a[1] || !mem.get(a[1], sa)) return Errno::ok;
+                const unsigned fam = sa[0] | (sa[1] << 8);
+                if (fam != lxw::kAfInet && fam != lxw::kAfInet6) return Errno::ok;
+                return ll::allows_port(d, (unsigned(sa[2]) << 8) | sa[3], want) ? Errno::ok : Errno::eacces;
+            }
+            default:
+                // ftruncate and device ioctls on fds opened under a domain are
+                // not gated here (the fd does not record the layers it was
+                // opened under); paths, exec, signals and ports are.
+                return Errno::ok;
+        }
+    }
 
     // LINUXITY_TRACE: one line per syscall, the same knob as every host
     // (runtime/trap.hpp). A path value (contains '/' or '\\') logs there.
@@ -822,11 +1279,12 @@ private:
             // x86-64 argument order: flags, newsp, parent_tid, child_tid, tls.
             flags = a[0]; newsp = a[1]; ptid = a[2]; ctid = a[3]; tls = a[4];
         }
-        // Threads share one process; this backend runs one vCPU per process.
-        if (flags & kCloneThread) return resume_with(-std::int64_t(Errno::eagain));
-        // A CLONE_VM child shares this address space, which is only safe
-        // while this process is stopped -- i.e. with CLONE_VFORK.
-        if ((flags & kCloneVm) && !(flags & kCloneVfork)) return resume_with(-std::int64_t(Errno::einval));
+        // A thread is a task sharing this process's memory and dispositions,
+        // running on a vCPU of its own (the kernel's rule: CLONE_THREAD
+        // needs CLONE_SIGHAND, which needs CLONE_VM).
+        constexpr std::uint64_t kCloneSighand = 0x800;
+        if ((flags & kCloneThread) && !(flags & kCloneSighand)) return resume_with(-std::int64_t(Errno::einval));
+        if ((flags & kCloneSighand) && !(flags & kCloneVm)) return resume_with(-std::int64_t(Errno::einval));
 
         auto child = fork_child(flags, newsp, ptid, ctid, tls);
         if (!child) return resume_with(-std::int64_t(child.error()));
@@ -853,8 +1311,9 @@ private:
         std::thread([p = std::move(p), &tasks]() mutable {
             const int st = p->run();
             const std::int32_t pid = p->pid();
+            p->finish(st);
             p.reset();
-            tasks.exited(pid, st);
+            tasks.task_ended(pid, st);
             std::lock_guard l{tasks.mu};
             --tasks.running;
             tasks.cv.notify_all();
@@ -889,15 +1348,20 @@ private:
 
         auto img = whp_exec_image(sys_, space_->machine, path, std::move(argv), envp);
         if (!img) return resume_with(-std::int64_t(img.error()));
-        // Point of no return: the old image goes.
+        // Point of no return: the old image goes, and with it every other
+        // thread of this process (execve(2) leaves only the caller).
         trap_->consume();
+        tasks_.kill_siblings(tgid_, pid_);
         if (auto st = adopt(std::move(*img)); !st)
             return Step{Step::exit, 0, 0, wstatus_signaled(abi::wire::kSigKill)};
         sys_.fds().on_exec();
         // Caught signals revert to the default; ignored ones stay ignored.
-        for (auto& act : act_)
+        // The new image's table is its own (unshared from a CLONE_SIGHAND peer).
+        act_ = std::make_shared<SigTable>(*act_);
+        for (auto& act : *act_)
             if (act.handler != kSigDfl && act.handler != kSigIgn) act = WhpSigAction{};
         altstack_ = {};
+        clear_tid_ = 0;   // the old image's thread word is gone with it
         sig_saves_.clear();
         publish_dispositions();
         if (vfork_done_) {
@@ -918,9 +1382,9 @@ private:
             bool any = false;
             for (auto it = tasks_.life.begin(); it != tasks_.life.end(); ++it) {
                 const auto& [p, t] = *it;
-                if (t.ppid != pid_ || p == pid_) continue;
+                if (t.ppid != tgid_ || p == tgid_ || t.tgid != p) continue;
                 const bool match = which == -1 || (which > 0 && p == which) ||
-                                   (which == 0 && tasks_.procs.pgid_of(p) == tasks_.procs.pgid_of(pid_)) ||
+                                   (which == 0 && tasks_.procs.pgid_of(p) == tasks_.procs.pgid_of(tgid_)) ||
                                    (which < -1 && tasks_.procs.pgid_of(p) == -which);
                 if (!match) continue;
                 any = true;
@@ -984,7 +1448,7 @@ private:
         using S = abi::Sysno;
         namespace cr = abi::creds;
         std::lock_guard l{tasks_.mu};
-        auto* p = tasks_.procs.find_mut(pid_);
+        auto* p = tasks_.procs.find_mut(tgid_);
         if (!p) return resume_with(0);
         auto id = [](std::uint64_t v) { return std::uint32_t(v); };
         Errno e = Errno::ok;
@@ -1010,22 +1474,26 @@ private:
     void publish_dispositions() {
         std::uint64_t ign = 0;
         for (int s = 1; s <= 64; ++s) {
-            const auto& act = act_[std::size_t(s)];
+            const auto& act = (*act_)[std::size_t(s)];
             if (act.handler == kSigIgn || (act.handler == kSigDfl && sig_default(s) != SigDefault::terminate))
                 ign |= sigbit(s);
         }
-        const auto& chld = act_[std::size_t(abi::wire::kSigChld)];
+        const auto& chld = (*act_)[std::size_t(abi::wire::kSigChld)];
         std::lock_guard l{tasks_.mu};
-        auto& t = tasks_.life[pid_];
-        t.ignored = ign;
-        t.blocked = blocked_;
-        t.autoreap = chld.handler == kSigIgn || (chld.flags & kSaNoCldWait);
+        tasks_.life[pid_].blocked = blocked_;
+        // Dispositions are the process's: every thread discards the same.
+        const bool autoreap = chld.handler == kSigIgn || (chld.flags & kSaNoCldWait);
+        for (auto& [tid, t] : tasks_.life)
+            if (t.tgid == tgid_) {
+                t.ignored = ign;
+                t.autoreap = autoreap;
+            }
     }
 
     [[nodiscard]] Step do_sigaction(int sig, std::uint64_t actp, std::uint64_t oldp) {
         if (sig < 1 || sig > 64) return resume_with(-win32::LINVAL);
         auto mem = sys_.mm().mem();
-        WhpSigAction& cur = act_[std::size_t(sig)];
+        WhpSigAction& cur = (*act_)[std::size_t(sig)];
         WhpSigAction next{};
         if (actp) {
             if (sigbit(sig) & kUnblockable) return resume_with(-win32::LINVAL);
@@ -1095,20 +1563,20 @@ private:
         const std::uint64_t d = tasks_.life[pid_].pending & (~blocked_ | kUnblockable);
         if (!d) return false;
         const int sig = std::countr_zero(d) + 1;
-        const auto& act = act_[std::size_t(sig)];
+        const auto& act = (*act_)[std::size_t(sig)];
         return act.handler > kSigIgn && (act.flags & kSaRestart);
     }
 
     void post_self(int sig) {
         std::unique_lock l{tasks_.mu};
-        (void)tasks_.send(pid_, sig, l);
+        (void)tasks_.send_thread(pid_, sig, l);
     }
 
     // A fault or illegal instruction: delivered now, to this instruction. A
     // handler that returns re-runs it (as on Linux); with none, the process
     // dies of it.
     [[nodiscard]] int synchronous(int sig) {
-        const auto& act = act_[std::size_t(sig)];
+        const auto& act = (*act_)[std::size_t(sig)];
         if (act.handler <= kSigIgn || (blocked_ & sigbit(sig))) return wstatus_signaled(sig) | 0x80;
         if (!push_frame(sig, 0)) return wstatus_signaled(abi::wire::kSigSegv) | 0x80;
         return -1;
@@ -1132,7 +1600,7 @@ private:
                 t.pending &= ~sigbit(sig);
             }
             if (sig == abi::wire::kSigKill) return wstatus_signaled(sig);
-            const auto& act = act_[std::size_t(sig)];
+            const auto& act = (*act_)[std::size_t(sig)];
             if (act.handler == kSigIgn) continue;
             if (act.handler == kSigDfl) {
                 if (sig_default(sig) == SigDefault::terminate) return wstatus_signaled(sig);
@@ -1167,7 +1635,7 @@ private:
 
     // Enter the handler for `sig` with an rt_sigframe on the guest stack.
     [[nodiscard]] bool push_frame(int sig, int code) {
-        WhpSigAction& act = act_[std::size_t(sig)];
+        WhpSigAction& act = (*act_)[std::size_t(sig)];
         WhpCpu::UserState st{};
         if (!cpu_->save_user(st)) return false;
         std::uint64_t sp = st.v[WhpCpu::kURsp].Reg64;
@@ -1256,7 +1724,7 @@ private:
     // ITIMER_REAL / alarm(2): a host timer that posts SIGALRM.
     static void CALLBACK alarm_fired(PVOID ctx, BOOLEAN) {
         auto* self = static_cast<WhpProcess*>(ctx);
-        (void)self->tasks_.send(self->pid_, abi::wire::kSigAlrm);
+        (void)self->tasks_.send(self->tgid_, abi::wire::kSigAlrm);
     }
     void cancel_alarm() {
         if (alarm_) {
@@ -1296,36 +1764,117 @@ private:
         return resume_with(sys_.mm().mem().put(outp, it) ? 0 : -win32::LFAULT);
     }
 
-    // futex(2) for a single-threaded process: nobody else can change the
-    // word or wake us, so WAIT either fails EAGAIN at once or sleeps until
-    // its timeout or a signal -- exactly what one thread would see on Linux.
+    // futex(2) over the address space's wait queues (WhpFutexes). Private
+    // and shared futexes key alike: a MAP_SHARED word between two processes
+    // is the one case this does not cover.
     [[nodiscard]] Step do_futex(const std::array<std::uint64_t, 6>& a) {
+        constexpr int kWait = 0, kWake = 1, kRequeue = 3, kCmpRequeue = 4, kWakeOp = 5, kWaitBitset = 9,
+                      kWakeBitset = 10;
+        constexpr int kClockRealtime = 256;
         const int op = int(a[1]) & 0x7f;
-        constexpr int kWait = 0, kWake = 1, kWaitBitset = 9, kWakeBitset = 10, kRequeue = 3, kCmpRequeue = 4,
-                      kWakeOp = 5;
+        const std::uint64_t addr = a[0];
+        auto& fx = space_->futex;
+        auto mem = sys_.mm().mem();
         switch (op) {
-            case kWake: case kWakeBitset: case kRequeue: case kCmpRequeue: case kWakeOp:
-                return resume_with(0);
+            case kWake:
+                return resume_with(fx.wake(addr, int(std::min<std::uint64_t>(a[2], INT32_MAX))));
+            case kWakeBitset:
+                if (std::uint32_t(a[5]) == 0) return resume_with(-win32::LINVAL);
+                return resume_with(fx.wake(addr, int(std::min<std::uint64_t>(a[2], INT32_MAX)), std::uint32_t(a[5])));
+            case kRequeue: case kCmpRequeue: {
+                std::lock_guard l{fx.mu};
+                if (op == kCmpRequeue) {
+                    std::uint32_t v = 0;
+                    if (!mem.get(addr, v)) return resume_with(-win32::LFAULT);
+                    if (v != std::uint32_t(a[5])) return resume_with(-std::int64_t(Errno::eagain));
+                }
+                // val2 travels in the timeout slot
+                return resume_with(fx.requeue_locked(addr, int(std::min<std::uint64_t>(a[2], INT32_MAX)), a[4],
+                                                     int(std::min<std::uint64_t>(a[3], INT32_MAX))));
+            }
+            case kWakeOp: {
+                // *uaddr2 = *uaddr2 OP oparg; wake uaddr; if (old CMP cmparg) wake uaddr2.
+                const std::uint32_t enc = std::uint32_t(a[5]);
+                const int wop = int((enc >> 28) & 7), cmp = int((enc >> 24) & 15);
+                std::uint32_t oparg = (enc >> 12) & 0xfff, cmparg = enc & 0xfff;
+                if ((enc >> 28) & 8) oparg = 1u << (oparg & 31);
+                std::lock_guard l{fx.mu};
+                std::uint32_t old = 0;
+                if (!mem.get(a[4], old)) return resume_with(-win32::LFAULT);
+                std::uint32_t nv = old;
+                switch (wop) {
+                    case 0: nv = oparg; break;
+                    case 1: nv = old + oparg; break;
+                    case 2: nv = old | oparg; break;
+                    case 3: nv = old & ~oparg; break;
+                    case 4: nv = old ^ oparg; break;
+                    default: return resume_with(-std::int64_t(Errno::enosys));
+                }
+                if (!mem.put(a[4], nv)) return resume_with(-win32::LFAULT);
+                bool hit = false;
+                const auto o = std::int32_t(old), c = std::int32_t(cmparg);
+                switch (cmp) {
+                    case 0: hit = o == c; break;
+                    case 1: hit = o != c; break;
+                    case 2: hit = o < c; break;
+                    case 3: hit = o <= c; break;
+                    case 4: hit = o > c; break;
+                    case 5: hit = o >= c; break;
+                    default: return resume_with(-std::int64_t(Errno::enosys));
+                }
+                int n = fx.wake_locked(addr, int(std::min<std::uint64_t>(a[2], INT32_MAX)));
+                if (hit) n += fx.wake_locked(a[4], int(std::min<std::uint64_t>(a[3], INT32_MAX)));
+                return resume_with(n);
+            }
             case kWait: case kWaitBitset: {
-                std::uint32_t v = 0;
-                if (!sys_.mm().mem().get(a[0], v)) return resume_with(-win32::LFAULT);
-                if (v != std::uint32_t(a[2])) return resume_with(-std::int64_t(Errno::eagain));
+                const std::uint32_t bits = op == kWait ? ~0u : std::uint32_t(a[5]);
+                if (bits == 0) return resume_with(-win32::LINVAL);
+                // FUTEX_WAIT's timeout is relative; FUTEX_WAIT_BITSET's is an
+                // absolute time on CLOCK_MONOTONIC (or CLOCK_REALTIME).
                 DWORD ms = INFINITE;
                 if (a[3]) {
                     lxw::Timespec ts{};
-                    if (!sys_.mm().mem().get(a[3], ts)) return resume_with(-win32::LFAULT);
-                    ms = DWORD(std::max<std::int64_t>(0, ts.sec * 1000 + ts.nsec / 1'000'000));
+                    if (!mem.get(a[3], ts)) return resume_with(-win32::LFAULT);
+                    std::int64_t rel_ns = ts.sec * 1'000'000'000 + ts.nsec;
+                    if (op == kWaitBitset) {
+                        const auto clock = (int(a[1]) & kClockRealtime) ? ClockId::realtime
+                                                                        : ClockId::monotonic;
+                        const auto now = WhpHostCalls{sys_.fds()}.clock_now(clock);
+                        if (now) rel_ns -= now->sec * 1'000'000'000 + now->nsec;
+                    }
+                    if (rel_ns <= 0) ms = 0;
+                    else ms = DWORD(std::min<std::int64_t>((rel_ns + 999'999) / 1'000'000, 0x7fffffff));
                 }
-                return resume_with(::WaitForSingleObject(interrupt_, ms) == WAIT_OBJECT_0
-                                       ? -win32::LINTR : -std::int64_t(Errno::etimedout));
+                WhpFutexes::Waiter w{addr, bits, futex_ev_};
+                {
+                    std::lock_guard l{fx.mu};
+                    std::uint32_t v = 0;
+                    if (!mem.get(addr, v)) return resume_with(-win32::LFAULT);
+                    if (v != std::uint32_t(a[2])) return resume_with(-std::int64_t(Errno::eagain));
+                    fx.enqueue(w);
+                }
+                const HANDLE hs[2]{futex_ev_, interrupt_};
+                const DWORD r = ms == 0 ? WAIT_TIMEOUT : ::WaitForMultipleObjects(2, hs, FALSE, ms);
+                {
+                    std::lock_guard l{fx.mu};
+                    if (w.woken) return resume_with(0);
+                    fx.dequeue(w);
+                }
+                return resume_with(r == WAIT_OBJECT_0 + 1 ? -win32::LINTR : -std::int64_t(Errno::etimedout));
             }
             default:
+                // PI futexes (LOCK_PI and friends): glibc only uses them for
+                // mutexes that ask for priority inheritance, and falls back.
                 return resume_with(-std::int64_t(Errno::enosys));
         }
     }
 
     WhpTasks& tasks_;
     std::int32_t pid_;
+    std::int32_t tgid_{0};             // the process (thread group) this task belongs to
+    std::uint64_t clear_tid_{0};       // CLONE_CHILD_CLEARTID / set_tid_address
+    bool thread_exit_{false};          // ended by exit(2): this thread only
+    kernel::seccomp::Mode seccomp_{kernel::seccomp::Mode::disabled};
     std::shared_ptr<WhpSpace> space_;
     std::shared_ptr<FdTable> fds_;
     WhpSys sys_;
@@ -1334,8 +1883,12 @@ private:
     std::uint32_t vcpu_{WhpMachine::kNoVcpu};
     std::uint64_t tlb_seen_{0};
     HANDLE interrupt_{nullptr};
+    HANDLE futex_ev_{nullptr};         // signalled by a FUTEX_WAKE of this task's wait
     HANDLE vfork_done_{nullptr};
-    std::array<WhpSigAction, 65> act_{};
+    // The process's signal dispositions, shared by its threads (and by a
+    // CLONE_SIGHAND child).
+    using SigTable = std::array<WhpSigAction, 65>;
+    std::shared_ptr<SigTable> act_{std::make_shared<SigTable>()};
     std::uint64_t blocked_{0};
     std::optional<std::uint64_t> suspend_restore_;
     std::vector<WhpCpu::UserState> sig_saves_;

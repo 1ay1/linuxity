@@ -76,10 +76,14 @@ if(WIN32)
     add_library(linuxity_win_host STATIC
         src/host/win_posix.cpp
         src/host/win_symlink.cpp
-        src/host/win_entropy.cpp)
+        src/host/win_entropy.cpp
+        src/host/win_dns.cpp)
     target_include_directories(linuxity_win_host PUBLIC ${CMAKE_SOURCE_DIR}/include)
     target_compile_features(linuxity_win_host PUBLIC cxx_std_23)
     target_link_libraries(linuxity_core INTERFACE linuxity_win_host)
+    # Winsock for guest sockets (runtime/windows/net.hpp), the IP helper for
+    # the host's DNS servers (host/dns_servers.hpp).
+    target_link_libraries(linuxity_win_host PUBLIC ws2_32 iphlpapi)
 endif()
 
 # ---- The one entry point -------------------------------------------------

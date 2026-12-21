@@ -10,6 +10,8 @@
 // stable for the life of a run, which is the case that matters here.
 #pragma once
 
+#include "linuxity/abi/result.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -123,6 +125,90 @@ using Domain = std::shared_ptr<const std::vector<Layer>>;
     for (const Layer& l : *d)
         if (l.rules.scoped & what) return true;
     return false;
+}
+
+// -- the syscalls' rules, for every backend ----------------------------------
+// Each backend finds the guest paths and file types its own way; WHAT the
+// kernel requires of them is written once, here. (These lived inside the
+// ptrace dispatcher, so the WHP backend had no Landlock at all and pacman --
+// which refuses to download without its sandbox -- could not sync.)
+
+// landlock_create_ruleset(attr, size, 0): the attr, judged.
+[[nodiscard]] inline Errno check_ruleset(const Ruleset& rs) noexcept {
+    if ((rs.handled_fs & ~kAllFs) || (rs.handled_net & ~kAllNet) || (rs.scoped & ~kAllScope))
+        return Errno::einval;
+    if (!rs.handled_fs && !rs.handled_net && !rs.scoped) return Errno::enomsg;
+    return Errno::ok;
+}
+// landlock_create_ruleset's flags: VERSION and ERRATA are queries (attr and
+// size must be empty for VERSION); anything else unknown is EINVAL.
+inline constexpr std::uint64_t kCreateVersion = 1, kCreateErrata = 2;
+
+// landlock_add_rule(PATH_BENEATH): `access` on a directory (or not).
+[[nodiscard]] inline Errno check_path_rule(const Ruleset& rs, std::uint64_t access, bool dir) noexcept {
+    if (access == 0) return Errno::enomsg;
+    if (access & ~rs.handled_fs) return Errno::einval;
+    if (!dir && (access & kDirOnly)) return Errno::einval;   // rights only a directory can hold
+    return Errno::ok;
+}
+// landlock_add_rule(NET_PORT).
+[[nodiscard]] inline Errno check_port_rule(const Ruleset& rs, std::uint64_t access, std::uint64_t port) noexcept {
+    if (access == 0) return Errno::enomsg;
+    if (access & ~rs.handled_net) return Errno::einval;
+    if (port > 65535) return Errno::einval;
+    return Errno::ok;
+}
+inline constexpr std::uint64_t kRulePathBeneath = 1, kRuleNetPort = 2;
+
+// landlock_restrict_self: stack `rs` onto `d` as restriction `id`. At most
+// 16 layers, as in the kernel.
+[[nodiscard]] inline Errno stack(Domain& d, const Ruleset& rs, std::uint64_t id) {
+    auto layers = d ? *d : std::vector<Layer>{};
+    if (layers.size() >= 16) return Errno::e2big;
+    layers.push_back({rs, id});
+    d = std::make_shared<const std::vector<Layer>>(std::move(layers));
+    return Errno::ok;
+}
+
+// The directory holding `p` (absolute, normalized).
+[[nodiscard]] inline std::string parent_of(std::string_view p) {
+    const auto s = p.rfind('/');
+    return s == 0 || s == std::string_view::npos ? std::string{"/"} : std::string{p.substr(0, s)};
+}
+
+// The make-right a new node of mknod `mode` needs on its directory.
+[[nodiscard]] constexpr std::uint64_t make_right(std::uint32_t mode) noexcept {
+    switch (mode & 0170000u) {
+        case 0020000u: return kMakeChar;
+        case 0060000u: return kMakeBlock;
+        case 0010000u: return kMakeFifo;
+        case 0140000u: return kMakeSock;
+        default:       return kMakeReg;
+    }
+}
+
+// What opening an EXISTING object with access mode `acc` (O_ACCMODE bits)
+// needs on it. A missing one being created needs kMakeReg on its parent.
+[[nodiscard]] constexpr std::uint64_t open_rights(std::uint64_t acc, bool dir, bool trunc) noexcept {
+    if (dir) return kReadDir;
+    std::uint64_t want = 0;
+    if (acc == 0 || acc == 2) want |= kReadFile;
+    if (acc == 1 || acc == 2) want |= kWriteFile;
+    if (trunc) want |= kTruncate;
+    return want;
+}
+
+// rename/link of `src` (a directory, or not) to `dst`: make-rights where it
+// lands, remove-rights where it leaves (unless `keep_src`: link), and REFER
+// on both ends when it changes directory -- refused as EXDEV, as the kernel
+// does so `mv` falls back to copying.
+[[nodiscard]] inline Errno move_allowed(const Domain& d, std::string_view src, std::string_view dst, bool dir,
+                                        bool keep_src) {
+    const std::string from = parent_of(src), to = parent_of(dst);
+    if (!allows(d, to, dir ? kMakeDir : kMakeReg)) return Errno::eacces;
+    if (!keep_src && !allows(d, from, dir ? kRemoveDir : kRemoveFile)) return Errno::eacces;
+    if (from != to && (!allows(d, from, kRefer) || !allows(d, to, kRefer))) return Errno::exdev;
+    return Errno::ok;
 }
 
 // Is domain `inner` the same as or nested inside `outer`? A scoped process

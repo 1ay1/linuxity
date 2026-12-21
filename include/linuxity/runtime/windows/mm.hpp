@@ -43,6 +43,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -82,6 +84,7 @@ public:
     // were never reserved at all, so a big enough mmap was handed the
     // stack's own pages.
     [[nodiscard]] bool init(std::uint64_t brk_base, std::uint64_t mmap_top) {
+        std::lock_guard l{mu_};
         if (root_ == 0 && (root_ = vm_.alloc_frame()) == 0) return false;
         // AddressSpace owns ALL the virtual bookkeeping: brk growth (with
         // the ceiling_above subtlety that keeps malloc from falling back to
@@ -97,6 +100,7 @@ public:
     // Move the heap's start once the program image is known (the loader maps
     // the image first, because only then does it know where the image ends).
     void set_brk_base(std::uint64_t base) {
+        std::lock_guard l{mu_};
         base = page_up(base);
         auto a = space_.arena();
         a.low = a.brk_base = base;
@@ -110,6 +114,7 @@ public:
     // protection. A shell's footprint (a few MiB) copies in about a
     // millisecond; pages the parent never touched stay lazy in both.
     [[nodiscard]] bool fork_from(const WhpMm& parent) {
+        std::scoped_lock l{mu_, parent.mu_};
         if (root_ == 0 && (root_ = vm_.alloc_frame()) == 0) return false;
         space_ = parent.space_;
         brk_floor_ = parent.brk_floor_;
@@ -146,7 +151,7 @@ public:
     // unmapped or moved, write or exec dropped). Each vCPU running this space
     // compares it with the value it last flushed at (WhpCpu::flush_tlb), so
     // two CLONE_VM processes each catch the other's changes.
-    [[nodiscard]] std::uint64_t tlb_generation() const noexcept { return tlb_gen_; }
+    [[nodiscard]] std::uint64_t tlb_generation() const noexcept { return tlb_gen_.load(); }
 
     // Record a region the LOADER mapped, not us (ELF segments, the startup
     // stack). It must appear in the VMA map even though it sits below the
@@ -161,12 +166,16 @@ public:
     // VMA map has a hole in it.
     void adopt(std::uint64_t begin, std::uint64_t end, GuestProt prot,
                bool anonymous) {
+        std::lock_guard l{mu_};
         if (end <= begin) return;
         space_.adopt(Vma{begin & ~kPageMask, (end + kPageMask) & ~kPageMask,
                          prot, anonymous});
     }
 
-    [[nodiscard]] std::uint64_t brk_current() const noexcept { return space_.brk(); }
+    [[nodiscard]] std::uint64_t brk_current() const noexcept {
+        std::lock_guard l{mu_};
+        return space_.brk();
+    }
     [[nodiscard]] const AddressSpace& space() const noexcept { return space_; }
 
     // -- brk(2) ------------------------------------------------------------
@@ -177,6 +186,7 @@ public:
     // backed on first touch. Eagerly allocating here would make a program
     // that grows its heap by 64 MiB and uses 8 KiB fail on a small guest.
     [[nodiscard]] std::uint64_t do_brk(std::uint64_t addr) {
+        std::lock_guard l{mu_};
         const std::uint64_t before = space_.brk();
         const std::uint64_t now = space_.set_brk(addr);
         if (now < before) {
@@ -198,6 +208,7 @@ public:
     [[nodiscard]] std::int64_t do_mmap(std::uint64_t addr, std::uint64_t len,
                                        std::uint64_t prot, std::uint64_t flags,
                                        HANDLE file, std::uint64_t offset) {
+        std::lock_guard l{mu_};
         if (len == 0) return -win32::LINVAL;
         const GuestProt gp = prot_from_linux(prot);
         const bool fixed = (flags & kMapFixed) != 0;
@@ -231,6 +242,7 @@ public:
 
     // -- munmap(2) ---------------------------------------------------------
     [[nodiscard]] std::int64_t do_munmap(std::uint64_t addr, std::uint64_t len) {
+        std::lock_guard l{mu_};
         if (len == 0 || (addr & kPageMask)) return -win32::LINVAL;
         len = page_up(len);
         unmap_range(addr, len);
@@ -245,6 +257,7 @@ public:
     // this time in the dynamic path.
     [[nodiscard]] std::int64_t do_mprotect(std::uint64_t addr, std::uint64_t len,
                                            std::uint64_t prot) {
+        std::lock_guard l{mu_};
         if (addr & kPageMask) return -win32::LINVAL;
         len = page_up(len);
         const GuestProt gp = prot_from_linux(prot);
@@ -260,6 +273,7 @@ public:
     // shrink unmaps the tail in place.
     [[nodiscard]] std::int64_t do_mremap(std::uint64_t old, std::uint64_t old_len,
                                          std::uint64_t new_len, std::uint64_t flags) {
+        std::lock_guard l{mu_};
         constexpr std::uint64_t kMayMove = 1;
         if ((old & kPageMask) || new_len == 0) return -win32::LINVAL;
         old_len = page_up(old_len);
@@ -298,6 +312,7 @@ public:
     // segfaults on its own heap, or one where a null dereference silently
     // allocates a page. So the VMA lookup is the sole arbiter.
     [[nodiscard]] bool handle_fault(std::uint64_t gva) {
+        std::lock_guard l{mu_};
         const std::uint64_t page = page_down(gva);
         GuestProt gp;
         if (const Vma* v = space_.find(page)) {
@@ -323,6 +338,7 @@ public:
     // fails, so answering 0 for everything sent grep into a walk across the
     // whole 128 TiB address space at 100% CPU.
     [[nodiscard]] std::int64_t do_mincore(std::uint64_t addr, std::uint64_t len, std::vector<std::byte>& out) {
+        std::lock_guard l{mu_};
         if (addr & kPageMask) return -win32::LINVAL;
         const std::uint64_t n = page_up(len) >> kPageShift;
         if (n > (1u << 20)) return -win32::LNOMEM;
@@ -425,7 +441,11 @@ private:
     std::uint64_t root_{0};
     AddressSpace space_;
     std::uint64_t brk_floor_{0};
-    std::uint64_t tlb_gen_{0};
+    std::atomic<std::uint64_t> tlb_gen_{0};
+    // Threads of one process fault, map and unmap in this space at once.
+    // Recursive: a syscall's copy into guest memory faults pages in from
+    // inside mmap's own file fill.
+    mutable std::recursive_mutex mu_;
 };
 
 } // namespace lx::runtime

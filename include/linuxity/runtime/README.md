@@ -71,4 +71,9 @@ Current state, as asserted in each backend's header:
 capabilities: `windows/proc.hpp` runs every guest process as an address space
 (its own CR3) in ONE WHP partition, with fork, vfork/posix_spawn, execve (#!
 and PT_INTERP), wait, pipes and real signal delivery (rt_sigframe, handlers,
-rt_sigreturn). Not yet: threads, sockets, a copy-on-write `--persist` layer.
+rt_sigreturn); threads (CLONE_THREAD, one vCPU each, futexes over the address
+space, TLB shootdown); sockets on Winsock (`windows/net.hpp`: inet, inet6,
+AF_UNIX, socketpair); eventfd; Landlock and seccomp through the shared rules
+(`kernel/landlock.hpp`, `kernel/seccomp_mode.hpp`); job control through
+`kernel/tty_foreground.hpp`. Not yet: a copy-on-write `--persist` layer, epoll,
+SCM_RIGHTS.

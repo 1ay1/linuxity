@@ -33,7 +33,10 @@
 #include "linuxity/abi/wire/dirent64.hpp"
 #include "linuxity/abi/wire/open_flags.hpp"
 #include "linuxity/runtime/shared/fd_slots.hpp"
+#include "linuxity/kernel/landlock.hpp"
 #include "linuxity/runtime/windows/win32.hpp"
+
+#include <winsock2.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -70,6 +73,22 @@ enum class FileKind : std::uint8_t {
     zero,      // /dev/zero
     random,    // /dev/random, /dev/urandom
     memory,    // a synthesized read-only file (/proc/cpuinfo, ...)
+    socket,    // a Winsock socket (net.hpp); the handle slot holds its SOCKET
+    eventfd,   // an eventfd counter (no host object)
+    landlock,  // a Landlock ruleset being built (kernel/landlock.hpp)
+    link,      // O_PATH|O_NOFOLLOW on a symlink: names the link itself, no handle
+};
+
+// What a socket was created as, which Winsock cannot always say back (an
+// AF_UNIX socket's guest name, the guest's view of its family).
+struct SockInfo {
+    std::uint16_t family{0};          // guest AF_*
+    std::uint32_t type{0};            // guest SOCK_* (without flags)
+    std::uint32_t protocol{0};
+    std::string unix_name;            // AF_UNIX: the guest name it is bound to
+    std::string unix_peer;            // AF_UNIX: the guest name it connected to
+    std::int64_t rcvtimeo_ms{-1}, sndtimeo_ms{-1};   // SO_RCVTIMEO/SO_SNDTIMEO (-1: none)
+    bool shut_wr{false};
 };
 
 // The open file description.
@@ -80,10 +99,12 @@ public:
     OpenFile(const OpenFile&) = delete;
     OpenFile& operator=(const OpenFile&) = delete;
     ~OpenFile() {
-        if (h_ != INVALID_HANDLE_VALUE && h_ != nullptr) ::CloseHandle(h_);
+        if (kind_ == FileKind::socket) ::closesocket(sock());
+        else if (h_ != INVALID_HANDLE_VALUE && h_ != nullptr) ::CloseHandle(h_);
     }
 
     [[nodiscard]] HANDLE handle() const noexcept { return h_; }
+    [[nodiscard]] SOCKET sock() const noexcept { return reinterpret_cast<SOCKET>(h_); }
     [[nodiscard]] FileKind kind() const noexcept { return kind_; }
     [[nodiscard]] const std::string& path() const noexcept { return path_; }
 
@@ -111,6 +132,17 @@ public:
     // FileKind::memory: the bytes, and the description's offset into them.
     std::string mem;
     std::uint64_t mem_pos{0};
+
+    // FileKind::socket.
+    SockInfo si;
+
+    // FileKind::eventfd: the 64-bit counter, shared by every fd on it.
+    std::mutex efd_mu;
+    std::uint64_t efd_count{0};
+    bool efd_semaphore{false};
+
+    // FileKind::landlock: the rules added so far.
+    kernel::landlock::Ruleset ll;
 
 private:
     HANDLE h_;
@@ -170,6 +202,7 @@ public:
     // process the two collide on fd 3 and the wakeups land INSIDE the
     // database (learned on the macOS backend).
     void reserve_low_fds() {
+        std::lock_guard l{mu_};
         for (int want = 3; want <= 8; ++want) {
             HANDLE h = ::CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -181,6 +214,7 @@ public:
 
     // The description behind guest fd `g`, or null (EBADF).
     [[nodiscard]] std::shared_ptr<OpenFile> get(int g) const noexcept {
+        std::lock_guard l{mu_};
         const auto* s = slots_.at(g);
         return s ? s->file : nullptr;
     }
@@ -193,6 +227,7 @@ public:
 
     // Install under the lowest free fd >= `min`. -EMFILE when full.
     [[nodiscard]] int install(std::shared_ptr<OpenFile> file, bool cloexec, int min = 0) {
+        std::lock_guard l{mu_};
         return slots_.install(std::move(file), cloexec, {}, min);
     }
     // A raw handle of a regular file (tests, and callers without a path).
@@ -200,15 +235,28 @@ public:
         return install(std::make_shared<OpenFile>(h, kind_of_handle(h)), cloexec);
     }
 
-    [[nodiscard]] int close(int g) { return slots_.close(g); }
+    [[nodiscard]] int close(int g) {
+        // The description is released outside the lock: closing a handle
+        // can block (a pipe's last writer), and must not stall every thread.
+        std::shared_ptr<OpenFile> keep = get(g);
+        std::lock_guard l{mu_};
+        return slots_.close(g);
+    }
 
     // dup(g) -> lowest free >= min; dup2/dup3(g, to) -> exactly `to`.
     [[nodiscard]] int dup(int g, std::optional<int> to, bool cloexec, int min = 0) {
+        std::lock_guard l{mu_};
         return to ? slots_.dup_to(g, *to, cloexec) : slots_.dup(g, cloexec, {}, min);
     }
 
-    [[nodiscard]] bool cloexec(int g) const noexcept { return slots_.cloexec(g); }
-    void set_cloexec(int g, bool on) noexcept { slots_.set_cloexec(g, on); }
+    [[nodiscard]] bool cloexec(int g) const noexcept {
+        std::lock_guard l{mu_};
+        return slots_.cloexec(g);
+    }
+    void set_cloexec(int g, bool on) noexcept {
+        std::lock_guard l{mu_};
+        slots_.set_cloexec(g, on);
+    }
 
     [[nodiscard]] bool is_tty(int g) const noexcept {
         const auto f = get(g);
@@ -223,19 +271,32 @@ public:
     }
 
     // execve: drop every FD_CLOEXEC descriptor.
-    void on_exec() { slots_.on_exec(); }
+    void on_exec() {
+        std::lock_guard l{mu_};
+        slots_.on_exec();
+    }
 
     [[nodiscard]] int count() const noexcept {
+        std::lock_guard l{mu_};
         int n = 0;
         for (const auto& s : slots_.raw()) if (s.occupied()) ++n;
         return n;
     }
+
+    // fork(): the child's own table naming the same descriptions.
+    FdTable(const FdTable& o) {
+        std::lock_guard l{o.mu_};
+        slots_ = o.slots_;
+    }
+    FdTable& operator=(const FdTable&) = delete;
 
 private:
     void install_at(int g, std::shared_ptr<OpenFile> file, bool cloexec) {
         slots_.install_at(g, std::move(file), cloexec);
     }
 
+    // Threads (CLONE_FILES) share one table and call into it at once.
+    mutable std::recursive_mutex mu_;
     Slots slots_;
 };
 
