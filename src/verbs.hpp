@@ -96,6 +96,14 @@ inline constexpr std::pair<std::string_view, std::string_view> kMovedVerbs[] = {
     return host_has_instances || !v.instances_only;
 }
 
-static_assert(find_verb("new") && !find_verb("shell") && !moved_verb("shell").empty());
+// Asked by name, not by pointer: GCC under -fsanitize does not treat
+// `&kVerbTable[i] != nullptr` as a constant expression, and the sanitizer
+// build failed on this assertion alone.
+[[nodiscard]] constexpr bool has_verb(std::string_view name) noexcept {
+    for (const auto& v : kVerbTable)
+        if (v.name == name) return true;
+    return false;
+}
+static_assert(has_verb("new") && !has_verb("shell") && !moved_verb("shell").empty());
 
 }  // namespace lx::cli
