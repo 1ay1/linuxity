@@ -1123,6 +1123,16 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             struct Knob { const char* path; const char* fallback; bool from_host; };
             static constexpr Knob kKnobs[] = {
                 {"/proc/sys/kernel/ostype", "Linux", false},
+                {"/proc/sys/kernel/version", "#1 linuxity portable Linux ABI", false},
+                {"/proc/sys/kernel/tainted", "0", false},
+                {"/proc/sys/kernel/sched_rt_period_us", "1000000", true},
+                {"/proc/sys/kernel/sched_rt_runtime_us", "950000", true},
+                {"/proc/sys/kernel/sched_rr_timeslice_ms", "100", true},
+                {"/proc/sys/kernel/core_uses_pid", "0", true},
+                {"/proc/sys/kernel/panic_on_oops", "0", true},
+                {"/proc/sys/kernel/unprivileged_bpf_disabled", "2", true},
+                {"/proc/sys/kernel/keys/maxkeys", "200", true},
+                {"/proc/sys/kernel/keys/maxbytes", "20000", true},
                 {"/proc/sys/kernel/threads-max", "126000", true},
                 {"/proc/sys/kernel/ngroups_max", "65536", false},
                 {"/proc/sys/kernel/cap_last_cap", "40", true},
@@ -1148,6 +1158,18 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/fs/file-max", "9223372036854775807", true},
                 {"/proc/sys/fs/nr_open", "1048576", true},
                 {"/proc/sys/fs/pipe-max-size", "1048576", true},
+                {"/proc/sys/fs/pipe-user-pages-soft", "16384", true},
+                {"/proc/sys/fs/pipe-user-pages-hard", "0", true},
+                {"/proc/sys/fs/aio-max-nr", "65536", true},
+                {"/proc/sys/fs/aio-nr", "0", true},
+                {"/proc/sys/fs/lease-break-time", "45", true},
+                {"/proc/sys/fs/overflowuid", "65534", true},
+                {"/proc/sys/fs/overflowgid", "65534", true},
+                {"/proc/sys/fs/protected_hardlinks", "1", true},
+                {"/proc/sys/fs/protected_symlinks", "1", true},
+                {"/proc/sys/fs/mqueue/msg_max", "10", true},
+                {"/proc/sys/fs/mqueue/msgsize_max", "8192", true},
+                {"/proc/sys/fs/mqueue/queues_max", "256", true},
                 {"/proc/sys/fs/inotify/max_user_watches", "65536", true},
                 {"/proc/sys/fs/inotify/max_user_instances", "128", true},
                 {"/proc/sys/fs/inotify/max_queued_events", "16384", true},
@@ -1196,7 +1218,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             };
             for (const char* d : {"/proc/sys", "/proc/sys/kernel", "/proc/sys/fs", "/proc/sys/vm",
                                   "/proc/sys/net", "/proc/sys/net/core", "/proc/sys/net/ipv4",
-                                  "/proc/sys/fs/inotify", "/proc/sys/kernel/yama"}) {
+                                  "/proc/sys/fs/inotify", "/proc/sys/fs/mqueue", "/proc/sys/kernel/keys",
+                                  "/proc/sys/kernel/yama"}) {
                 if (abs != d) continue;
                 auto e = dir_of(d);
                 if (abs == "/proc/sys/kernel")
@@ -1492,12 +1515,19 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             // Per-task facts only the host kernel keeps (memory, oom, wait
             // channel, scheduler stats): the host task's own files, live, and
             // writable where the kernel allows (oom_score_adj).
+            //
+            // Except that guest root may LOWER oom_score_adj and linuxity's
+            // host user may not. So root's is the one we keep, which starts
+            // out as the host's; once set, everyone reads it.
+            const bool oom_ours = tail == "oom_score_adj" && (I.oom_set || (I.cap_eff >> 24 & 1) /*CAP_SYS_RESOURCE*/);
+            if (oom_ours && !I.oom_set && host > 0)
+                if (std::string v = host_file("oom_score_adj"); !v.empty()) return ok(text_file(std::move(v)));
             static constexpr std::string_view kHostLeaves[] = {
                 "statm", "smaps", "smaps_rollup", "oom_score", "oom_score_adj",
                 "oom_adj", "wchan", "schedstat", "autogroup", "personality",
                 "timerslack_ns", "coredump_filter", "loginuid", "sessionid",
                 "syscall", "stack"};
-            if (host > 0)
+            if (host > 0 && !oom_ours)
                 for (const auto l : kHostLeaves)
                     if (tail == l) {
                         std::string hp = "/proc/" + std::to_string(host) + "/" + std::string{l};

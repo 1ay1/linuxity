@@ -81,6 +81,7 @@ struct ProcInfo : Creds {
     std::int32_t pid{1};
     std::int32_t ppid{0};
     std::int32_t oom_score_adj{0};   // /proc/<pid>/oom_score_adj, inherited
+    bool oom_set{false};             // the guest wrote it (else it is the host's)
     // Process GROUP. 0 means "not set yet, so it is my own pid" -- resolved
     // through ProcessTable::pgid_of rather than stored eagerly, because a
     // fork-time snapshot does not always know the parent's group yet.

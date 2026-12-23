@@ -391,7 +391,7 @@ linuxity --root ./alpine /usr/bin/curl --version
 ```sh
 linuxity --root ./arch /usr/bin/pacman -Q            # list installed
 linuxity --root ./arch /usr/bin/pacman -Qi bash      # package details
-linuxity --root ./arch /usr/bin/pacman -Sy which --noconfirm   # download + install
+linuxity --root ./arch /usr/bin/pacman -Syu which --noconfirm  # upgrade + install (never -Sy alone)
 linuxity --root ./arch /usr/bin/pacman -U ./pkg.pkg.tar.zst    # local package
 ```
 

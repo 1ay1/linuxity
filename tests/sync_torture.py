@@ -428,7 +428,9 @@ def a_handler_without_sa_restorer_returns_on_any_thread():
         time.sleep(0.1)
         ok(len(got) == 4, f"each thread's handler returned ({len(got)} of 4)")
         return 0
-    eq(run_in_child(run), 0, "in a child")
+    # x86-64's kernel has no fallback: a handler installed without
+    # SA_RESTORER can't be entered, and the signal is a SIGSEGV instead
+    eq(run_in_child(run), 0 if ARCH == "aarch64" else -signal.SIGSEGV, "in a child")
 
 
 @check

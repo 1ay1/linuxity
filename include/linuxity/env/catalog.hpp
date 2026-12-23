@@ -35,13 +35,14 @@ inline constexpr std::string_view kHostArch = "aarch64";
 inline constexpr std::string_view kHostArch = "x86_64";
 #endif
 
-// The minimal images ship WITHOUT a package index, so the first thing
-// anyone types -- `apk add git`, `apt install git` -- answered "no such
-// package" / "Unable to locate package". Fetch it while setting up; offline,
-// say how to do it later instead of failing the whole `new`.
+// Each setup runs with env/packages.hpp's library in front of it
+// (with_package_lib), and ends with lx_pkg_sync: the minimal images ship
+// WITHOUT a package index, so the first thing anyone types -- `apk add git`,
+// `apt install git`, `pacman -S git` -- answered "no such package" / "Unable
+// to locate package" / "database file does not exist". Sync while setting up;
+// offline, say how to do it later instead of failing the whole `new`.
 inline constexpr std::string_view kAlpineSetup =
-    "apk update -q >/dev/null 2>&1 || "
-    "echo 'linuxity: no network for the package index yet; run `apk update` when there is' >&2; true";
+    "lx_pkg_sync >/dev/null 2>&1 || lx_offline 'apk update'";
 inline constexpr std::string_view kUbuntuSetup =
     // debconf's default Dialog frontend isn't in the base image (nor is
     // Readline's perl module), so every install printed "unable to
@@ -56,18 +57,15 @@ inline constexpr std::string_view kUbuntuSetup =
     "rm -f /etc/dpkg/dpkg.cfg.d/excludes; "
     "if dpkg-divert --list /usr/bin/man | grep -q .; then rm -f /usr/bin/man; "
     "dpkg-divert --quiet --local --rename --remove /usr/bin/man; fi; "
-    "apt-get update -qq >/dev/null 2>&1 && "
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends apt-utils man-db >/dev/null 2>&1 || "
-    "echo 'linuxity: no network for the package lists yet; run `apt update` when there is' >&2; true";
+    "{ lx_pkg_sync >/dev/null 2>&1 && "
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends apt-utils man-db >/dev/null 2>&1; } || "
+    "lx_offline 'apt update'";
 
-// Arch needs a mirror and a keyring before pacman can do anything.
-inline constexpr std::string_view kArchSetup =
-    "f=/etc/pacman.d/mirrorlist; "
-    "grep -q '^Server' $f 2>/dev/null || "
-    "printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\\n' >> $f; "
-    "pacman-key --init >/dev/null 2>&1 && pacman-key --populate >/dev/null 2>&1";
-inline constexpr std::string_view kAlarmSetup =
-    "pacman-key --init >/dev/null 2>&1 && pacman-key --populate archlinuxarm >/dev/null 2>&1";
+// Arch (and Arch Linux ARM): lx_pkg_sync sets the mirror and keyring, then
+// upgrades the whole image -- a rolling distro's synced database is only
+// valid against an upgraded system. pacman's output stays visible: it can
+// be a sizeable download.
+inline constexpr std::string_view kPacmanSetup = "lx_pkg_sync || lx_offline 'pacman -Syu'";
 
 inline constexpr Image kImages[] = {
     {"alpine", "3.24", "aarch64", "Alpine Linux 3.24",
@@ -89,11 +87,11 @@ inline constexpr Image kImages[] = {
     {"arch", "latest", "aarch64", "Arch Linux ARM",
      "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
      "md5", "", "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz.md5",
-     "", kAlarmSetup, 830, "rolling release; pacman. A large download"},
+     "", kPacmanSetup, 830, "rolling release; pacman. A large download"},
     {"arch", "2026.11.01", "x86_64", "Arch Linux",
      "https://archive.archlinux.org/iso/2026.11.01/archlinux-bootstrap-2026.11.01-x86_64.tar.zst",
      "sha256", "655bc99849b80859173fa39338a6c910185e952173f6a1a61526cfa34ab8339c", "", "root.x86_64",
-     kArchSetup, 150, "rolling release; pacman. Needs zstd to unpack"},
+     kPacmanSetup, 150, "rolling release; pacman. Needs zstd to unpack"},
 };
 
 // The image for `ref` ("ubuntu", "ubuntu:24.04") on this machine.

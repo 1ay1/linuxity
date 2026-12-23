@@ -41,10 +41,12 @@
 #include <cerrno>
 
 #include <optional>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -86,6 +88,7 @@ public:
         Action action{Action::none};
         std::int64_t ret{0};
         int pending_sig{0};    // a signal held during a redirect, to re-inject
+        std::uint32_t name_cap{0};   // getsockname: the buffer size it came in with
         Regs regs{};
         // the registers as the GUEST issued the call, before the entry
         // translation rewrote its pids; a retried call starts from these
@@ -307,7 +310,7 @@ public:
                 // runtime open forever. Wait on the actual event (SIGCHLD,
                 // blocked in begin_drain so it pends instead of being lost
                 // between the waitpid and the wait) rather than polling.
-                w = ::waitpid(-1, &st, __WALL | WNOHANG);
+                w = wait_any(st, WNOHANG);
                 if (w == 0) {
                     const auto now = std::chrono::steady_clock::now();
                     if (now >= drain_deadline_) {
@@ -332,7 +335,7 @@ public:
                 // seen by this waitpid or leaves the fd readable for poll.
                 (void)chld_fd();
                 drain_chld_fd();
-                w = ::waitpid(-1, &st, __WALL | WNOHANG);
+                w = wait_any(st, WNOHANG);
                 if (w == 0 || (w < 0 && errno == ECHILD)) {
                     if (flush_events_ && !proc_events_.empty()) flush_events_();
                     if (stop_requested_ || !idle_ || !idle_(chld_fd(), true)) {
@@ -357,7 +360,7 @@ public:
                     continue;
                 }
             } else {
-                w = ::waitpid(-1, &st, __WALL);
+                w = wait_any(st, 0);
             }
             if (w < 0) return ok(false);
 
@@ -367,6 +370,8 @@ public:
                 if (w == root_pid_) exit_code_ = code;
                 if (!strict_tgids_.empty()) strict_tgids_.erase(w);
                 gt_on_exit(w, st);
+                // a creator killed in its clone never announces the child
+                if (!newborn_.empty()) free_orphans(w);
                 const std::int32_t exited_g = exited_gpid(w);
                 // A child can exit before its parent's fork event is seen.
                 // Remember it, so that event doesn't bring it back to life.
@@ -440,6 +445,7 @@ public:
                 if (np && !gone) {
                     announced_.insert(child);
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first
+                    release_newborn(child);
                 }
                 // A fork/vfork is a new PROCESS in the guest's world; a
                 // CLONE (thread) shares the tgid and is NOT a distinct pid to
@@ -464,6 +470,9 @@ public:
                 } else if (np && !is_thread) {
                     std::int32_t gpid = gpid_of(child);
                     std::int32_t gppid = gpid_of(host_tgid_of(w));   // a thread's child belongs to its process
+                    // CLONE_PARENT: the creator's sibling, not its child
+                    if (sibling_clone_.erase(w))
+                        if (const auto pp = gppid_.find(gppid); pp != gppid_.end()) gppid = pp->second;
                     gppid_[gpid] = gppid;
                     tgid_cache_[child] = child;
                     std::uint64_t nsf = 0;
@@ -579,7 +588,15 @@ public:
                 const bool attach = sig == SIGSTOP && (!have_si ||
                     (si.si_code == SI_USER && si.si_pid == 0));
                 if (attach) {
+                    // Not announced yet? Its creator's clone event says whose
+                    // it is, process or thread. Run before that and its first
+                    // getppid or getpid is answered for the wrong family.
+                    if (!tasks_.count(w) && !orphans_.erase(w)) {
+                        newborn_.push_back({w, st});
+                        continue;
+                    }
                     if (tasks_.try_emplace(w).second) ++live_;
+                    settle_clone_tids(w);
                     if (gt_on_new_task(w)) continue;
                     // A guest SIGSTOP sent before the attach stop was taken
                     // merged into it (one pending SIGSTOP max). Deliver it.
@@ -608,9 +625,13 @@ public:
                     sig == SIGTRAP &&
                     ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 &&
                     (si.si_code == TRAP_BRKPT || si.si_code == TRAP_TRACE ||
-                     si.si_code == TRAP_HWBKPT || si.si_code == SI_KERNEL);
+                     si.si_code == TRAP_HWBKPT || si.si_code == SI_KERNEL ||
+                     // or somebody sent it: raise(SIGTRAP) was swallowed
+                     si.si_code == SI_TKILL || si.si_code == SI_QUEUE ||
+                     (si.si_code == SI_USER && si.si_pid != 0 && si.si_pid != w));
                 if (!real_trap) {
                     if (tasks_.try_emplace(w).second) ++live_;
+                    settle_clone_tids(w);
                     if (gt_on_new_task(w)) continue;
                     resume_run(w, 0);
                     continue;
@@ -873,14 +894,25 @@ public:
                 if (errno) return;
                 flags = static_cast<std::uint64_t>(f);
             }
-            if (!(flags & kNew)) return;
-            pending_clone_ns_[w] = flags & kNew;
+            note_clone_tids(w, rr, sc, flags);
+            // CLONE_UNTRACED keeps a debugger from following the child. On the
+            // host it would keep LINUXITY from following it: the child ran
+            // with no tracer, and every filtered call it made was ENOSYS
+            // (Breakpad clones its dump child this way). The guest's own
+            // tracer still doesn't get it, see gt_on_fork_event.
+            constexpr std::uint64_t kUntraced = 0x00800000;
+            if (flags & kUntraced) untraced_clone_.insert(w);
+            else untraced_clone_.erase(w);
+            if (flags & 0x00008000 /*CLONE_PARENT*/) sibling_clone_.insert(w);
+            else sibling_clone_.erase(w);
+            if (!(flags & (kNew | kUntraced))) return;
+            if (flags & kNew) pending_clone_ns_[w] = flags & kNew;
             std::uint64_t keep = 0;
             if ((flags & host::kCloneNewnet) && host::host_can_netns()) {
                 keep = host::real_netns_flags();
                 pending_real_netns_.insert(w);
             }
-            const std::uint64_t out = (flags & ~kNew) | keep;
+            const std::uint64_t out = (flags & ~(kNew | kUntraced)) | keep;
             if (sc == abi::Sysno::clone) {
                 Regs wr = rr;
                 wr.set_arg(0, out);
@@ -911,6 +943,12 @@ public:
         // host kernel checks it against host ids, so restate it in those.
         if (sc == abi::Sysno::sendmsg) {
             rewrite_scm_creds(w, rr.arg(1), t);
+            return;
+        }
+        if (sc == abi::Sysno::getsockname || sc == abi::Sysno::getpeername) {
+            errno = 0;
+            const long cap = rr.arg(2) ? ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(rr.arg(2)), 0) : 0;
+            t.name_cap = errno ? 0 : static_cast<std::uint32_t>(cap);
             return;
         }
         // Calls whose pid (0 = self) names a task: map a guest pid to its host
@@ -1107,6 +1145,7 @@ public:
     [[nodiscard]] static bool owes_exit_stop(unsigned long long nr) {
         const auto s = abi::decode(kTraceeArch, nr);
         return returns_pid(nr) || s == abi::Sysno::waitid || s == abi::Sysno::rt_sigtimedwait ||
+               s == abi::Sysno::getsockname || s == abi::Sysno::getpeername ||
                (s == abi::Sysno::recvfrom && kernel::dns_proxy_port() != 0);
     }
 
@@ -1269,6 +1308,10 @@ public:
         if (static_cast<long long>(r.ret()) != 0) return;
         const std::uint64_t at = r.arg(2) + 24;
         errno = 0;
+        // no conflicting lock: l_type is F_UNLCK (2) and the kernel left the
+        // rest, the caller's own l_pid included, as it was
+        const long type = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(2)), 0);
+        if (errno != 0 || (type & 0xffff) == 2) return;
         const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(at), 0);
         if (errno != 0) return;
         const auto host = static_cast<std::int32_t>(static_cast<std::uint32_t>(word));
@@ -1714,11 +1757,68 @@ public:
     // in place; the new path is guaranteed by the dispatcher to fit in the
     // 108-byte sun_path. Asynchronous like forward(): the kernel runs the
     // bind/connect and lands the result in the guest's RAX itself.
+    //
+    // sun_path holds 108 bytes, and a short guest path can be long on the host
+    // (an environment's upper layer is 60 bytes deep before the guest's part
+    // starts). Then the kernel gets a short name for the same place:
+    // /proc/<us>/fd/N, an O_PATH fd on the directory for a bind, or on the
+    // socket itself for a connect. It used to get the guest's own path, raw:
+    // the socket was looked up, or created, on the HOST's filesystem.
+    void unix_paths_any_length() const {}
+    // For the next rewrite: where the address length is when no register holds
+    // it (sendmsg's msg_namelen), and what the guest called the socket.
+    void next_sockaddr(UAddr len_at, std::string guest_name) {
+        sock_len_at_ = value(len_at);
+        sock_guest_name_ = std::move(guest_name);
+    }
+    std::uint64_t sock_len_at_{0};
+    std::string sock_guest_name_;
+    // host path a socket was bound to -> the guest's name for it. An accepted
+    // socket has the listener's address, and only the host knows that.
+    std::unordered_map<std::string, std::string> bound_names_;
+    // An fd on `dir` that stays open. The name a socket is bound by is the
+    // address its peers reply to, so the alias has to outlive the bind.
+    int socket_dir_fd(const std::string& dir) {
+        struct ::stat want{}, have{};
+        if (::stat(dir.c_str(), &want) != 0) return -1;
+        for (const auto& [d, fd] : sock_dirs_)
+            if (d == dir && ::fstat(fd, &have) == 0 && have.st_ino == want.st_ino && have.st_dev == want.st_dev)
+                return fd;
+        const int fd = ::open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        if (sock_dirs_.size() >= 64) { ::close(sock_dirs_.front().second); sock_dirs_.pop_front(); }
+        sock_dirs_.emplace_back(dir, fd);
+        return fd;
+    }
+    std::deque<std::pair<std::string, int>> sock_dirs_;
     [[nodiscard]] Status rewrite_sockaddr(UAddr path_addr,
-                                          const std::string& host_path,
+                                          const std::string& full_path,
                                           int len_arg,
                                           std::uint64_t new_len,
                                           std::function<void(std::int64_t)> on_done = {}) {
+        constexpr std::size_t kSunPath = 108;
+        std::string host_path = full_path;
+        std::shared_ptr<void> hold;                 // closes the fd once the call is over, or its task gone
+        std::string rename_from;
+        if (full_path.size() + 1 > kSunPath) {
+            const bool binds = abi::decode(kTraceeArch, tasks_[cur_].regs.nr()) == abi::Sysno::bind;
+            const std::size_t cut = full_path.rfind('/');
+            const std::string dir = full_path.substr(0, cut);
+            std::string name = full_path.substr(cut + 1);
+            const int fd = binds ? socket_dir_fd(dir) : ::open(full_path.c_str(), O_PATH | O_CLOEXEC);
+            if (fd < 0) return resume(-static_cast<std::int64_t>(errno));
+            if (!binds) hold = std::shared_ptr<void>(nullptr, [fd](void*) { ::close(fd); });
+            host_path = "/proc/" + std::to_string(::getpid()) + "/fd/" + std::to_string(fd);
+            if (binds) {
+                // a name too long even so is bound short, then renamed
+                if (host_path.size() + 1 + name.size() + 1 > kSunPath) {
+                    name = ".lx-bind-" + std::to_string(cur_);
+                    rename_from = dir + "/" + name;
+                }
+                host_path += "/" + name;
+            }
+            new_len = 2 + host_path.size() + 1;
+        }
         Task& t = tasks_[cur_];
         Regs r = t.regs;
         // Save the guest's own sockaddr bytes: the kernel reads ours but
@@ -1727,14 +1827,31 @@ public:
         const std::size_t span = std::max<std::size_t>(host_path.size() + 1, 108);
         std::vector<std::byte> saved(span);
         const bool have_saved = static_cast<bool>(copy_in(path_addr, saved));
-        const std::uint64_t old_len = reg_arg(r, len_arg);
+        const std::uint64_t len_at = len_arg < 0 ? std::exchange(sock_len_at_, 0) : 0;
+        const bool binds_name = abi::decode(kTraceeArch, r.nr()) == abi::Sysno::bind;
+        const std::string guest_name = std::exchange(sock_guest_name_, {});
+        std::uint64_t old_len = len_at ? 0 : reg_arg(r, len_arg);
         if (!poke_path(value(path_addr), host_path))
             return err(Errno::efault);
-        set_arg(r, len_arg, new_len);
+        if (len_at) {
+            errno = 0;
+            const long word = ::ptrace(PTRACE_PEEKDATA, cur_, reinterpret_cast<void*>(len_at), 0);
+            if (errno) return err(Errno::efault);
+            old_len = static_cast<std::uint64_t>(word);
+            ::ptrace(PTRACE_POKEDATA, cur_, reinterpret_cast<void*>(len_at),
+                     reinterpret_cast<void*>((old_len & ~0xffffffffull) | new_len));
+        } else {
+            set_arg(r, len_arg, new_len);
+        }
         (void)r.store(cur_);
         t.action = Action::none;
-        t.on_exit = [this, w = cur_, path_addr, saved = std::move(saved), have_saved, len_arg,
-                     old_len, fn = std::move(on_done)](std::int64_t ret) {
+        t.on_exit = [this, w = cur_, path_addr, saved = std::move(saved), have_saved, len_arg, len_at,
+                     old_len, hold, rename_from, full_path, binds_name, guest_name, host_path,
+                     before = std::move(t.on_exit), fn = std::move(on_done)](std::int64_t ret) {
+            if (before) before(ret);   // sendmsg may have had its credentials restated too
+            if (len_at) ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(len_at), reinterpret_cast<void*>(old_len));
+            if (ret == 0 && binds_name && !guest_name.empty()) bound_names_[host_path] = guest_name;
+            if (ret == 0 && !rename_from.empty()) (void)::rename(rename_from.c_str(), full_path.c_str());
             if (have_saved) {
                 const pid_t keep = cur_;
                 cur_ = w;
@@ -1743,7 +1860,7 @@ public:
                 cur_ = keep;
             }
             // a restarted call has to see the guest's socklen again
-            if (ret <= -512 && ret >= -516) {
+            if (ret <= -512 && ret >= -516 && len_arg >= 0) {
                 Regs now{};
                 if (Regs::fetch(w, now)) { now.set_arg(len_arg, old_len); (void)now.store(w); }
             }
@@ -1837,7 +1954,7 @@ public:
         ptrs.push_back(0);                 // NULL terminator
         std::vector<std::byte> arrbytes(ptrs.size() * 8);
         std::memcpy(arrbytes.data(), ptrs.data(), arrbytes.size());
-        if (!copy_out(uaddr(arr), arrbytes)) return err<std::int64_t>(Errno::efault);
+        if (!put_scratch(arr, arrbytes)) return err<std::int64_t>(Errno::efault);
 
         set_arg(r, path_arg, p_interp);   // exec the interpreter
         set_arg(r, argv_reg, arr);        // with the rebuilt argv
@@ -1858,6 +1975,18 @@ public:
     [[nodiscard]] bool write_cstr(std::uint64_t at, const std::string& s) {
         std::vector<std::byte> b(s.size() + 1);
         std::memcpy(b.data(), s.c_str(), s.size() + 1);
+        return put_scratch(at, b);
+    }
+    // Write to the task's stack below its stack pointer. A long argv reaches
+    // past the pages the stack has so far; a ptrace write grows it, as the
+    // guest's own store would, where process_vm_writev just says EFAULT.
+    [[nodiscard]] bool put_scratch(std::uint64_t at, std::span<const std::byte> b) {
+        if (copy_out(uaddr(at), b)) return true;
+        errno = 0;
+        const long low = ::ptrace(PTRACE_PEEKDATA, cur_, reinterpret_cast<void*>(at & ~7ull), 0);
+        if (errno != 0 ||
+            ::ptrace(PTRACE_POKEDATA, cur_, reinterpret_cast<void*>(at & ~7ull), reinterpret_cast<void*>(low)) != 0)
+            return false;
         return static_cast<bool>(copy_out(uaddr(at), b));
     }
 
@@ -2044,6 +2173,17 @@ public:
     std::unordered_map<std::int32_t, ::pid_t> zombies_;
     // CLONE_NEW* flags of a clone a task is in, by host tid
     std::unordered_map<::pid_t, std::uint64_t> pending_clone_ns_;
+    // Those flags for the current task's clone. They are off its registers by
+    // the time the call is dispatched: the host never makes the namespaces.
+    [[nodiscard]] std::uint64_t clone_namespaces() const {
+        const auto it = pending_clone_ns_.find(cur_);
+        return it == pending_clone_ns_.end() ? 0 : it->second;
+    }
+    void refuse_clone_namespaces() { pending_clone_ns_.erase(cur_); }
+    // tasks whose clone in progress asked for CLONE_UNTRACED
+    std::unordered_set<::pid_t> untraced_clone_;
+    // ... and for CLONE_PARENT
+    std::unordered_set<::pid_t> sibling_clone_;
 
     // The current guest tid, so the loop can attribute a syscall to a pid.
     [[nodiscard]] ::pid_t current_tid() const noexcept { return cur_; }
@@ -2429,35 +2569,100 @@ public:
     // that doesn't exist in the guest. Nothing to fix.
     void fix_queued_siginfo(::pid_t, std::uint64_t, Task&) {}
 
-    // clone/clone3 with CLONE_PARENT_SETTID store the child's tid in the
-    // parent's memory, and that's what glibc keeps as the thread's tid
-    // (pthread_kill, pthread_getattr_np use it). It is the host tid; make it
-    // the guest's. CLONE_CHILD_SETTID's copy lives in the child, which reads
-    // gettid() (already translated) for the same field, so it's left.
-    void translate_clone_tids(::pid_t w, const Regs& r, ::pid_t host, std::int32_t g) {
-        constexpr std::uint64_t kParentSettid = 0x00100000;
-        std::uint64_t flags = 0, ptid = 0;
-        const abi::Sysno sc = abi::decode(kTraceeArch, r.nr());
+    // clone and clone3 can store the new task's tid in memory: the creator's
+    // (CLONE_PARENT_SETTID, which glibc uses for a thread) or the child's
+    // (CLONE_CHILD_SETTID, for a fork). glibc keeps that word as the task's
+    // identity and never asks gettid() again: it is what a recursive mutex
+    // records as its owner. The kernel writes the HOST tid, so it has to
+    // become the guest's before the new task runs an instruction. Done when
+    // the creator's clone returned, a thread could lock as one id and unlock
+    // as the other; glibc refuses that unlock and the lock is held for good.
+    //
+    // The kernel orders neither the child's first stop nor the creator's
+    // clone exit, so the pointers are noted at the clone's entry and each
+    // side settles what it can. A word is only touched while it holds exactly
+    // that child's host tid, which also tells whose clone an entry was.
+    struct CloneTids {
+        ::pid_t creator{0};
+        ::pid_t child{0};            // known once the clone has returned
+        std::uint64_t ptid{0}, ctid{0};
+        bool new_pidns{false};       // the child is pid 1 to itself
+    };
+    std::vector<CloneTids> clone_tids_;
+
+    void note_clone_tids(::pid_t w, const Regs& r, abi::Sysno sc, std::uint64_t flags) {
+        constexpr std::uint64_t kParentSettid = 0x00100000, kChildSettid = 0x01000000, kNewpid = 0x20000000;
+        // an earlier clone of this task's that failed or was restarted
+        std::erase_if(clone_tids_, [&](const CloneTids& c) { return c.creator == w && c.child == 0; });
+        if (host_pids_ || !(flags & (kParentSettid | kChildSettid))) return;
+        CloneTids c{.creator = w, .new_pidns = (flags & kNewpid) != 0};
         if (sc == abi::Sysno::clone3) {
             // struct clone_args { u64 flags, pidfd, child_tid, parent_tid, ... }
             errno = 0;
-            const long f = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(0)), 0);
-            const long p = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(0) + 24), 0);
+            c.ctid = static_cast<std::uint64_t>(::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(0) + 16), 0));
+            c.ptid = static_cast<std::uint64_t>(::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(0) + 24), 0));
             if (errno) return;
-            flags = static_cast<std::uint64_t>(f);
-            ptid = static_cast<std::uint64_t>(p);
-        } else if (sc == abi::Sysno::clone) {
-            flags = r.arg(0);
-            ptid = r.arg(2);   // same slot on x86-64 and aarch64
         } else {
+            c.ptid = r.arg(2);
+            c.ctid = r.arg(kTraceeArch == abi::Arch::aarch64 ? 4 : 3);   // tls and ctid swap places
+        }
+        if (!(flags & kParentSettid)) c.ptid = 0;
+        if (!(flags & kChildSettid)) c.ctid = 0;
+        clone_tids_.push_back(c);
+    }
+
+    // Replace the tid at `at` in w's memory if it is `from`. Exactly four
+    // bytes: other threads may be writing the ones next to it.
+    static bool swap_tid(::pid_t w, std::uint64_t at, ::pid_t from, std::int32_t to) {
+        if (at == 0) return false;
+        errno = 0;
+        const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(at), 0);
+        if (errno || static_cast<::pid_t>(static_cast<std::uint32_t>(word)) != from) return false;
+        ::iovec local{&to, sizeof to}, remote{reinterpret_cast<void*>(at), sizeof to};
+        if (::process_vm_writev(w, &local, 1, &remote, 1, 0) == static_cast<::ssize_t>(sizeof to)) return true;
+        const auto uw = (static_cast<std::uint64_t>(word) & ~0xffffffffull) | static_cast<std::uint32_t>(to);
+        return ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at), reinterpret_cast<void*>(uw)) == 0;
+    }
+
+    // A new task's first stop: it has not run yet.
+    void settle_clone_tids(::pid_t child) {
+        for (std::size_t i = 0; i < clone_tids_.size();) {
+            const CloneTids c = clone_tids_[i];
+            // the words hold the host tid, so look before giving out a number
+            auto holds = [&](std::uint64_t at) {
+                if (at == 0) return false;
+                errno = 0;
+                const long v = ::ptrace(PTRACE_PEEKDATA, child, reinterpret_cast<void*>(at), 0);
+                return errno == 0 && static_cast<::pid_t>(static_cast<std::uint32_t>(v)) == child;
+            };
+            if (holds(c.ptid) || holds(c.ctid)) {
+                (void)host_tgid_of(child);   // a thread that exits early is still known as one
+                const std::int32_t g = gpid_of(child);
+                const std::int32_t l = local_pid(gpid_of(host_tgid_of(c.creator)), g);
+                (void)swap_tid(child, c.ptid, child, l > 0 ? l : g);
+                (void)swap_tid(child, c.ctid, child, c.new_pidns ? 1 : l > 0 ? l : g);
+            }
+            if (c.child == child) clone_tids_.erase(clone_tids_.begin() + static_cast<std::ptrdiff_t>(i));
+            else ++i;
+        }
+    }
+
+    // The creator's clone returned `child`, `g` to the guest. Without a
+    // shared address space the creator's copy of the tid is only here.
+    void clone_returned(::pid_t w, ::pid_t child, std::int32_t g) {
+        for (auto it = clone_tids_.begin(); it != clone_tids_.end(); ++it) {
+            if (it->creator != w || it->child != 0) continue;
+            (void)swap_tid(w, it->ptid, child, g);
+            // still to make its first stop? then its own word is to do
+            if (tasks_.count(child) && !gt_first_seen_.count(child)) it->child = child;
+            else clone_tids_.erase(it);
             return;
         }
-        if (!(flags & kParentSettid) || ptid == 0) return;
-        errno = 0;
-        const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(ptid), 0);
-        if (errno || static_cast<::pid_t>(static_cast<std::uint32_t>(word)) != host) return;
-        const auto uw = (static_cast<std::uint64_t>(word) & ~0xffffffffull) | static_cast<std::uint32_t>(g);
-        ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(ptid), reinterpret_cast<void*>(uw));
+    }
+    void forget_clone_tids(::pid_t gone) {
+        std::erase_if(clone_tids_, [&](const CloneTids& c) {
+            return c.child == gone || (c.creator == gone && c.child == 0);
+        });
     }
 
     // Which argument of `sc` is a pid/tid the host would resolve, or -1.
@@ -2501,6 +2706,10 @@ public:
         ::iovec remote{reinterpret_cast<void*>(value(src)), dst.size()};
         auto n = ::process_vm_readv(cur_, &local, 1, &remote, 1, 0);
         if (n >= 0 && std::size_t(n) == dst.size()) return ok();
+        // Memory the guest can't read is EFAULT, as it is for the kernel's own
+        // copy. The peek below ignores page protection, so with it a PROT_NONE
+        // pointer read as an empty string.
+        if (n >= 0 || errno == EFAULT) return err(Errno::efault);
         // process_vm_readv is denied (EPERM) for a task that dropped its
         // dumpable flag or changed credentials — e.g. gpg-agent/dirmngr call
         // prctl(PR_SET_DUMPABLE,0) and setuid for security, which makes their
@@ -2532,6 +2741,7 @@ public:
         ::iovec remote{reinterpret_cast<void*>(value(dst)), src.size()};
         auto n = ::process_vm_writev(cur_, &local, 1, &remote, 1, 0);
         if (n >= 0 && std::size_t(n) == src.size()) return ok();
+        if (n >= 0 || errno == EFAULT) return err(Errno::efault);   // as in copy_in
         // Same rationale as copy_in: fall back to the ptrace poke path for a
         // task whose /proc-mem write access is denied. Word-granular, reading
         // each final partial word first to preserve bytes past src.
@@ -2645,6 +2855,66 @@ private:
         }
     }
 
+    // waitpid(-1), but nobody is left out. The kernel looks through the tracees
+    // in list order and returns the first with a stop to report. With enough
+    // processes making calls back to back the same few always have one, and
+    // the rest are frozen: of 24 in a loop, some got 5 calls in 3 seconds.
+    //
+    // So once a millisecond, collect ALL that are waiting and serve those in
+    // turn. In between, the kernel's order costs nothing extra (strict turns
+    // for every stop cost a busy guest 10-25% of its calls).
+    ::pid_t wait_any(int& st, int flags) {
+        constexpr std::chrono::microseconds kSweepEvery{1000};
+        if (const auto now = std::chrono::steady_clock::now();
+            ready_.empty() && live_ > 1 && now - last_sweep_ >= kSweepEvery) {
+            last_sweep_ = now;
+            int s = 0;
+            // ends: a stopped task reports nothing new until it is served
+            for (::pid_t w; (w = ::waitpid(-1, &s, __WALL | WNOHANG)) > 0;) {
+                const auto it = std::ranges::find(ready_, w, &ReadyStop::tid);
+                if (it != ready_.end()) it->status = s;
+                else ready_.push_back({w, s});
+            }
+        }
+        if (ready_.empty()) return ::waitpid(-1, &st, __WALL | flags);
+        const ReadyStop r = ready_.front();
+        ready_.pop_front();
+        st = r.status;
+        // Something new to say already? Then it was killed while it waited its
+        // turn, or an exec in another thread took over its tid: the stop we
+        // hold is of a task that is gone.
+        if (int s = 0; WIFSTOPPED(st) && ::waitpid(r.tid, &s, __WALL | WNOHANG) == r.tid) st = s;
+        return r.tid;
+    }
+    struct ReadyStop { ::pid_t tid; int status; };
+    std::deque<ReadyStop> ready_;
+    // First stops of tasks whose creator's clone event isn't in yet.
+    std::vector<ReadyStop> newborn_;
+    std::unordered_set<::pid_t> orphans_;   // newborns nobody will announce: take them as they are
+    // Serve the held stop of `child` next.
+    void release_newborn(::pid_t child) {
+        std::erase_if(newborn_, [&](const ReadyStop& n) {
+            if (n.tid != child) return false;
+            ready_.push_front(n);
+            return true;
+        });
+    }
+    // `gone` exited. If it was a newborn itself, drop what we held; a newborn
+    // whose parent isn't one of ours any more has lost its creator.
+    void free_orphans(::pid_t gone) {
+        std::erase_if(newborn_, [&](const ReadyStop& n) { return n.tid == gone; });
+        std::vector<::pid_t> lost;
+        for (const ReadyStop& n : newborn_) {
+            const ::pid_t parent = host_ppid_of(n.tid);
+            if (parent == gone || !tasks_.count(parent)) lost.push_back(n.tid);
+        }
+        for (const ::pid_t c : lost) {
+            orphans_.insert(c);
+            release_newborn(c);
+        }
+    }
+    std::chrono::steady_clock::time_point last_sweep_{};
+
     // Grace window over: force down whatever ignored SIGTERM (a detached
     // daemon) and drain its exit so no zombie is left behind.
     void kill_remaining() {
@@ -2659,6 +2929,8 @@ private:
             }
         }
         tasks_.clear();
+        ready_.clear();
+        newborn_.clear();
         live_ = 0;
     }
 
@@ -2675,6 +2947,31 @@ private:
         // filtered call (CONT under seccomp) rather than stopping at every
         // subsequent syscall (PTRACE_SYSCALL), delivering any held signal.
         resume_run(w, sig);
+    }
+
+    // getsockname/getpeername answered by the host with a path we bound: give
+    // the guest its own name for it.
+    [[nodiscard]] static bool is_sockname(const Regs& r) {
+        const auto s = abi::decode(kTraceeArch, r.nr());
+        return s == abi::Sysno::getsockname || s == abi::Sysno::getpeername;
+    }
+    void guest_socket_name(::pid_t w, const Regs& r) {
+        if (bound_names_.empty() || static_cast<long long>(r.ret()) != 0 || !r.arg(1) || !r.arg(2))
+            return;
+        const ::pid_t keep = std::exchange(cur_, w);
+        std::array<std::byte, 110> b{};
+        std::uint32_t len = 0;
+        if (copy_in(uaddr(r.arg(2)), std::as_writable_bytes(std::span{&len, 1})) && len > 3 && len <= b.size() &&
+            copy_in(uaddr(r.arg(1)), std::span{b.data(), len}) && b[0] == std::byte{1} && b[1] == std::byte{0}) {
+            const auto* p = reinterpret_cast<const char*>(b.data() + 2);
+            if (const auto it = bound_names_.find(std::string(p, ::strnlen(p, len - 2)));
+                it != bound_names_.end() && it->second.size() + 3 <= tasks_[w].name_cap) {
+                (void)poke_path(r.arg(1) + 2, it->second);
+                len = static_cast<std::uint32_t>(2 + it->second.size() + 1);
+                (void)copy_out(uaddr(r.arg(2)), std::as_bytes(std::span{&len, 1}));
+            }
+        }
+        cur_ = keep;
     }
 
     // At a task's syscall-EXIT stop, apply the action recorded at entry.
@@ -2815,6 +3112,8 @@ private:
                 translate_recv_creds(w, r);
             } else if (ipc_pid_field(r)) {
                 translate_ipc_pids(w, r);
+            } else if (is_sockname(r)) {
+                guest_socket_name(w, r);
             } else if (returns_pid(r.nr())) {
                 auto host = static_cast<::pid_t>(static_cast<long long>(r.ret()));
                 if (host > 0) {
@@ -2824,8 +3123,7 @@ private:
                     const std::int32_t l = local_pid(me, g);
                     r.set_ret(static_cast<std::int64_t>(l > 0 ? l : g));
                     (void)r.store(w);
-                    // entry regs: on aarch64 x0 is already the return value
-                    translate_clone_tids(w, t.regs, host, l > 0 ? l : g);
+                    clone_returned(w, host, l > 0 ? l : g);
                 }
             }
         }
@@ -2916,6 +3214,7 @@ private:
                 auto child = static_cast<::pid_t>(np);
                 if (np && tasks_.emplace(child, Task{}).second)
                     ++live_;
+                release_newborn(child);
                 const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
                                        tgid_of(child) == host_tgid_of(w);
                 if (np && !is_thread) {

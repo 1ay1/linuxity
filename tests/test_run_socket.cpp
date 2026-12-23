@@ -56,7 +56,8 @@ int main() {
     std::puts("run_socket: skipped (needs Linux/x86-64 host)");
     return 0;
 #else
-    auto tree = lxtest::make_tree("sock", /*overlay=*/false);
+    // bind doesn't make its directory; a real kernel says ENOENT without it.
+    auto tree = lxtest::make_tree("sock", /*overlay=*/false, "mkdir -p /tmp/lx_sock_root/run");
     // No /proc on purpose: this test checks behaviour that must not
     // depend on procfs being mounted.
     tree.with_procfs = false;

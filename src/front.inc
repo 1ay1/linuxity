@@ -35,13 +35,16 @@ int env_cmd(std::vector<std::string> a) {
 }
 
 // A verb's words with @ENV taken out. `env` stays empty if none was given.
+// A flag in `takes_value` keeps the word after it (`--user bob`), in flags,
+// so the value is never mistaken for a positional.
 struct Words {
     std::string env;
     std::vector<std::string> pos;     // positionals
-    std::vector<std::string> flags;   // everything starting with '-', in order
+    std::vector<std::string> flags;   // everything starting with '-', in order, with values
 };
 
-bool split_words(int argc, char** argv, int from, Words& w) {
+bool split_words(int argc, char** argv, int from, Words& w,
+                 std::initializer_list<std::string_view> takes_value = {}) {
     for (int i = from; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a.size() > 1 && a[0] == '@') {
@@ -49,6 +52,7 @@ bool split_words(int argc, char** argv, int from, Words& w) {
             w.env = a.substr(1);
         } else if (a.size() > 1 && a[0] == '-') {
             w.flags.emplace_back(a);
+            if (std::ranges::find(takes_value, a) != takes_value.end() && i + 1 < argc) w.flags.emplace_back(argv[++i]);
         } else {
             w.pos.emplace_back(a);
         }
@@ -160,7 +164,7 @@ namespace {
 
 int v_new(int argc, char** argv) {
     Words w;
-    if (!split_words(argc, argv, 2, w)) return 2;
+    if (!split_words(argc, argv, 2, w, {"--user", "-u", "--file", "--checksum"})) return 2;
     if (w.pos.empty()) { (void)cmd_images(has(w, "--json")); return 0; }
     if (w.pos.size() > 2) return fail("usage: linuxity new DISTRO|FILE|DIR [NAME]");
     const std::string src = w.pos[0];
@@ -176,14 +180,7 @@ int v_new(int argc, char** argv) {
     }
     std::vector<std::string> v = {"linuxity", "new", src};
     if (w.pos.size() > 1) v.push_back(w.pos[1]);
-    // pass values of value-taking flags through as given
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view f = argv[i];
-        if (f.size() > 1 && f[0] == '-') {
-            v.emplace_back(f);
-            if ((f == "--user" || f == "-u" || f == "--file" || f == "--checksum") && i + 1 < argc) v.emplace_back(argv[++i]);
-        }
-    }
+    v.insert(v.end(), w.flags.begin(), w.flags.end());
     return run_argv(cmd_new, v);
 }
 

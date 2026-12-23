@@ -105,7 +105,9 @@ and asks for your user name. Downloads are kept, so a second `new` of the
 same distro is instant. The setup fetches the package index (so `apk add` and
 `apt install` work at once); on Ubuntu it also undoes the base image's
 "minimized" mode, so packages install their man pages and `man` works; on
-Arch it sets a mirror and the keyring.
+Arch it sets a mirror and the keyring, then upgrades the whole image
+(`pacman -Syu`): Arch only supports a fully upgraded system, and installing
+anything onto an older image against today's repositories breaks it.
 
 Options:
 

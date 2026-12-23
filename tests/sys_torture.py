@@ -389,7 +389,12 @@ static int fds[2];
 static pid_t victim;
 static volatile long marker = 0x5eed5eed5eed5eedL;
 static void* spin(void* _) { for (;;) pause(); return 0; }
+#if defined(__x86_64__)
+/* user_regs_struct: r15..gs, sp is the 20th word */
+struct regs { unsigned long long lo[19], sp, hi[7]; };
+#else
 struct regs { unsigned long long x[31], sp, pc, pstate; };
+#endif
 static int dumper(void* _) {
     char c, path[64];
     if (read(fds[0], &c, 1) != 1) _exit(10);

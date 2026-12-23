@@ -67,10 +67,14 @@ static const char* kProbe =
     "  if(fchmod(fd2,02750)) return 25;\n"
     "  if(fchown(fd2,7,8)) return 26;\n"
     "  close(fd2);\n"
-    "  if(m(F)!=02750||u(F)!=7||g(F)!=8) return 27;\n"
+    // a change of owner drops set-group-ID when group exec is set (02750) and
+    // keeps it when it isn't (02640): checked against a real kernel
+    "  if(m(F)!=00750||u(F)!=7||g(F)!=8) return 27;\n"
+    "  int fd4=open(F,O_RDWR);\n"
+    "  if(fd4<0||fchmod(fd4,02640)||fchown(fd4,7,8)||close(fd4)||m(F)!=02640) return 27;\n"
     "  /* rename carries the metadata */\n"
     "  if(rename(F,\"/work/g\")) return 28;\n"
-    "  if(m(\"/work/g\")!=02750||u(\"/work/g\")!=7) return 29;\n"
+    "  if(m(\"/work/g\")!=02640||u(\"/work/g\")!=7) return 29;\n"
     "  /* remove + recreate => fresh (root, default mode) */\n"
     "  if(unlink(\"/work/g\")) return 30;\n"
     "  int fd3=open(\"/work/g\",O_CREAT|O_WRONLY,0644); if(fd3<0) return 31; close(fd3);\n"

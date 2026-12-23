@@ -288,7 +288,8 @@ struct SockRewrite {
     // NUL followed by the name, where new_len -- not a terminator -- is what
     // delimits it. Written byte-wise, so an embedded NUL survives.
     std::string   host_path;
-    int           len_arg{2};   // register holding socklen
+    int           len_arg{2};   // register holding socklen, -1 when it is at len_at
+    UAddr         len_at{};     // sendmsg: &msghdr.msg_namelen
     std::uint64_t new_len{0};   // family + path (+ NUL for the filesystem form)
     std::string   guest_path{}; // what the guest named, for getsockname later
     bool          binds{false}; // bind (names this socket) vs connect (names the peer)
@@ -324,6 +325,7 @@ struct ArgRewrite {
     Convert       convert{Convert::none};
     UAddr         buf{};            // the guest buffer `convert` operates on
     UAddr         len{};            // unix_name: the socklen_t* beside it
+    std::uint32_t cap{0};           // unix_name: what it said before the call
     std::string   name{};           // unix_name: the guest's spelling
 
     ArgRewrite(int a, std::uint64_t v) noexcept : arg{a}, to{v} {}

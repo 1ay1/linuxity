@@ -41,9 +41,12 @@ public:
     [[nodiscard]] ProbeOutput run(std::string_view probe,
                                   std::span<const std::string> args,
                                   std::uint32_t deadline_ms) const {
-        // linuxity <probe> <args...>  -- the guest needs an absolute path,
-        // since it resolves the program through its own namespace.
-        std::vector<std::string> argv;
+        // linuxity --user <uid> <probe> <args...>  -- the guest needs an
+        // absolute path, since it resolves the program through its own
+        // namespace. And the native side's uid: a bare run is root, and root
+        // passes permission checks that stop the user the reference ran as,
+        // so both answers were right and still differed.
+        std::vector<std::string> argv{"--user", std::to_string(::getuid())};
         argv.emplace_back(probe);
         for (const std::string& a : args) argv.push_back(a);
         return host_.run(linuxity_, argv, deadline_ms);

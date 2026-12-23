@@ -2,7 +2,7 @@
 # scenario: syscalls2
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 fchmodat2 = 1 | fchmodat2 works, or is ENOSYS on a kernel without it
 fchmodat2 = 1 | fchmodat2 on a missing file is ENOENT (or ENOSYS)
 openat2 = 1 | openat2 opens a file
@@ -26,6 +26,8 @@ connect = 1 | connect to it from a second socket
 getpeername = 1 | the client's peer is the bound path
 sendmsg = 1 | sendmsg delivers 4 bytes
 sendmsg = 1 | the peer reads them
+sendto = 1 | sendto reaches a socket by its path
+sendto = 1 | and is what it reads
 syslog = -EPERM | the log has a size
 syslog = -EPERM | READ_ALL returns records
 connect = 1 | connect to a missing socket is refused

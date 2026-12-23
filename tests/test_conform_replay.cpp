@@ -52,7 +52,9 @@ public:
     [[nodiscard]] ProbeOutput run(std::string_view probe,
                                   std::span<const std::string> args,
                                   std::uint32_t deadline_ms) const {
-        std::vector<std::string> argv;
+        // The goldens were recorded by an ordinary user, whose permission
+        // errors root (a bare run's default) would not get.
+        std::vector<std::string> argv{"--user", "1000"};
         argv.emplace_back(probe);
         for (const std::string& a : args) argv.push_back(a);
         return host_.run(linuxity_, argv, deadline_ms);

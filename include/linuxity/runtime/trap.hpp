@@ -369,17 +369,19 @@ public:
                     // The two backends finish differently (see backend.hpp):
                     // ptrace resumes asynchronously and yields a Status, hvf
                     // completes the syscall and yields its value.
-                    make_host_parents(sr.host_path);
+                    if (sr.binds) make_host_parents(sr.host_path);
                     if constexpr (runtime::TranslatesSockets<T>) {
                         const int sock_fd = static_cast<int>(f.regs.arg[0]);
                         int sock_tid = -1;
                         if constexpr (requires { trap_.host_tid(); }) sock_tid = trap_.host_tid();
+                        if constexpr (requires { trap_.next_sockaddr(sr.len_at, sr.guest_path); })
+                            trap_.next_sockaddr(sr.len_at, sr.guest_path);
                         auto rr = [&] {
                             if constexpr (requires { trap_.rewrite_sockaddr(sr.path_addr, sr.host_path, 0, 0, nullptr); })
                                 return trap_.rewrite_sockaddr(
                                     sr.path_addr, sr.host_path, sr.len_arg, sr.new_len,
                                     [&locked, &sys, sock_tid, sock_fd, name = sr.guest_path, binds = sr.binds](std::int64_t ret) {
-                                        if (ret == 0)
+                                        if (ret == 0 && !name.empty())
                                             locked([&] { sys.note_socket_name(sock_tid, sock_fd, name, binds); });
                                     });
                             else
@@ -524,6 +526,7 @@ public:
                         const auto conv  = ar.convert;
                         const auto buf   = ar.buf;
                         const auto len   = ar.len;
+                        const auto cap   = ar.cap;
                         const std::string name = ar.name;
                         auto fr = trap_.rewrite_arg(
                             ar.arg, ar.to, [&](std::int64_t ret) {
@@ -533,7 +536,7 @@ public:
                                     case C::termios_to_termios2:
                                         widen_termios(buf); break;
                                     case C::unix_name:
-                                        put_unix_name(buf, len, name); break;
+                                        put_unix_name(buf, len, cap, name); break;
                                     case C::none: break;
                                 }
                             });
@@ -639,11 +642,8 @@ private:
     // getsockname/getpeername/accept filled a sockaddr_un with the host path
     // the kernel holds; put back the name the guest bound, within the
     // caller's buffer, and report the full length as the kernel does.
-    void put_unix_name(UAddr buf, UAddr len, const std::string& name) {
+    void put_unix_name(UAddr buf, UAddr len, std::uint32_t cap, const std::string& name) {
         std::array<std::byte, 4> lb{};
-        if (!trap_.copy_in(len, lb)) return;
-        std::uint32_t cap = 0;
-        std::memcpy(&cap, lb.data(), 4);
         std::array<std::byte, 110> sa{};
         const std::uint16_t fam = 1;   // AF_UNIX (the guest's ABI, not the host's headers)
         std::memcpy(sa.data(), &fam, 2);

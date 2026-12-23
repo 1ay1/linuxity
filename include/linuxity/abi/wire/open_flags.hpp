@@ -110,6 +110,13 @@ inline constexpr std::uint64_t kAccessMask = 03;
 static_assert(bits(OpenFlag::tmpfile) & bits(OpenFlag::directory),
               "O_TMPFILE contains O_DIRECTORY; directory checks must exclude it");
 
+// Which is why has_for can't ask for it: any plain O_DIRECTORY open shares a
+// bit. All of them have to be set.
+[[nodiscard]] constexpr bool is_tmpfile(Arch a, std::uint64_t flags) noexcept {
+    const std::uint64_t t = open_flag_for(a, OpenFlag::tmpfile);
+    return (flags & t) == t;
+}
+
 // The octal/hex equivalences that made the old triplication look harmless.
 static_assert(bits(OpenFlag::creat)     == 0x40);
 static_assert(bits(OpenFlag::excl)      == 0x80);

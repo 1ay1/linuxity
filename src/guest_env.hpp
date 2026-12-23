@@ -139,16 +139,33 @@ struct GuestEnv {
         }
         g.vars.emplace_back(kv);
     }
-    if (o.root.empty()) {
-        for (const auto& [k, v] : o.env) g.vars.push_back(k + "=" + v);
-        return g;
-    }
     auto set_env = [&g](std::string_view key, std::string_view val) {
         const std::string prefix = std::string{key} + "=";
         for (auto& kv : g.vars)
             if (kv.starts_with(prefix)) { kv = prefix + std::string{val}; return; }
         g.vars.emplace_back(prefix + std::string{val});
     };
+    if (o.root.empty()) {
+        // Without a rootfs the guest's / is the host's tree, so --user names
+        // a user in the host's /etc/passwd. It used to be dropped here, and
+        // `linuxity --user 1000 prog` silently ran prog as root.
+        if (o.user != "root") {
+            auto who = env::resolve_user({"/"}, o.user);
+            // a bare uid needs no entry (Android and macOS list no ordinary
+            // users there), like docker's --user
+            if (!who)
+                if (const auto id = env::detail::to_id(o.user))
+                    who = env::UserInfo{.name = o.user, .uid = *id, .gid = *id, .home = "/", .shell = "/bin/sh", .groups = {*id}};
+            if (!who) { g.error = "there's no user '" + o.user + "' in /etc/passwd"; return g; }
+            g.login = *who;
+            if (!o.shell.empty()) g.login.shell = o.shell;
+            set_env("USER", g.login.name);
+            set_env("LOGNAME", g.login.name);
+            set_env("HOME", g.login.home);
+        }
+        for (const auto& [k, v] : o.env) g.vars.push_back(k + "=" + v);
+        return g;
+    }
     if (!o.persist.empty()) g.layers.push_back(o.persist);
     g.layers.push_back(o.root);
 

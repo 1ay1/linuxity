@@ -283,6 +283,7 @@ private:
         bool deferred_exit_seen{false};
         int defer_left{0};
         bool entry_after{false};     // after the held exec, show this entry
+        Regs held{};                 // the registers at that entry
         bool attach_pending{false};
         bool interrupt_pending{false};
         bool auto_attach{false};     // a child auto-traced via TRACEFORK etc
@@ -406,6 +407,14 @@ private:
         if (tr.entry_after) {
             // parked at a syscall entry after the held exec
             tr.entry_after = false;
+            // To the tracer this was the exec stop, with no call in progress,
+            // so cancelling one (orig_rax = -1, which gdb writes along with
+            // the pc on `run`) means nothing. Here it cancelled the loader's
+            // own next call: "cannot close file descriptor: Error 38".
+            if (Regs now{}; Regs::fetch(w, now) && now.pc() == tr.held.pc() && now.nr() != tr.held.nr()) {
+                now.set_nr(tr.held.nr());
+                if (now.store(w)) (void)now.commit_nr(w);
+            }
             if (mode == kModeSyscall) {
                 (void)Regs::fetch(w, tr.entry);
                 tr.in_sys = true;
@@ -568,7 +577,7 @@ private:
         }
         const std::uint64_t want = event == PTRACE_EVENT_FORK ? kOptFork
                                  : event == PTRACE_EVENT_VFORK ? kOptVfork : kOptClone;
-        if (!(it->second.opts & want)) {
+        if (!(it->second.opts & want) || untraced_clone_.count(w)) {
             if (gt_held_new_.erase(child)) resume_run(child, 0);
             return;
         }
@@ -687,6 +696,7 @@ private:
             gt_queue(w, std::move(r));
         }
         tr.entry_after = true;   // then this entry, if they trace syscalls
+        (void)Regs::fetch(w, tr.held);
         gt_park(w);
         return true;
     }
@@ -746,6 +756,9 @@ private:
 
     // A traced task or a tracer exited.
     void gt_on_exit(::pid_t w, int status) {
+        forget_clone_tids(w);
+        untraced_clone_.erase(w);
+        sibling_clone_.erase(w);
         gt_first_seen_.erase(w);
         gt_held_new_.erase(w);
         if (auto it = gtr_.find(w); it != gtr_.end()) {

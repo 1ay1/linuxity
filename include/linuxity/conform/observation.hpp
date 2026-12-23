@@ -403,6 +403,7 @@ public:
         return c == abi::Sysno::ioctl || c == abi::Sysno::bind ||
                c == abi::Sysno::connect || c == abi::Sysno::getsockname ||
                c == abi::Sysno::getpeername || c == abi::Sysno::sendmsg ||
+               c == abi::Sysno::sendto ||
                c == abi::Sysno::link ||
                c == abi::Sysno::linkat || c == abi::Sysno::newfstatat ||
                c == abi::Sysno::mknod || c == abi::Sysno::mknodat ||

@@ -241,6 +241,26 @@ int main(void) {
                     "the peer reads them");
             if (a >= 0) LX_SYS1(SYS_close, a);
         }
+        // sendto names its peer by path in the call itself, so that path has
+        // to be translated too: it was looked up on the host instead
+        {
+            static unsigned char da[110];
+            memset(da, 0, sizeof da);
+            da[0] = 1;
+            memcpy(da + 2, SOK ".d", sizeof SOK ".d");
+            const long d = LX_SYS3(SYS_socket, 1, 2 /*SOCK_DGRAM*/, 0);
+            const long db = (d >= 0 && b == 0) ? LX_SYS3(SYS_bind, d, da, (long)sizeof da) : -1;
+            const long e = LX_SYS3(SYS_socket, 1, 2, 0);
+            const long n = (db == 0) ? LX_SYS6(SYS_sendto, e, "ping", 4, 0, da, (long)sizeof da) : -1;
+            lx_emit("sendto", LX_CHECK(db == 0, n == 4), "sendto reaches a socket by its path");
+            static char back[8];
+            const long rn = (n == 4) ? LX_SYS3(SYS_read, d, back, sizeof back) : -1;
+            lx_emit("sendto", LX_CHECK(n == 4, rn == 4 && memcmp(back, "ping", 4) == 0),
+                    "and is what it reads");
+            if (d >= 0) LX_SYS1(SYS_close, d);
+            if (e >= 0) LX_SYS1(SYS_close, e);
+            LX_SYS3(SYS_unlinkat, AT_FDCWD, SOK ".d", 0);
+        }
         if (c >= 0) LX_SYS1(SYS_close, c);
         if (s >= 0) LX_SYS1(SYS_close, s);
         LX_SYS3(SYS_unlinkat, AT_FDCWD, SOK, 0);

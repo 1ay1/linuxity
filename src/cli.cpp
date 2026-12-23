@@ -13,6 +13,7 @@
 #include "linuxity/env/catalog.hpp"
 #include "linuxity/env/config.hpp"
 #include "linuxity/env/control.hpp"
+#include "linuxity/env/packages.hpp"
 #include "linuxity/env/digest.hpp"
 #include "linuxity/env/json.hpp"
 #include "linuxity/env/json_read.hpp"
@@ -39,6 +40,7 @@
 #include <sys/event.h>
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -730,9 +732,9 @@ std::string value_text(const JValue& v) {
 
 // ---- users ---------------------------------------------------------------------------
 
-// Runs as root inside the instance. POSIX sh, so it works on bash, dash and
-// busybox images alike. Inputs come in the environment, never spliced into
-// the script text.
+// Runs as root inside the instance, behind env/packages.hpp's library. POSIX
+// sh, so it works on bash, dash and busybox images alike. Inputs come in the
+// environment, never spliced into the script text.
 constexpr const char* kAddUserScript = R"SH(
 set -e
 say() { printf 'linuxity: %s\n' "$*" >&2; }
@@ -766,19 +768,7 @@ fi
 if [ "$LX_SUDO" = 1 ]; then
   if ! command -v sudo >/dev/null 2>&1; then
     say "installing sudo"
-    if command -v pacman >/dev/null 2>&1; then
-      # a fresh image has no keyring and no package database yet
-      if [ ! -s /etc/pacman.d/gnupg/pubring.gpg ] && [ ! -s /etc/pacman.d/gnupg/pubring.kbx ]; then
-        pacman-key --init >/dev/null && pacman-key --populate >/dev/null
-      fi
-      pacman -S --noconfirm --needed sudo 2>/dev/null || pacman -Sy --noconfirm --needed sudo
-    elif command -v apk >/dev/null 2>&1; then apk add --no-cache sudo
-    elif command -v apt-get >/dev/null 2>&1; then
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get install -y sudo || { apt-get update && apt-get install -y sudo; }
-    elif command -v dnf >/dev/null 2>&1; then dnf install -y sudo
-    elif command -v zypper >/dev/null 2>&1; then zypper -n install sudo
-    fi
+    lx_pkg_install sudo || { say "sudo could not be installed"; exit 1; }
   fi
   command -v sudo >/dev/null 2>&1 || { say "sudo is not installed and could not be installed"; exit 1; }
 
@@ -888,7 +878,7 @@ int cmd_adduser(const Store& s, const std::string& name, int argc, char** argv) 
     // the files, never two writing the same upper
     Conn c;
     if (!ensure_up(name, c)) return fail("cannot start " + name);
-    const int rc = run_session(c, {"/bin/sh", "-c", kAddUserScript}, "root", "/",
+    const int rc = run_session(c, {"/bin/sh", "-c", with_package_lib(kAddUserScript)}, "root", "/",
                                {{"LX_USER", user}, {"LX_SHELL", shell}, {"LX_PASSWORD", password},
                                 {"LX_SUDO", sudo ? "1" : "0"}, {"PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}},
                                false);
@@ -1083,7 +1073,7 @@ int finish_env(const Store& s, const std::string& name, std::string_view setup,
     if (!setup.empty()) {
         say("setting up...");
         if (!ensure_up(name, c)) return fail("cannot start " + name);
-        if (run_session(c, {"/bin/sh", "-c", std::string{setup}}, "root", "/", {}, false) != 0)
+        if (run_session(c, {"/bin/sh", "-c", with_package_lib(setup)}, "root", "/", {}, false) != 0)
             say("note: the setup step failed; you may need to run it yourself");
     }
     std::string who = user;
