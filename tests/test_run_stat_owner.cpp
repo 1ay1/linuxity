@@ -7,17 +7,9 @@
 // Linux/x86-64, without gcc, or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // stat("/etc/marker"); exit(uid==0 && gid==0 ? 7 : 3). Uses newfstatat via
 // glibc's stat wrapper, exercising the redirect+scrub path end to end.

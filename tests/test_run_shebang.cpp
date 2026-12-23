@@ -10,18 +10,9 @@
 // Linux/x86-64 or without gcc/ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/devfs.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // The launcher (STATIC): execve's the #! script by its guest path, then the
 // script's interpreter's exit code becomes the launcher's (execve replaces
@@ -59,9 +50,7 @@ int main() {
 
     // Run the static launcher; it execve's the #! script, which path_exec
     // rewrites into the mysh(guest) -> hook(guest) chain.
-    auto r = lxtest::run_guest(tree, [](auto& k) {
-        k.files().mount_virtual("/dev", vfs::make_devfs());
-    });
+    auto r = lxtest::run_guest(tree, {.dev = lxtest::GuestSetup::Dev::plain});
     lxtest::remove_tree(tree);
 
     if (!r) { std::puts("run_shebang: skipped (ptrace unavailable)"); return 0; }

@@ -26,8 +26,6 @@
 #include <string>
 #include <sys/stat.h>
 
-using namespace lx;
-
 // The guest writes through syscalls that take a path but which glibc would
 // normally route elsewhere. If any lands on the host, we escaped.
 static const char* kSrc =

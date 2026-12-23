@@ -6,17 +6,9 @@
 // no VM). Skips gracefully off Linux/x86-64, without gcc, or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // Opens the guest's /etc/os-release and writes its contents to stdout, then
 // exits 5. Under the runtime, /etc/os-release must resolve inside the rootfs.

@@ -58,6 +58,7 @@
 // Worth revisiting if the answered set ever dominates; today it does not.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -150,11 +151,14 @@ inline constexpr int kTrappedX86_64[] = {
     //
     // The bootstrap hazard the note described is real: the child self-stops
     // before the tracer arms TRACESECCOMP. It now does that through
-    // rt_tgsigqueueinfo(297) -- untrapped, no handler, never needed -- so the
+    // rt_tgsigqueueinfo(297) with a mark in the unused half of its signal
+    // argument, which the filter lets by (kSelfStopMark, below) -- so the
     // whole kill family can be intercepted. See ptrace_trap.hpp start().
     200,                         // tkill                 (guest tid in)
     234,                         // tgkill                (guest tid in)
     434,                         // pidfd_open            (guest pid in)
+    424,                         // pidfd_send_signal     (/proc/<pid> as a pidfd; guest ids)
+    240, 241,                    // mq_open/mq_unlink     (owners and modes are the guest's)
     129,                         // rt_sigqueueinfo       (guest pid in, siginfo ids)
     55,                          // getsockopt            (SO_PEERCRED pid out)
     51, 52,                      // getsockname/getpeername (AF_UNIX names in guest spelling)
@@ -165,7 +169,10 @@ inline constexpr int kTrappedX86_64[] = {
     // pid in, translated at entry (see pid_arg_of in ptrace_trap.hpp):
     203, 144, 145, 142, 143, 148, // sched_setaffinity/setscheduler/getscheduler/setparam/getparam/rr_get_interval
     314, 315,                    // sched_setattr/getattr
+    149, 151, 152, 325,          // mlock/mlockall/munlockall/mlock2 (CAP_IPC_LOCK is the guest's)
     302, 310, 311, 312,          // prlimit64/process_vm_readv/writev/kcmp
+    256, 279, 274,               // migrate_pages/move_pages/get_robust_list
+    222, 283,                    // timer_create (SIGEV_THREAD_ID's tid)/timerfd_create (alarm clocks)
     251, 252,                    // ioprio_set/get
     298,                         // perf_event_open (pid in arg1)
     103,                         // syslog (the guest's own kernel log)
@@ -320,9 +327,13 @@ inline constexpr int kTrappedX86_64[] = {
     155,                         // pivot_root
     167, 168,                    // swapon/swapoff
     163,                         // acct
+    153,                         // vhangup
     179,                         // quotactl
     136,                         // ustat
 };
+
+// The upper half of the self-stop's signal argument; the kernel reads an int.
+inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
 
 // Install the seccomp trap filter in the CURRENT process (called in the child
 // after chroot, before TRACEME + execve). Returns true if the filter was
@@ -368,205 +379,175 @@ inline constexpr int kTrappedX86_64[] = {
         if (s >= 0) ::close(s);
         else emulate_genl = errno == EACCES || errno == EPERM;
     }
-    constexpr std::uint64_t kSendto = encode(kHostArch, abi::Sysno::sendto);
     constexpr std::uint32_t kNlFdLo = 1008, kNlFdHi = 1023;   // syscall.hpp's band
-    const std::size_t kSend = emulate_genl ? 8 : 6;           // statements in that check
-    const std::size_t nTrapped = trapped.size();
 
-    // Program layout (leaves LAST, so every match is a simple forward jump):
+    // The program, in order:
     //
-    //   idx 0 : A = arch
-    //   idx 1 : if (A == kArch) skip 1 else fall through   [JEQ jt=1,jf=0]
-    //   idx 2 : RET ERRNO(ENOSYS) (foreign personality, e.g. i386 int 0x80)
-    //   idx 3 : A = nr
-    //   idx 4 : if (A >= X32_BIT) -> ENOSYS leaf             [JGE]
-    //   idx 5 : if (A in [io_uring_setup, io_uring_register]) -> ENOSYS leaf
-    //   idx 6 :   (second half of the range check)
-    //   idx 7..7+n-1 : for each trapped nr: JEQ nr -> jump to TRACE leaf
-    //   idx 7+n     : RET ALLOW   (no match -> run natively)
-    //   idx 7+n+1   : RET TRACE   (matched -> notify the tracer)
-    //   idx 7+n+2   : RET ERRNO(ENOSYS)
+    //   gates    a foreign arch, x32 and io_uring -> ENOSYS
+    //   numbers  every trapped nr -> TRACE
+    //   by args  the calls trapped only with some arguments -> TRACE or ALLOW
+    //   leaves   ALLOW; TRACE (or ALLOW, for the in-guest handler); ENOSYS
     //
-    // SECURITY: the three ENOSYS gates close raw-path escapes. The audit arch
-    // for x32 is AUDIT_ARCH_X86_64, so an x32 call (nr | 0x40000000) would
-    // otherwise miss every JEQ and run open() etc. untranslated on the host;
-    // an i386 `int 0x80` has a different arch and used to be ALLOWed outright;
+    // SECURITY: the gates close raw-path escapes. The audit arch for x32 is
+    // AUDIT_ARCH_X86_64, so an x32 call (nr | 0x40000000) would otherwise miss
+    // every compare and run open() etc. untranslated on the host; an i386
+    // `int 0x80` has a different arch and used to be ALLOWed outright;
     // io_uring's IORING_OP_OPENAT/STATX/RENAMEAT/... take paths from a shared
     // ring the kernel reads asynchronously, which no tracer can rewrite.
     // liburing users and runtimes (Go, Node, Rust tokio-uring) all fall back
     // to plain syscalls on ENOSYS.
     //
-    // The x32 gate is emitted only where that personality exists, and the
-    // io_uring numbers are translated like every other number, so neither is
-    // an x86-64 literal leaking into an aarch64 filter.
-    //
-    // For the JEQ at position (7 + i), the TRACE leaf is at 7+n+1.
-    // Statements strictly after this JEQ and before TRACE are:
-    //   remaining JEQs (n-1-i) + the ALLOW leaf (1)  => jt = (n-1-i) + 1.
+    // SPEED: nothing up to a number's verdict may read an argument. The kernel
+    // (5.11+) works out once which numbers a filter always allows and skips
+    // the filter for them, but only if it can decide by number alone.
+    struct To { enum Leaf : std::uint8_t { skip, allow, trace, enosys } leaf{skip}; std::uint8_t n{0}; };
+    constexpr To next{}, allow{To::allow}, trace{To::trace}, enosys{To::enosys};
+    const auto over = [](std::uint8_t n) { return To{To::skip, n}; };   // past the next n statements
     std::vector<sock_filter> f;
-    f.reserve(nTrapped + 10);
+    struct Fix { std::size_t at; To yes, no; };
+    std::vector<Fix> fixes;
+    const auto load = [&](std::size_t off) {
+        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(off)));
+    };
+    const auto test = [&](std::uint16_t op, std::uint64_t k, To yes, To no) {
+        fixes.push_back({f.size(), yes, no});
+        f.push_back(BPF_JUMP(static_cast<std::uint16_t>(BPF_JMP | op | BPF_K), static_cast<std::uint32_t>(k), 0, 0));
+    };
+    const auto ret = [&](std::uint32_t v) { f.push_back(BPF_STMT(BPF_RET | BPF_K, v)); };
+    // the low word of argument i (little-endian), and the high one
+    const auto arg = [](std::size_t i) { return offsetof(seccomp_data, args) + i * 8; };
+    const auto arg_hi = [&](std::size_t i) { return arg(i) + 4; };
+    constexpr auto num = [](abi::Sysno sc) { return encode(kHostArch, sc); };
 
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                         offsetof(seccomp_data, arch)));       // 0
-    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kArch, 1, 0)); // 1
-    constexpr std::uint32_t kEnosys = SECCOMP_RET_ERRNO | 38u;  // ENOSYS
-    constexpr std::uint32_t kX32Bit = 0x40000000u;
+    load(offsetof(seccomp_data, arch));
+    test(BPF_JEQ, kArch, next, enosys);
+    load(offsetof(seccomp_data, nr));
+    if (has_x32_personality(kHostArch)) test(BPF_JGE, 0x40000000u, enosys, next);
     // io_uring_setup/enter/register are contiguous on both arches; take the
     // span from the numbering authority rather than hardcoding 425..427.
-    constexpr std::uint64_t kUringSetup =
-        encode(kHostArch, abi::Sysno::io_uring_setup);
-    constexpr std::uint64_t kUringRegister =
-        encode(kHostArch, abi::Sysno::io_uring_register);
-    f.push_back(BPF_STMT(BPF_RET | BPF_K, kEnosys));            // 2 (foreign arch)
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
-                         offsetof(seccomp_data, nr)));          // 3
+    if (constexpr std::uint64_t lo = num(abi::Sysno::io_uring_setup), hi = num(abi::Sysno::io_uring_register);
+        lo != kNoSysno && hi != kNoSysno) {
+        test(BPF_JGE, lo, next, over(1));
+        test(BPF_JGT, hi, next, enosys);
+    }
 
-    // The gates between `A = nr` and the first JEQ. Emitting them
-    // conditionally would shift every later index, so count them first and
-    // let the jump arithmetic read the count.
-    const bool emit_x32 = has_x32_personality(kHostArch);
-    const bool emit_uring =
-        kUringSetup != kNoSysno && kUringRegister != kNoSysno;
-    const std::size_t nGates =
-        (emit_x32 ? 1u : 0u) + (emit_uring ? 2u : 0u);
-    // the in-guest handler's own calls carry a 128-bit key in args 4 and 5
-    // (inguest_table.hpp); they skip straight to ALLOW. 10 statements:
-    // 4 loads+compares, the jump to ALLOW, reload nr. Only a few read-only
-    // calls ever carry it, but checking the key alone is enough: nothing
-    // else guesses 128 random bits.
-    const auto& fpk = inguest::key();
-    std::size_t kKey = fpk.armed ? 10u : 0u;
-    // BPF jumps are 8 bits; past that, run without the key (the in-guest handler
-    // then sees its calls trapped and falls back)
-    if (kKey && nGates + nTrapped + 30 > 255) kKey = 0;
-    const std::size_t firstJeq = 4 + kKey + nGates;
-
-    // Jump distance to the ENOSYS leaf, which sits after the n JEQs, the
-    // pread64 check and the ALLOW and TRACE leaves.
-    //
-    // pread64 is trapped only at offset 0: that is how a monitor rereads a
-    // kept-open /proc file, which linuxity must regenerate. Every other
-    // pread (databases, linkers) stays native.
-    // UNTRAPPED(pread64,17): trapped below by argument, offset 0 only
-    constexpr std::uint64_t kPread = encode(kHostArch, abi::Sysno::pread64);
-    constexpr std::size_t kPre = 5;   // statements in the pread64 check
-    // UNTRAPPED(fcntl,72): trapped below by argument. Only F_DUPFD and
-    // F_DUPFD_CLOEXEC (the new fd inherits the old one's path) and F_GETLK
-    // (l_pid is a host pid) need linuxity; F_GETFD/F_SETFD/F_GETFL and the
-    // rest are what `find` and every libc make thousands of, and they run
-    // natively now.
-    constexpr std::uint64_t kFcntl = encode(kHostArch, abi::Sysno::fcntl);
-    constexpr std::size_t kFc = 6;    // statements in the fcntl check
-    // UNTRAPPED(recvfrom,45): trapped below by argument, only with the DNS
-    // forwarder running (Android) and only with a source address wanted:
-    // a reply from it must read back as port 53 (see dns_proxy.hpp).
-    constexpr std::uint64_t kRecvfrom = encode(kHostArch, abi::Sysno::recvfrom);
-    const bool trap_recvfrom = kernel::dns_proxy_port() != 0;
-    const std::size_t kRf = trap_recvfrom ? 6 : 0;   // statements in that check
-    const auto to_enosys = [&](std::size_t idx) {
-        return static_cast<std::uint8_t>((firstJeq + nTrapped + kSend + kFc + kRf + kPre + 2) - idx - 1);
-    };
-    if (kKey) {
-        // idx 4..13. ALLOW sits at firstJeq + nTrapped + kSend + kFc + kRf + kPre.
-        const auto to_allow = [&](std::size_t idx) {
-            return static_cast<std::uint8_t>((firstJeq + nTrapped + kSend + kFc + kRf + kPre) - idx - 1);
-        };
-        constexpr std::uint32_t kA4 = offsetof(seccomp_data, args) + 4 * 8;
-        constexpr std::uint32_t kA5 = offsetof(seccomp_data, args) + 5 * 8;
-        const auto lo = [](std::uint64_t v) { return static_cast<std::uint32_t>(v); };
-        const auto hi = [](std::uint64_t v) { return static_cast<std::uint32_t>(v >> 32); };
-        // each miss jumps to the reload at idx 13
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kA4));                     // 4
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, lo(fpk.k[0]), 0, 7));      // 5
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kA4 + 4));                 // 6
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, hi(fpk.k[0]), 0, 5));      // 7
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kA5));                     // 8
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, lo(fpk.k[1]), 0, 3));      // 9
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kA5 + 4));                 // 10
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, hi(fpk.k[1]), 0, 1));      // 11
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JA, to_allow(f.size()), 0, 0));         // 12
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr))); // 13
-    }
-    if (emit_x32) {
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, kX32Bit,
-                             to_enosys(f.size()), 0));
-    }
-    if (emit_uring) {
-        // nr >= setup ? (fall through to the upper bound) : (skip it)
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K,
-                             static_cast<std::uint32_t>(kUringSetup), 0, 1));
-        // nr > register ? (continue to the JEQs) : ENOSYS
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K,
-                             static_cast<std::uint32_t>(kUringRegister), 0,
-                             to_enosys(f.size())));
-    }
-    for (std::size_t i = 0; i < nTrapped; ++i) {
-        std::uint8_t jt = static_cast<std::uint8_t>((nTrapped - 1 - i) + kSend + kFc + kRf + kPre + 1);
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                             trapped[i], jt, 0));                // firstJeq + i
-    }
-    // nr == sendto: TRACE if it has a destination address (args[4] != 0) or,
-    // where nl80211 is emulated, its fd is in that band; else ALLOW. A miss
-    // on nr falls through to the pread check with A still holding nr. Jumps
-    // are relative: from s_k the TRACE leaf is (kSend + 6 - k - 1) away and
-    // ALLOW one less.
-    {
-        constexpr std::uint32_t kArg0 = offsetof(seccomp_data, args);
-        constexpr std::uint32_t kArg4 = offsetof(seccomp_data, args) + 4 * 8;
-        const auto to_trace = [&](std::size_t k) { return static_cast<std::uint8_t>(kSend + kFc + kRf + 6 - k - 1); };
-        const auto to_allow = [&](std::size_t k) { return static_cast<std::uint8_t>(kSend + kFc + kRf + 5 - k - 1); };
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                             static_cast<std::uint32_t>(kSendto), 0,
-                             static_cast<std::uint8_t>(kSend - 1)));              // s0 -> pread check
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg4));                  // s1
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, to_trace(2)));     // s2
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg4 + 4));              // s3
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, to_trace(4)));     // s4
-        if (emulate_genl) {
-            f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg0));              // s5
-            f.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, kNlFdLo, 0, to_allow(6)));            // s6
-            f.push_back(BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, kNlFdHi, to_allow(7), to_trace(7)));  // s7
-        } else {
-            f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));           // s5
+    std::ranges::sort(trapped);
+    trapped.erase(std::ranges::unique(trapped).begin(), trapped.end());
+    for (std::size_t i = 0, j = 0; i < trapped.size(); i = j) {
+        for (j = i + 1; j < trapped.size() && trapped[j] == trapped[j - 1] + 1;) ++j;
+        if (j - i < 3) {
+            for (std::size_t k = i; k < j; ++k) test(BPF_JEQ, trapped[k], trace, next);
+        } else {   // a run of numbers
+            test(BPF_JGE, trapped[i], next, over(1));
+            test(BPF_JGT, trapped[j - 1], next, trace);
         }
     }
-    // nr == fcntl: TRACE for F_DUPFD(0), F_GETLK(5), F_DUPFD_CLOEXEC(1030),
-    // else ALLOW. A miss on nr falls through to the pread check.
-    {
-        constexpr std::uint32_t kArg1 = offsetof(seccomp_data, args) + 1 * 8;
-        const auto to_trace = [&](std::size_t k) { return static_cast<std::uint8_t>((kFc - 1 - k) + kRf + kPre + 1); };
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(kFcntl), 0,
-                             static_cast<std::uint8_t>(kFc - 1)));                 // f0 -> pread check
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg1));                   // f1 (cmd is an int)
-        constexpr auto cmd = [](abi::wire::Fcntl c) { return static_cast<std::uint32_t>(abi::wire::bits(c)); };
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::dupfd), to_trace(2), 0));         // f2
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::getlk), to_trace(3), 0));         // f3
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, cmd(abi::wire::Fcntl::dupfd_cloexec), to_trace(4), 0)); // f4
-        f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));                // f5
+
+    // sendto: with a destination address (args[4] != 0) or, where nl80211 is
+    // emulated, with an fd in that band.
+    test(BPF_JEQ, num(abi::Sysno::sendto), next, over(emulate_genl ? 7 : 5));
+    load(arg(4));
+    test(BPF_JEQ, 0, next, trace);
+    load(arg_hi(4));
+    test(BPF_JEQ, 0, next, trace);
+    if (emulate_genl) {
+        load(arg(0));
+        test(BPF_JGE, kNlFdLo, next, allow);
+        test(BPF_JGT, kNlFdHi, allow, trace);
+    } else {
+        ret(SECCOMP_RET_ALLOW);
     }
-    // nr == recvfrom (forwarder running): TRACE if src_addr (args[4]) != 0.
-    if (trap_recvfrom) {
-        constexpr std::uint32_t kArg4 = offsetof(seccomp_data, args) + 4 * 8;
-        const auto to_trace = [&](std::size_t k) { return static_cast<std::uint8_t>((kRf - 1 - k) + kPre + 1); };
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(kRecvfrom), 0,
-                             static_cast<std::uint8_t>(kRf - 1)));                 // r0 -> pread check
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg4));                   // r1
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, to_trace(2)));      // r2
-        f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg4 + 4));               // r3
-        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, to_trace(4)));      // r4
-        f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));                // r5
+    // UNTRAPPED(futex,202): trapped here by argument, only the PI operations
+    // (6-8 and 11-13), whose word has a guest tid in it.
+    test(BPF_JEQ, num(abi::Sysno::futex), next, over(6));
+    load(arg(1));
+    f.push_back(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x7f));
+    test(BPF_JGE, 6, next, allow);
+    test(BPF_JGT, 13, allow, next);
+    test(BPF_JEQ, 9 /*WAIT_BITSET*/, allow, next);
+    test(BPF_JEQ, 10 /*WAKE_BITSET*/, allow, trace);
+    // UNTRAPPED(clock_gettime,228): trapped here by argument, only for a
+    // process's or thread's CPU clock: its id has the pid in it, and is
+    // negative.
+    test(BPF_JEQ, num(abi::Sysno::clock_gettime), next, over(2));
+    load(arg(0));
+    test(BPF_JSET, 0x80000000u, trace, allow);
+    // UNTRAPPED(rt_tgsigqueueinfo,297): trapped here by argument, all but
+    // linuxity's own self-stop (guest pid and tid in: pthread_sigqueue).
+    test(BPF_JEQ, num(abi::Sysno::rt_tgsigqueueinfo), next, over(2));
+    load(arg_hi(2));
+    test(BPF_JEQ, kSelfStopMark, allow, trace);
+    // UNTRAPPED(fcntl,72): trapped here by argument. Only F_DUPFD and
+    // F_DUPFD_CLOEXEC (the new fd inherits the old one's path), F_GETLK
+    // (l_pid is a host pid) and F_SETOWN/F_GETOWN[_EX] (as is the owner)
+    // need linuxity; F_GETFD/F_SETFD/F_GETFL and the rest are what `find`
+    // and every libc make thousands of, and they run natively.
+    test(BPF_JEQ, num(abi::Sysno::fcntl), next, over(9));
+    load(arg(1));   // cmd is an int
+    for (const auto c : {abi::wire::Fcntl::dupfd, abi::wire::Fcntl::getlk, abi::wire::Fcntl::dupfd_cloexec})
+        test(BPF_JEQ, abi::wire::bits(c), trace, next);
+    for (const std::uint32_t own : {8u, 9u, 15u, 16u})   // F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX
+        test(BPF_JEQ, own, trace, next);
+    ret(SECCOMP_RET_ALLOW);
+    // UNTRAPPED(recvfrom,45): trapped here by argument, only with the DNS
+    // forwarder running (Android) and only with a source address wanted:
+    // a reply from it must read back as port 53 (see dns_proxy.hpp).
+    if (kernel::dns_proxy_port() != 0) {
+        test(BPF_JEQ, num(abi::Sysno::recvfrom), next, over(5));
+        load(arg(4));
+        test(BPF_JEQ, 0, next, trace);
+        load(arg_hi(4));
+        test(BPF_JEQ, 0, next, trace);
+        ret(SECCOMP_RET_ALLOW);
     }
-    // nr == pread64 && args[3] == 0 -> TRACE, else ALLOW (little-endian words)
-    constexpr std::uint32_t kArg3 = offsetof(seccomp_data, args) + 3 * 8;
-    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                         static_cast<std::uint32_t>(kPread), 0, 4));
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg3));
-    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2));
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArg3 + 4));
-    f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
-    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));  // 7 + n + kPre
-    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE));  // + 1
-    f.push_back(BPF_STMT(BPF_RET | BPF_K, kEnosys));            // + 2
+    // UNTRAPPED(pread64,17): trapped here by argument, offset 0 only: that is
+    // how a monitor rereads a kept-open /proc file, which linuxity must
+    // regenerate. Every other pread (databases, linkers) stays native.
+    test(BPF_JEQ, num(abi::Sysno::pread64), next, allow);
+    load(arg(3));
+    test(BPF_JEQ, 0, next, allow);
+    load(arg_hi(3));
+    test(BPF_JEQ, 0, trace, allow);
+
+    const std::size_t at_allow = f.size();
+    ret(SECCOMP_RET_ALLOW);
+    // The in-guest handler's own calls carry a 128-bit key in args 4 and 5
+    // (inguest_table.hpp) and run. Only a few read-only calls ever carry it,
+    // but checking the key alone is enough: nothing else guesses 128 random
+    // bits.
+    const std::size_t at_trace = f.size();
+    if (const auto& key = inguest::key(); key.armed) {
+        const auto lo = [](std::uint64_t v) { return static_cast<std::uint32_t>(v); };
+        load(arg(4));
+        test(BPF_JEQ, lo(key.k[0]), next, over(7));
+        load(arg_hi(4));
+        test(BPF_JEQ, lo(key.k[0] >> 32), next, over(5));
+        load(arg(5));
+        test(BPF_JEQ, lo(key.k[1]), next, over(3));
+        load(arg_hi(5));
+        test(BPF_JEQ, lo(key.k[1] >> 32), next, over(1));
+        ret(SECCOMP_RET_ALLOW);
+    }
+    ret(SECCOMP_RET_TRACE);
+    const std::size_t at_enosys = f.size();
+    ret(SECCOMP_RET_ERRNO | 38u);
+
+    for (const Fix& x : fixes) {
+        const auto dist = [&](To t) -> std::size_t {
+            switch (t.leaf) {
+                case To::allow:  return at_allow - x.at - 1;
+                case To::trace:  return at_trace - x.at - 1;
+                case To::enosys: return at_enosys - x.at - 1;
+                case To::skip:   break;
+            }
+            return t.n;
+        };
+        // a jump is 8 bits; past that, stop at every call instead
+        const std::size_t yes = dist(x.yes), no = dist(x.no);
+        if (yes > 255 || no > 255) return false;
+        f[x.at].jt = static_cast<std::uint8_t>(yes);
+        f[x.at].jf = static_cast<std::uint8_t>(no);
+    }
 
     sock_fprog prog{
         static_cast<unsigned short>(f.size()),

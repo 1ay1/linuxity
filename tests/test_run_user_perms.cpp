@@ -28,8 +28,6 @@
 
 #include <cstdio>
 
-using namespace lx;
-
 static const char* kSrc =
     "#define _GNU_SOURCE\n"
     "#include <errno.h>\n"

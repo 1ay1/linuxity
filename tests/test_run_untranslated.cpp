@@ -12,23 +12,16 @@
 //                          namespace instead of opening the host's /etc.
 //   * inotify_add_watch("/etc/marker") -> succeeds against the ROOTFS inode
 //                          (path translated to the overlay, not the host).
-//   * name_to_handle_at    -> ENOTSUP (refused; would leak host inode identity).
-//   * mount(...)           -> accepted as a satisfied no-op (returns 0).
+//   * name_to_handle_at    -> a handle of linuxity's own (no host inode in it)
+//                          that opens the ROOTFS file.
+//   * mount(...)           -> a proc over /proc works like any other.
 //
 // Skips gracefully off Linux/x86-64, without gcc/static glibc, or w/o ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // The guest program. Each check that fails returns a distinct exit code so a
 // failure pinpoints WHICH syscall regressed; success returns 7.
@@ -70,16 +63,20 @@ static const char* kSrc =
     "    int wd = inotify_add_watch(ifd, \"/etc/marker\", IN_MODIFY);\n"
     "    if (wd < 0) return 9;\n"
     "  }\n"
-    "  /* name_to_handle_at must be refused (ENOTSUP), not leak a host handle. */\n"
+    "  /* name_to_handle_at must not leak a host handle, and its own opens. */\n"
     "  {\n"
     "    struct { struct file_handle h; char buf[128]; } fh;\n"
     "    fh.h.handle_bytes = 128; int mnt;\n"
     "    long rc = syscall(SYS_name_to_handle_at, AT_FDCWD, \"/etc/marker\",\n"
     "                      &fh.h, &mnt, 0);\n"
-    "    if (rc == 0) return 10;              /* should NOT succeed */\n"
-    "    if (errno != EOPNOTSUPP) return 11;  /* must be ENOTSUP */\n"
+    "    if (rc != 0 || fh.h.handle_bytes != 8 || fh.h.handle_type != 0x6c78) return 10;\n"
+    "    char a[64] = {0}, b[64] = {0};\n"
+    "    int hf = syscall(SYS_open_by_handle_at, AT_FDCWD, &fh.h, O_RDONLY);\n"
+    "    int nf = open(\"/etc/marker\", O_RDONLY);\n"
+    "    if (hf < 0 || nf < 0 || read(hf, a, 63) <= 0 || read(nf, b, 63) <= 0) return 11;\n"
+    "    for (int i = 0; i < 64; ++i) if (a[i] != b[i]) return 11;\n"
     "  }\n"
-    "  /* mount must be accepted as a satisfied no-op (returns 0). */\n"
+    "  /* mount(proc) is accepted. */\n"
     "  if (mount(\"none\", \"/proc\", \"proc\", 0, 0) != 0) return 12;\n"
     "  return 7;\n}\n";
 
@@ -106,16 +103,16 @@ int main() {
         case 7:
             std::puts("run_untranslated: statfs(/proc)=tmpfs, statfs(/etc) ok, "
                       "openat2 read the ROOTFS, inotify path-translated, "
-                      "name_to_handle_at refused, mount no-op'd, exit=7");
+                      "name_to_handle_at gave a handle of ours, proc mounted, exit=7");
             return 0;
         case 3: std::puts("run_untranslated: FAIL statfs(/proc) leaked host fs magic"); return 1;
         case 4: std::puts("run_untranslated: FAIL statfs(/etc) did not redirect"); return 1;
         case 5: std::puts("run_untranslated: FAIL openat2 could not open rootfs marker"); return 1;
         case 8: std::puts("run_untranslated: FAIL openat2 read the HOST /etc, not the rootfs"); return 1;
         case 9: std::puts("run_untranslated: FAIL inotify_add_watch did not translate the path"); return 1;
-        case 10: std::puts("run_untranslated: FAIL name_to_handle_at succeeded (host leak)"); return 1;
-        case 11: std::puts("run_untranslated: FAIL name_to_handle_at wrong errno (not ENOTSUP)"); return 1;
-        case 12: std::puts("run_untranslated: FAIL mount not accepted as no-op"); return 1;
+        case 10: std::puts("run_untranslated: FAIL name_to_handle_at gave no handle of ours (host leak?)"); return 1;
+        case 11: std::puts("run_untranslated: FAIL open_by_handle_at did not open the rootfs file"); return 1;
+        case 12: std::puts("run_untranslated: FAIL mount(proc) refused"); return 1;
         default:
             std::printf("run_untranslated: FAIL exit=%d (expected 7)\n", *r);
             return 1;

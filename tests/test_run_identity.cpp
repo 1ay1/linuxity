@@ -16,17 +16,9 @@
 // Exit 0 iff all hold. Skips off Linux/x86-64, without static gcc, or ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#define _GNU_SOURCE\n"
@@ -59,12 +51,7 @@ int main() {
     if (!lxtest::compile_guest("run_identity", tree, kProbe)) return 0;
 
     // Seed pid 1's ProcInfo so /proc/self/cmdline has something to report.
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

@@ -18,17 +18,9 @@
 // itself" — they MUST be equal and MUST be small. Exit 0 iff all hold.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#include <unistd.h>\n#include <sys/wait.h>\n#include <stdlib.h>\n"
@@ -82,12 +74,7 @@ int main() {
                                         "/bin/pidprobe");
     if (!lxtest::compile_guest("run_pid_namespace", tree, kProbe)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

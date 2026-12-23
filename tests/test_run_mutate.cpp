@@ -9,18 +9,10 @@
 // or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <sys/stat.h>
-
-using namespace lx;
 
 // The guest exercises the mutating-path family with libc wrappers and returns
 // 42 iff every step succeeds. /base exists only in the read-only LOWER rootfs;

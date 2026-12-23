@@ -8,17 +8,9 @@
 // Skips gracefully off Linux/x86-64, without gcc, or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 static const char* kReader =
     "#include <fcntl.h>\n#include <unistd.h>\n"
@@ -40,12 +32,7 @@ static std::string run(lxtest::GuestTree tree, const std::string& prog) {
     tree.exec = prog;
     std::fflush(stdout);
     std::freopen("/tmp/lx_mp_out.txt", "w", stdout);
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = prog;
-        k.procs().upsert(init);
-    });
+    auto r = lxtest::run_guest(tree, {.init_cmdline = prog});
     std::fflush(stdout);
     std::freopen("/dev/tty", "w", stdout);
     if (!r) return "<skip>";

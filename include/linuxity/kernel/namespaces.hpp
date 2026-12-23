@@ -97,6 +97,12 @@ public:
         return resolve(s, k) == initial(k);
     }
     [[nodiscard]] std::uint64_t fresh() { return next_++; }
+    // The user namespace each of the others was made in (NS_GET_USERNS).
+    void set_owner(std::uint64_t id, std::uint64_t user) { owner_[id] = user; }
+    [[nodiscard]] std::uint64_t owner(std::uint64_t id) const {
+        const auto it = owner_.find(id);
+        return it == owner_.end() ? 0 : it->second;
+    }
 
     // -- UTS: hostname and domainname per namespace --------------------------
     void set_initial_hostname(std::string h) { uts_[0] = {std::move(h), "(none)"}; }
@@ -111,11 +117,15 @@ public:
     // -- user namespaces -----------------------------------------------------
     struct UserNs {
         std::uint64_t parent{0};
+        std::uint32_t owner{0};   // its creator's euid, in the initial namespace
         std::vector<IdExtent> uid_map, gid_map;
         bool uid_set{false}, gid_set{false};
         bool setgroups_allowed{true};
     };
-    void new_user_ns(std::uint64_t id, std::uint64_t parent) { users_[id].parent = parent; }
+    void new_user_ns(std::uint64_t id, std::uint64_t parent, std::uint32_t owner = 0) {
+        users_[id].parent = parent;
+        users_[id].owner = owner;
+    }
     [[nodiscard]] UserNs* user_ns(std::uint64_t id) {
         auto it = users_.find(id);
         return it == users_.end() ? nullptr : &it->second;
@@ -179,6 +189,7 @@ private:
     std::uint64_t next_{0};
     std::map<std::uint64_t, std::pair<std::string, std::string>> uts_{{0, {"linuxity", "(none)"}}};
     std::map<std::uint64_t, UserNs> users_;
+    std::map<std::uint64_t, std::uint64_t> owner_;
 };
 
 }  // namespace lx::kernel

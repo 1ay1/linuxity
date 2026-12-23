@@ -35,8 +35,6 @@
 
 #include <cstdio>
 
-using namespace lx;
-
 static const char* kSrc =
     "#include <stdio.h>\n"
     "#include <string.h>\n"

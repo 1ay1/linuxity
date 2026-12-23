@@ -22,8 +22,6 @@
 
 #include <cstdio>
 
-using namespace lx;
-
 static const char* kSrc =
     "#include <dirent.h>\n"
     "#include <fcntl.h>\n"

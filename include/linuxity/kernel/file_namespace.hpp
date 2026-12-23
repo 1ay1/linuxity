@@ -292,12 +292,17 @@ public:
                 (p.size() == from.size() || p[from.size()] == '/'))
                 p = to + p.substr(from.size());
         };
-        for (auto& [pid, c] : cwds_) fix(c);
+        for (auto& [pid, c] : cwds_)
+            if (under(c, from)) { fix(c); ++cwd_moves_; }
+        for (auto& [pid, c] : roots_) fix(c);
+        fix(cur_root_);
         fix(last_cwd_);
         for (auto& [pid, t] : fd_tables_)
             for (auto& [fd, p] : t.paths) fix(p);
         for (auto& [fd, p] : inherited_fds_.paths) fix(p);
     }
+    // Counts the cwds a rename changed (the in-guest handler has copies).
+    [[nodiscard]] std::uint64_t cwd_moves() const noexcept { return cwd_moves_; }
 
     // How AF_UNIX sockets are named on this host. Filesystem everywhere POSIX
     // lets us create a socket node; abstract where it does not (Android's
@@ -329,6 +334,7 @@ public:
     void rekey_pid(std::int32_t from, std::int32_t to) {
         if (from == to) return;
         if (auto n = cwds_.extract(from)) { n.key() = to; cwds_.insert(std::move(n)); }
+        if (auto n = roots_.extract(from)) { n.key() = to; roots_.insert(std::move(n)); }
         if (auto n = fd_tables_.extract(from)) { n.key() = to; fd_tables_.insert(std::move(n)); }
         if (cur_pid_ == from) cur_pid_ = to;
         if (seeded_pid_ == from) seeded_pid_ = to;
@@ -337,6 +343,65 @@ public:
     // needs it to answer per-process questions (/dev/tty is "MY controlling
     // terminal"), and the producer signature carries only the path.
     [[nodiscard]] std::int32_t current_pid() const noexcept { return cur_pid_; }
+
+    // -- chroot(2) ----------------------------------------------------------
+    // Each process's root directory. Everything in here (cwds, fd paths,
+    // whiteouts, the mounts) names a file by its path from the TREE's root,
+    // chroot or not; a process's own root matters where a path comes in
+    // from it (absolutize), where a symlink's absolute target starts over
+    // (rooted), where ".." stops, and where a path goes back out to it
+    // (as_seen). Empty = never chrooted, as nearly everything is.
+    [[nodiscard]] const std::string& root() const noexcept { return cur_root_; }
+    [[nodiscard]] std::string root_of(std::int32_t pid) const {
+        auto it = roots_.find(pid);
+        return it == roots_.end() ? std::string{} : it->second;
+    }
+    void set_root(const std::string& abs) {
+        std::string r = canonical(abs);
+        if (r == "/") r.clear();
+        if (r.empty()) roots_.erase(cur_pid_);
+        else roots_[cur_pid_] = r;
+        cur_root_ = std::move(r);
+        ++layout_version_;
+    }
+    [[nodiscard]] bool any_chroot() const noexcept { return !roots_.empty(); }
+    // An absolute path as the current process means it, from the tree's root.
+    [[nodiscard]] std::string rooted(std::string_view p) const {
+        if (cur_root_.empty()) return normalize(p);
+        const std::string n = normalize(p);
+        return n == "/" ? cur_root_ : cur_root_ + n;
+    }
+    // normalize(), with ".." stopping at the current process's root.
+    [[nodiscard]] std::string normalize_in_root(std::string_view p) const {
+        if (cur_root_.empty() || p.find("..") == std::string_view::npos) return normalize(p);
+        return walk_dots(p, [](std::string&) {});
+    }
+    // A tree path as the current process sees it. nullopt: outside its root.
+    [[nodiscard]] std::optional<std::string> as_seen(std::string_view abs) const {
+        if (cur_root_.empty()) return std::string{abs};
+        const std::string in = into_root(abs);
+        if (!under(in, cur_root_)) return std::nullopt;
+        return in.size() == cur_root_.size() ? std::string{"/"} : in.substr(cur_root_.size());
+    }
+    // /proc, /dev and /sys mounted inside a chroot are the same files as the
+    // tree's own, and the dispatcher knows those by the tree's names: this is
+    // /jail/proc/self -> /proc/self, and into_root is the way back.
+    [[nodiscard]] std::string out_of_root(std::string abs) const {
+        if (cur_root_.empty()) return abs;
+        const Mount* m = deepest(abs);
+        return m && m->producer && !m->origin.empty() ? producer_path(*m, abs) : abs;
+    }
+    [[nodiscard]] std::string into_root(std::string_view abs) const {
+        if (cur_root_.empty() || under(abs, cur_root_)) return std::string{abs};
+        const Mount* best = nullptr;
+        for (const Mount& m : mounts_)
+            if (visible(m) && m.producer && !m.origin.empty() && under(m.prefix, cur_root_) &&
+                under(abs, m.origin) && (!best || m.origin.size() > best->origin.size()))
+                best = &m;
+        if (!best) return std::string{abs};
+        return join_guest(best->prefix, best->origin == "/" ? abs : abs.substr(best->origin.size()));
+    }
+
     // Select the active pid AND, if this pid has no cwd record yet, seed it
     // from its parent's cwd (a freshly forked child inherits the parent's
     // directory). Called by the dispatcher with (pid, ppid) it already knows,
@@ -374,6 +439,12 @@ public:
             // anything of its own.
             const std::int32_t from = (it != cwds_.end()) ? ppid : last_pid_;
             if (have_inherited_fds_) {
+                if (!inherited_root_.empty()) roots_[pid] = std::move(inherited_root_);
+                inherited_root_.clear();
+            } else if (!roots_.empty()) {
+                if (auto rt = roots_.find(from); rt != roots_.end()) roots_[pid] = std::string{rt->second};
+            }
+            if (have_inherited_fds_) {
                 // Fresh-process fork (darwin): the parent's fds arrived via
                 // import_process_state before we knew this pid.
                 fd_tables_[pid] = std::move(inherited_fds_);
@@ -385,6 +456,7 @@ public:
         }
         seeded_pid_ = pid;
         last_pid_ = pid;
+        if (!roots_.empty() || !cur_root_.empty()) cur_root_ = root_of(pid);
         // Remember this task's cwd as the fallback for the next task whose
         // parent we have not learned yet.
         if (const auto& c = cwds_[pid]; !c.empty()) last_cwd_ = c;
@@ -395,6 +467,10 @@ public:
     void inherit_cwd(std::int32_t child, std::int32_t parent) {
         auto it = cwds_.find(parent);
         cwds_[child] = (it != cwds_.end()) ? it->second : std::string{"/"};
+        if (!roots_.empty()) {
+            if (auto rt = roots_.find(parent); rt != roots_.end()) roots_[child] = std::string{rt->second};
+            else roots_.erase(child);
+        }
         // a child that already ran has its own (copied at its first call)
         if (!fd_tables_.count(child))
             if (auto fp = fd_tables_.find(parent); fp != fd_tables_.end())
@@ -406,6 +482,7 @@ public:
     // re-seed from ITS parent rather than skip straight past the check.
     void forget_pid(std::int32_t pid) {
         cwds_.erase(pid);
+        roots_.erase(pid);
         fd_tables_.erase(pid);
         if (pid == seeded_pid_) seeded_pid_ = 0;
     }
@@ -424,8 +501,9 @@ public:
         // `normalize` takes a string_view -- the old `std::string{path}` here
         // allocated a throwaway copy of every absolute path the guest ever
         // passed, which is most of them.
-        if (!path.empty() && path.front() == '/') return resolve_dotdot(path);
-        std::string base = dir_path.empty() ? std::string{cwd()} : std::string{dir_path};
+        if (!path.empty() && path.front() == '/')
+            return cur_root_.empty() ? resolve_dotdot(path) : resolve_dotdot(cur_root_ + std::string{path});
+        std::string base = into_root(dir_path.empty() ? cwd() : dir_path);
         if (base.empty()) base = "/";
         if (base.back() != '/') base += '/';
         base += path;
@@ -437,6 +515,14 @@ public:
     // symlink is the same either way, so only those are checked.
     [[nodiscard]] std::string resolve_dotdot(std::string_view p, int depth = 0) const {
         if (p.find("..") == std::string_view::npos) return normalize(p);
+        return walk_dots(p, [&](std::string& cur) {
+            const std::string phys = physical_if_symlink(cur, depth);
+            if (!phys.empty()) cur = phys == "/" ? std::string{} : phys;
+        });
+    }
+    // Walk `p` from the tree's root. `at_up(cur)` runs before each ".." pops.
+    template <class F>
+    [[nodiscard]] std::string walk_dots(std::string_view p, F&& at_up) const {
         std::string cur;   // "" means "/"
         std::size_t i = 0;
         while (i < p.size()) {
@@ -449,8 +535,8 @@ public:
             if (c == ".") continue;
             if (c != "..") { cur += '/'; cur += c; continue; }
             if (cur.empty()) continue;   // "/.." is "/"
-            const std::string phys = physical_if_symlink(cur, depth);
-            if (!phys.empty()) cur = phys == "/" ? std::string{} : phys;
+            at_up(cur);
+            if (cur.empty() || cur == cur_root_) continue;
             cur.resize(cur.rfind('/'));
         }
         return cur.empty() ? std::string{"/"} : cur;
@@ -503,7 +589,7 @@ public:
         if (n <= 0) return {};   // not a symlink
         const std::string_view t{tgt, static_cast<std::size_t>(n)};
         std::string next = t.front() == '/'
-            ? std::string{t}
+            ? cur_root_ + std::string{t}
             : abs.substr(0, abs.rfind('/')) + "/" + std::string{t};
         next = resolve_dotdot(next, depth + 1);
         const std::string deeper = physical_if_symlink(next, depth + 1);
@@ -688,8 +774,8 @@ public:
                 if (p == Probe::symlink) {
                     const std::string rest{rel.substr(end + 1)};
                     const std::string base = target.starts_with('/')
-                        ? target : guest.substr(0, guest.rfind('/') + 1) + target;
-                    return classify_impl(normalize(base + "/" + rest), for_write, follow, wi, depth + 1);
+                        ? cur_root_ + target : guest.substr(0, guest.rfind('/') + 1) + target;
+                    return classify_impl(normalize_in_root(base + "/" + rest), for_write, follow, wi, depth + 1);
                 }
                 ++end;
             }
@@ -1052,6 +1138,7 @@ public:
             w.pod(fd);
             w.str(path);
         }
+        w.str(cur_root_);
         return w.take();
     }
     void import_process_state(std::string_view in) {
@@ -1077,6 +1164,8 @@ public:
             const int fd = r.pod<int>();
             inherited_fds_.paths[fd] = r.str();
         }
+        inherited_root_ = r.more() ? r.str() : std::string{};
+        roots_.clear();
         have_inherited_fds_ = true;
     }
 
@@ -1145,6 +1234,17 @@ public:
         if (!m) return {};
         const auto idx = static_cast<std::uint64_t>(m - mounts_.data());
         return {idx + 21, abs == m->prefix};
+    }
+    // The mounts the guest made that the current process sees, as it names
+    // them, with the ids mount_of gives.
+    template <class F> void for_each_guest_mount(F&& f) const {
+        for (std::size_t i = 0; i < mounts_.size(); ++i) {
+            const Mount& m = mounts_[i];
+            if (!m.guest || !visible(m)) continue;
+            const auto at = as_seen(m.prefix);
+            if (!at) continue;
+            f(i + 21, *at, m.host_base.find("linuxity-tmpfs-") != std::string::npos, m.ro, m.origin);
+        }
     }
     // Every host directory that backs guest path `abs`: an overlay's upper
     // and lower, a bind's one dir. Empty for our virtual trees. A sandbox
@@ -1225,6 +1325,12 @@ public:
     }
 
     // -- mounts the guest makes, private to its mount namespace -------------
+    [[nodiscard]] bool is_guest_mount(std::string_view prefix, std::uint64_t ns) const {
+        const std::string n = normalize(prefix);
+        for (const Mount& m : mounts_)
+            if (m.guest && m.mnt_ns == ns && m.prefix == n) return true;
+        return false;
+    }
     // The current call's mount namespace (0 = the initial one).
     void set_current_mnt_ns(std::uint64_t ns) const noexcept {
         cur_mnt_ns_ = ns;
@@ -1269,6 +1375,7 @@ public:
                 if (&c != m && visible(c) && strictly_under(c.prefix, src))
                     add.push_back(sub_mount(c, c.prefix, join_guest(target, c.prefix.substr(src.size())), ns));
         for (auto& a : add) mounts_.push_back(std::move(a));
+        ++layout_version_;
         return true;
     }
     // A fresh instance of one of our filesystems (mount -t proc at
@@ -1282,6 +1389,7 @@ public:
         if (!best) return false;
         Mount c = sub_mount(*best, origin, normalize(target), ns);
         mounts_.push_back(std::move(c));
+        ++layout_version_;
         return true;
     }
     // Remove the newest guest mount at `prefix` in `ns`. `detach` takes the
@@ -1315,6 +1423,7 @@ public:
                 m.prefix = join_guest(target, s == "/" ? std::string_view{m.prefix}
                                                         : std::string_view{m.prefix}.substr(s.size()));
             }
+        ++layout_version_;
         return true;
     }
     // Set or clear read-only on the newest mount at `prefix` in `ns`, or on
@@ -1329,6 +1438,7 @@ public:
         if (rec)
             for (auto& m : mounts_)
                 if (m.mnt_ns == ns && under(m.prefix, n)) m.ro = ro;
+        ++layout_version_;
         return true;
     }
     // Is the mount holding `abs` read-only?
@@ -1347,6 +1457,9 @@ public:
         new_root = normalize(new_root);
         put_old = normalize(put_old);
         if (new_root == "/") return Errno::ebusy;
+        // inside a chroot it is that root that is swapped, not the tree's
+        const std::string in = cur_root_;
+        if (deepest(new_root) == deepest(in.empty() ? "/" : in)) return Errno::ebusy;
         if (!is_mount_point(new_root)) return Errno::einval;
         if (!under(put_old, new_root)) return Errno::einval;
         const std::string old_at = put_old.size() == new_root.size()
@@ -1354,6 +1467,8 @@ public:
         auto renamed = [&](const std::string& p) {
             if (under(p, new_root))
                 return p.size() == new_root.size() ? std::string{"/"} : p.substr(new_root.size());
+            if (!in.empty() && under(p, in))
+                return join_guest(old_at, p.size() == in.size() ? std::string{"/"} : p.substr(in.size()));
             return join_guest(old_at, p);
         };
         std::vector<Mount> keep, old;
@@ -1385,6 +1500,8 @@ public:
         set_current_mnt_ns(cur_mnt_ns_);
         for (const std::int32_t pid : pids) {
             if (auto it = cwds_.find(pid); it != cwds_.end()) it->second = renamed(it->second);
+            if (auto it = roots_.find(pid); it != roots_.end())
+                if (it->second = it->second == in ? "/" : renamed(it->second); it->second == "/") roots_.erase(it);
             if (auto it = fd_tables_.find(pid); it != fd_tables_.end()) {
                 for (auto& [fd, p] : it->second.paths)
                     if (!p.empty() && p.front() == '/') p = renamed(p);
@@ -1393,6 +1510,7 @@ public:
             }
         }
         last_cwd_ = std::string{cwd()};
+        cur_root_ = root_of(cur_pid_);
         return Errno::ok;
     }
 
@@ -1587,7 +1705,7 @@ private:
             }
             std::string guest_abs;
             if (!target.empty() && target.front() == '/') {
-                guest_abs = normalize(target);       // absolute: re-root it
+                guest_abs = rooted(target);          // absolute: re-root it
             } else {
                 // relative: resolve against the link's guest directory. Map
                 // the host path back to a guest path via the mount base.
@@ -1601,7 +1719,7 @@ private:
                 auto slash = guest_link.find_last_of('/');
                 std::string dir = slash == std::string::npos ? "/"
                                     : guest_link.substr(0, slash);
-                guest_abs = normalize(dir + "/" + target);
+                guest_abs = normalize_in_root(dir + "/" + target);
             }
             // CROSS-MOUNT: the target belongs to a different mount than the
             // link. Re-classify through the whole namespace (bounded recursion).
@@ -1685,13 +1803,13 @@ private:
             std::string target(buf, static_cast<std::size_t>(n));
             std::string next;
             if (!target.empty() && target.front() == '/') {
-                next = std::move(target);
+                next = cur_root_ + target;
             } else {
                 next = head.substr(0, head.rfind('/') + 1) + target;
                 next = host_to_guest(m, next);
             }
             next += tail;
-            return classify_impl(normalize(next), for_write, /*follow=*/true,
+            return classify_impl(normalize_in_root(next), for_write, /*follow=*/true,
                                  wi, depth + 1);
         }
     }
@@ -2098,6 +2216,27 @@ public:
         return false;
     }
     void bump_layout() const noexcept { ++layout_version_; }
+    // Is this host path in a directory linuxity made for the guest: the
+    // private /tmp, or a tmpfs the guest mounted? The guest's users are the
+    // only ones there, so its modes and owners are theirs to be judged by.
+    [[nodiscard]] bool in_scratch(std::string_view host) const {
+        for (const auto& m : mounts_) {
+            const std::string_view b{m.host_base};
+            if (b.substr(b.rfind('/') + 1).starts_with("linuxity-tmp") && under(host, b)) return true;
+        }
+        return false;
+    }
+    // Are these two names on different mounts, one of them the guest's own?
+    // (Ours are one filesystem to the guest wherever the host allows it.)
+    [[nodiscard]] bool crosses_guest_mount(std::string_view a, std::string_view b) const {
+        const Mount *x = deepest(a), *y = deepest(b);
+        return x != y && x && y && (x->guest || y->guest);
+    }
+    // Is something the guest mounted sitting right here?
+    [[nodiscard]] bool guest_mounted_at(std::string_view abs) const {
+        const Mount* m = deepest(abs);
+        return m && m->guest && m->prefix == abs;
+    }
     // Bumped on every write: a directory may have become a symlink.
     [[nodiscard]] std::uint64_t dirs_version() const noexcept { return dirs_version_; }
     // Paths whited out from now on (the in-guest handler must leave them alone).
@@ -2127,6 +2266,11 @@ private:
     // is mutable so a const cwd()/absolutize path can select the active pid.
     mutable std::unordered_map<std::int32_t, std::string> cwds_{};
     mutable std::int32_t cur_pid_{1};   // root/init
+    // Per-process root (see chroot above); only chrooted processes have one.
+    mutable std::unordered_map<std::int32_t, std::string> roots_{};
+    mutable std::string cur_root_{};
+    mutable std::string inherited_root_{};
+    std::uint64_t cwd_moves_{0};
     // The pid whose cwds_ record set_current_pid has already confirmed, so
     // the common "same task as last syscall" case costs one compare. Any
     // path that CLEARS or re-seeds cwds_ must reset this to a pid that can

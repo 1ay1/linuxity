@@ -385,14 +385,24 @@ private:
             case Sysno::tkill: {
                 const auto tid = static_cast<std::int32_t>(r.arg[0]);
                 if (tid <= 0) return eno(Errno::einval);
-                return sig(tid, static_cast<std::int32_t>(r.arg[1]));
+                return thread_sig_checked(tid, static_cast<std::int32_t>(r.arg[1]));
             }
             case Sysno::tgkill: {
                 const auto tgid = static_cast<std::int32_t>(r.arg[0]);
                 const auto tid  = static_cast<std::int32_t>(r.arg[1]);
                 if (tgid <= 0 || tid <= 0) return eno(Errno::einval);
-                return sig(tid, static_cast<std::int32_t>(r.arg[2]));
+                if constexpr (requires { mem_.host_tid_of(0); }) {
+                    // the thread must be that process's, and still be there
+                    const std::int32_t g = global_of_view(tid), p = global_of_view(tgid);
+                    if (g != p && k_.procs().thread_group_of(g) != p) return eno(Errno::esrch);
+                }
+                return thread_sig_checked(tid, static_cast<std::int32_t>(r.arg[2]));
             }
+            case Sysno::pidfd_send_signal: return do_pidfd_send_signal(r);
+            case Sysno::mq_open:   return do_mq_open(r);
+            case Sysno::mq_unlink: return do_mq_unlink(r);
+            case Sysno::process_vm_readv:  return do_process_vm(r, false);
+            case Sysno::process_vm_writev: return do_process_vm(r, true);
 
             // -- identity + credentials. Each task answers with ITS OWN
             //    guest pid/tid/ppid (from the trap's live task map) so every
@@ -525,6 +535,7 @@ private:
                     const auto* tp = k_.procs().find(target);
                     if (!tp || tp->ppid != me_pid) return eno(Errno::esrch);
                     if (k_.procs().sid_of(target) != k_.procs().sid_of(me_pid)) return eno(Errno::eperm);
+                    if (tp->execed) return eno(Errno::eacces);
                 }
                 if (k_.procs().sid_of(target) == target) return eno(Errno::eperm);
                 if (want != target) {
@@ -570,6 +581,41 @@ private:
             //    sizes its thread pool to linuxity's machine, not the host.
             case Sysno::sched_getaffinity:
                 return do_sched_getaffinity(r);
+            case Sysno::sched_setscheduler: case Sysno::sched_setparam:
+            case Sysno::sched_setattr:
+                return do_sched_set(r, sc);
+            case Sysno::sched_getscheduler: case Sysno::sched_getparam:
+            case Sysno::sched_getattr: case Sysno::sched_rr_get_interval:
+                return do_sched_get(r, sc);
+            case Sysno::mlock: case Sysno::mlock2: case Sysno::mlockall:
+                return do_mlock(r, sc);
+            case Sysno::munlockall:
+                me().locked_all = false;
+                return fwd();
+            case Sysno::get_robust_list: case Sysno::migrate_pages: case Sysno::move_pages:
+                return do_task_pages(r, sc);
+            // Another process's scheduling: its owner's to change, or
+            // CAP_SYS_NICE's. To the host they are all one user's.
+            case Sysno::sched_setaffinity: {
+                if constexpr (requires { mem_.host_tid_of(0); }) {
+                    const auto pid = static_cast<std::int32_t>(r.arg[0]);
+                    // (the entry translation made it the host's by now)
+                    std::int32_t g = pid > 0 ? mem_.guest_pid_of_host(pid) : 0;
+                    if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
+                    if (const auto* t = g > 0 && g != ids().pid ? k_.procs().find(g) : nullptr;
+                        t && me().uids[1] != t->uids[0] && me().uids[1] != t->uids[1] &&
+                        !creds::capable(me(), creds::kCapSysNice)) {
+                        // a mask it can't read is what the kernel notices first
+                        std::array<std::byte, 4> probe{};
+                        if (r.arg[2] && !mem_.copy_in(uaddr(r.arg[2]), probe)) return eno(Errno::efault);
+                        return eno(Errno::eperm);
+                    }
+                }
+                return fwd();
+            }
+            // vhangup: there is no terminal line of ours to hang up
+            case Sysno::vhangup:
+                return creds::capable(me(), 26 /*CAP_SYS_TTY_CONFIG*/) ? val(0) : eno(Errno::eperm);
 
             // -- the filesystem namespace (virtual: the guest's whole tree
             //    is linuxity's; host-backed paths get translated + forwarded,
@@ -754,23 +800,14 @@ private:
                                                 wire::AtFlag::symlink_nofollow),
                                   /*path_arg=*/1, /*at=*/true);
             case Sysno::fgetxattr:    case Sysno::flistxattr:
-                return fwd();
+                return fd_xattr(r, sc);
             // fsetxattr/fremovexattr act on an already-open fd (this is what
             // libarchive/pacman actually use to restore a package's xattrs).
-            // A privileged namespace (security.*/system.*/trusted.*) can never
-            // be applied by our unprivileged host -> the forwarded call EPERMs
-            // and libarchive warns "Cannot restore extended attributes:
-            // security.capability". Fake success (name = arg1), same policy as
-            // the path variants above; other namespaces still forward.
+            // A privileged namespace can't be applied by our unprivileged
+            // host -> same policy as the path variants (see path_xattr).
             case Sysno::fsetxattr:
-            case Sysno::fremovexattr: {
-                std::string name = read_string(uaddr(r.arg[1]));
-                if (name.rfind("security.", 0) == 0 ||
-                    name.rfind("system.",   0) == 0 ||
-                    name.rfind("trusted.",  0) == 0)
-                    return val(0);
-                return fwd();
-            }
+            case Sysno::fremovexattr:
+                return fd_xattr(r, sc);
 
             // -- inotify_add_watch(fd, path, mask): translate the guest path
             //    (arg1) and REDIRECT so a file watcher registers against the
@@ -786,14 +823,9 @@ private:
             case Sysno::fanotify_mark:
                 return path_watch(r, /*path_arg=*/4, /*at=*/true);
 
-            // -- file-handle API: name_to_handle_at / open_by_handle_at. The
-            //    handle encodes HOST-filesystem inode identity; round-tripping
-            //    it would leak host-fs structure into the guest and can't be
-            //    made coherent with the overlay. Refuse with ENOTSUP — glibc,
-            //    nfs-utils, and tar's handle fast-paths fall back to path ops.
-            case Sysno::name_to_handle_at:
-            case Sysno::open_by_handle_at:
-                return eno(Errno::enotsup);
+            // -- file handles (abi/file_handles.inc)
+            case Sysno::name_to_handle_at: return do_name_to_handle(r);
+            case Sysno::open_by_handle_at: return do_open_by_handle(r);
 
             // -- the new mount API (fsopen/fsconfig/fsmount/move_mount/
             //    open_tree/mount_setattr) and mount-info API (statmount/
@@ -846,6 +878,7 @@ private:
                 // about to populate, and second-guessing that is how a
                 // working init script starts failing.
                 const std::string type = read_string(uaddr(r.arg[2]));
+                if (!creds::capable(me(), 21 /*CAP_SYS_ADMIN*/)) return eno(Errno::eperm);
                 if (!type.empty() && !known_fs_type(type))
                     return eno(Errno::enodev);
                 // A BIND mount's source is a real path that must exist --
@@ -873,15 +906,12 @@ private:
                 // matching umount2 has to agree -- otherwise a program that
                 // mounts and then unmounts its own scratch tree gets EINVAL
                 // for an unmount that should obviously work.
-                // In a mount namespace of its own the guest's tmpfs and bind
-                // mounts are real: a scratch dir (or the bind's source) at the
-                // target, seen only there. In the shared one they stay
-                // remembered no-ops, so nothing outside changes.
+                // tmpfs, bind, proc, sysfs and dev mounts are real: a scratch
+                // dir, the bind's source, or a copy of ours, at the target. In
+                // a mount namespace of its own they are seen only there.
                 if (const std::string tgt = read_cstr(uaddr(r.arg[1])); !tgt.empty()) {
                     const std::string abs_tgt = k_.files().absolutize(tgt, k_.files().cwd());
-                    const auto mns = me().ns[kernel::NsKind::mnt];
-                    if (mns) return mount_in_ns(r, type, abs_tgt, mns);
-                    guest_mounts_.insert(abs_tgt);
+                    return mount_in_ns(r, type, abs_tgt, me().ns[kernel::NsKind::mnt]);
                 }
                 return val(0);
             }
@@ -894,7 +924,8 @@ private:
                 const std::string tgt =
                     k_.files().absolutize(raw, k_.files().cwd());
                 const auto mns = me().ns[kernel::NsKind::mnt];
-                if (mns) {
+                if (!creds::capable(me(), 21 /*CAP_SYS_ADMIN*/)) return eno(Errno::eperm);
+                {
                     const bool detach = r.arg[1] & 0x2;   // MNT_DETACH
                     const Errno e = k_.files().umount_guest(tgt, mns, detach);
                     if (e == Errno::ok) return val(0);
@@ -920,8 +951,9 @@ private:
             case Sysno::acct:
                 return eno(Errno::eperm);
             case Sysno::quotactl:
-            case Sysno::ustat:
                 return eno(Errno::enosys);
+            case Sysno::ustat:      // names a device by the number stat gave
+                return fwd();
 
             // -- execve/execveat: translate the program path to its real
             //    host location under the rootfs, then let the kernel exec it.
@@ -990,7 +1022,7 @@ private:
                                 !wire::has_at(r.arg[4],
                                               wire::AtFlag::symlink_nofollow));
             case Sysno::fchown:     return do_fchown(r);
-            case Sysno::truncate:   return path_mut(r, 0, false, Wi::copy_leaf);
+            case Sysno::truncate:   return do_truncate(r);
             case Sysno::utimes:     return do_utimes(r, 0, false, -1);
             case Sysno::utime:      return do_utimes(r, 0, false, -1);
             case Sysno::utimensat:  return do_utimes(r, 1, true,   3);
@@ -1053,7 +1085,22 @@ private:
             //    port and signal call against them. We see all of those calls
             //    already, so the walls hold just the same.
             case Sysno::landlock_create_ruleset:
-                if (host_has_landlock()) return fwd();
+                if (host_has_landlock()) {
+                    // the host's ruleset; its fd is noted for what linuxity
+                    // has to check of it (restrict_self, signals)
+                    if constexpr (requires { mem_.host_tid(); }) {
+                        if (r.arg[2] == 0 && r.arg[0]) {
+                            const bool sig = r.arg[1] >= 24 && (u64_at(r.arg[0] + 16) & 2 /*SCOPE_SIGNAL*/);
+                            GuestCalls gc;
+                            gc.steps = {{Sysno::landlock_create_ruleset, {r.arg[0], r.arg[1], 0, 0, 0, 0}}};
+                            gc.before_resume = [this, sig](std::int64_t fd) {
+                                if (fd >= 0) k_.files().bind_fd(static_cast<int>(fd), sig ? "landlock:signal" : "landlock:ruleset");
+                            };
+                            return gc;
+                        }
+                    }
+                    return fwd();
+                }
                 return do_ll_create_ruleset(r);
             case Sysno::landlock_add_rule:
                 if (host_has_landlock()) return do_landlock_add_rule(r);
@@ -1063,6 +1110,13 @@ private:
                     // from now on this process (and what it forks) can't open
                     // our paths: inject differently for it (see path_open)
                     landlocked_.insert(ids().pid);
+                    if (const std::string n{k_.files().path_of_fd(static_cast<int>(r.arg[0]))}; n.starts_with("landlock:")) {
+                        auto& p = me();
+                        if (r.arg[1] == 0 && !p.no_new_privs && !creds::capable(p, 21 /*CAP_SYS_ADMIN*/))
+                            return eno(Errno::eperm);
+                        p.host_domains.push_back(++host_domain_next_);
+                        if (n == "landlock:signal") p.signal_scope = static_cast<std::uint32_t>(p.host_domains.size());
+                    }
                     return fwd();
                 }
                 return do_ll_restrict_self(r);
@@ -1093,7 +1147,7 @@ private:
             case Sysno::prctl: {
                 const int op = static_cast<int>(r.arg[0]);
                 if (auto a = prctl_creds(op, r)) return *a;
-                if (op == 4 /*PR_SET_DUMPABLE*/) return val(0);
+                if (op == 4 /*PR_SET_DUMPABLE*/) return r.arg[1] > 1 ? eno(Errno::einval) : val(0);
                 // Who may trace this process though it isn't an ancestor (Yama).
                 // Forwarded, the host took it for one of its own pids and
                 // do_ptrace never heard: Breakpad's dump child was refused.
@@ -1112,6 +1166,8 @@ private:
                     strict_pending_ = true;
                     return val(0);
                 }
+                // (a filter: the host has no_new_privs set and lets anybody)
+                if (op == 22 && r.arg[1] == 2 && !may_filter(r.arg[2])) return eno(Errno::eacces);
                 // PR_SET_NAME(15) renames the thread, and /proc/<pid>/comm is
                 // the SAME FACT read back. procfs answers comm from our own
                 // process table, which never learned about the rename, so the
@@ -1190,10 +1246,11 @@ private:
             case Sysno::vfork:
                 if (const auto lim = machine().task_limit; lim && task_count() >= lim)
                     return eno(Errno::eagain);
+                if (nproc_full()) return eno(Errno::eagain);
                 // new namespaces take the same privilege here as in unshare
                 if constexpr (requires { mem_.clone_namespaces(); }) {
                     if (const std::uint64_t ns = mem_.clone_namespaces())
-                        if (const Errno e = ns_allowed(me(), ns); e != Errno::ok) {
+                        if (const Errno e = clone_ns_allowed(ns); e != Errno::ok) {
                             mem_.refuse_clone_namespaces();
                             return eno(e);
                         }
@@ -1201,6 +1258,11 @@ private:
                 return fwd();
 
             case Sysno::prlimit64: return do_prlimit(r);
+            case Sysno::futex:        return do_futex_pi(r);
+            case Sysno::timer_create: return do_timer_create(r);
+            case Sysno::timerfd_create:
+                if (const auto c = alarm_clock_for(r.arg[0])) return ArgRewrite{0, *c};
+                return fwd();
             // recvfrom with an address (trapped only while the DNS forwarder
             // runs): forwarded; the trap makes an answer from the forwarder
             // read back as port 53 at the call's exit (it may block, so it
@@ -1214,6 +1276,7 @@ private:
                     strict_pending_ = true;
                     return val(0);
                 }
+                if (r.arg[0] == 1 && !may_filter(r.arg[2])) return eno(Errno::eacces);
                 return fwd();
 
             // -- everything else: FORWARD to the real host kernel. -------
@@ -1257,6 +1320,9 @@ private:
         if (f & kRemount) {
             // a bind remount changes this mount's flags; a plain one would
             // change the filesystem's, which for us is the same thing
+            // (the shared namespace's own mounts, the root among them, stay
+            // as they are: that is everybody's root)
+            if (ns == 0 && !fs.is_guest_mount(tgt, ns)) return fs.is_mount_point(tgt) ? val(0) : eno(Errno::einval);
             if (!fs.set_mount_ro(tgt, ns, f & kRdonly, false)) return eno(Errno::einval);
             return val(0);
         }
@@ -1275,6 +1341,19 @@ private:
             if (!::mkdtemp(tmpl.data())) return eno(Errno::enospc);
             host_dir = tmpl;
             fs.mount_guest(tgt, host_dir, ns, f & kRdonly);
+            // its root is 1777 unless asked otherwise (mode=, uid=, gid=)
+            const std::string opts = r.arg[4] ? "," + read_string(uaddr(r.arg[4])) : std::string{};
+            const auto opt = [&](const char* key, int base, std::uint32_t none) {
+                const auto at = opts.find(key);
+                return at == std::string::npos
+                           ? none : static_cast<std::uint32_t>(std::strtoul(opts.c_str() + at + std::strlen(key), nullptr, base));
+            };
+            const std::uint32_t mode = opt(",mode=", 8, 01777) & 07777u;
+            const std::uint32_t uid = opt(",uid=", 10, me().uids[3]), gid = opt(",gid=", 10, me().gids[3]);
+            (void)::chmod(host_dir.c_str(), static_cast<mode_t>(mode | 0700u));
+            fs.meta().forget(kernel::FileNamespace::normalize(tgt));
+            if ((mode & 0700u) != 0700u) fs.meta().set_mode(kernel::FileNamespace::normalize(tgt), mode);
+            if (uid || gid) fs.meta().set_owner(kernel::FileNamespace::normalize(tgt), uid, gid);
             return val(0);
         }
         const char* origin = type == "proc" ? "/proc" : type == "sysfs" ? "/sys"
@@ -1294,13 +1373,18 @@ private:
     // namespace of the guest's own; elsewhere it is the host's root.
     [[nodiscard]] Outcome do_pivot_root(const Regs& r) {
         const auto mns = me().ns[kernel::NsKind::mnt];
-        if (!mns) return eno(Errno::eperm);
+        if (!mns || !creds::capable(me(), 21 /*CAP_SYS_ADMIN*/)) return eno(Errno::eperm);
         auto& fs = k_.files();
         const std::string nr = fs.absolutize(read_cstr(uaddr(r.arg[0])), fs.cwd());
         const std::string po = fs.absolutize(read_cstr(uaddr(r.arg[1])), fs.cwd());
         for (const auto* p : {&nr, &po}) {
             const auto pc = fs.classify(*p);
             if (pc.realm == kernel::Realm2::absent) return eno(pc.error);
+            if (pc.realm == kernel::Realm2::host_backed) {
+                struct ::stat st{};
+                if (::stat(pc.host_path.c_str(), &st) != 0) return eno(Errno::enoent);
+                if (!S_ISDIR(st.st_mode)) return eno(Errno::enotdir);
+            }
         }
         std::vector<std::int32_t> pids;
         for (const std::int32_t p : k_.procs().pids())
@@ -1369,7 +1453,8 @@ private:
     // prlimit64(pid, res, new, old). The host enforces limits, but linuxity's
     // host user can't raise a hard limit, which a guest root (CAP_SYS_RESOURCE)
     // may. So a raise past the host's hard limit is recorded per process and
-    // read back; the host keeps the most it allows. Other targets forward.
+    // read back; the host keeps the most it allows. The same goes for another
+    // process's limits, which the guest's ids say who may touch.
     //
     // The host part runs one of two ways: prlimit64 on the task from here, or
     // (Android, where SELinux refuses that even for our own tracee) the
@@ -1377,17 +1462,36 @@ private:
     [[nodiscard]] Outcome do_prlimit(const Regs& r) {
         const auto res = static_cast<std::uint32_t>(r.arg[1]);
         const std::uint64_t nu = r.arg[2], old = r.arg[3];
-        if (res >= 16 || (r.arg[0] != 0 && static_cast<std::int32_t>(r.arg[0]) != ids().pid)) return fwd();
+        if (res >= 16) return fwd();
 #if !defined(__linux__)
         return fwd();   // rlimit64 / SYS_prlimit64 are Linux-only
 #else
-        if constexpr (!requires { mem_.host_tid(); }) {
+        if constexpr (!requires { mem_.host_tid(); mem_.guest_pid_of_host(0); }) {
             return fwd();
         } else {
-            auto& p = me();
-            if (!p.hard_over[res] && (!nu || !creds::capable(p, creds::kCapSysResource)))
+            const auto& c = me();
+            auto* target = &me();
+            ::pid_t task = static_cast<::pid_t>(mem_.host_tid());
+            // (the entry translation made it the host's by now)
+            if (const auto pid = static_cast<std::int32_t>(r.arg[0]); pid != 0) {
+                std::int32_t g = pid > 0 ? mem_.guest_pid_of_host(pid) : 0;
+                if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
+                auto* t = g > 0 ? k_.procs().find_mut(g) : nullptr;
+                if (!t) return fwd();
+                if (t->pid != c.pid) {
+                    const auto all = [](const auto& ids, std::uint32_t v) { return ids[0] == v && ids[1] == v && ids[2] == v; };
+                    if (!(all(t->uids, c.uids[0]) && all(t->gids, c.gids[0])) && !creds::capable(c, creds::kCapSysResource))
+                        return eno(Errno::eperm);
+                    target = t;
+                    task = pid;
+                }
+            }
+            auto& p = *target;
+            // How many processes a user may have is counted over the guest's
+            // users, not the host's one: kept here, and asked at clone.
+            if (res == 6 /*RLIMIT_NPROC*/ && (nu || p.nproc_max)) return do_nproc_limit(p, nu, old);
+            if (!p.hard_over[res] && !p.soft_over[res] && (!nu || !creds::capable(c, creds::kCapSysResource)))
                 return fwd();   // nothing of ours involved: the host answers
-            const ::pid_t task = static_cast<::pid_t>(mem_.host_tid());
             struct ::rlimit host{};   // = the kernel's rlimit64 on every 64-bit Linux (musl has no rlimit64)
             if (::syscall(SYS_prlimit64, task, static_cast<int>(res), nullptr, &host) != 0) {
                 // can't look: the task holds what we last gave it, which began
@@ -1396,8 +1500,8 @@ private:
                 if (p.host_cur[res]) host.rlim_cur = p.host_cur[res] - 1;
                 if (p.host_max[res]) host.rlim_max = p.host_max[res] - 1;
             }
-            const std::uint64_t over = p.hard_over[res];
-            const std::uint64_t cur = host.rlim_cur, max = over ? over - 1 : host.rlim_max;
+            const std::uint64_t over = p.hard_over[res], sover = p.soft_over[res];
+            const std::uint64_t cur = sover ? sover - 1 : host.rlim_cur, max = over ? over - 1 : host.rlim_max;
             if (!nu) {
                 if (old) {
                     std::array<std::byte, 16> b{};
@@ -1413,7 +1517,19 @@ private:
             std::memcpy(&ncur, want.data(), 8);
             std::memcpy(&nmax, want.data() + 8, 8);
             if (ncur > nmax) return eno(Errno::einval);
-            if (nmax > max && !creds::capable(p, creds::kCapSysResource)) return eno(Errno::eperm);
+            if (res == 7 /*RLIMIT_NOFILE*/) {
+                // fs.nr_open caps it for root too
+                static const std::uint64_t nr_open = [] {
+                    unsigned long long v = 1048576;
+                    if (std::FILE* f = host::fopen_cloexec("/proc/sys/fs/nr_open", "r")) {
+                        if (std::fscanf(f, "%llu", &v) != 1) v = 1048576;
+                        std::fclose(f);
+                    }
+                    return std::uint64_t{v};
+                }();
+                if (nmax > nr_open) return eno(Errno::eperm);
+            }
+            if (nmax > max && !creds::capable(c, creds::kCapSysResource)) return eno(Errno::eperm);
             if (old) {
                 std::array<std::byte, 16> b{};
                 std::memcpy(b.data(), &cur, 8);
@@ -1422,7 +1538,10 @@ private:
             }
             // the host takes what it allows; the rest is ours to report
             const std::uint64_t hmax = std::min<std::uint64_t>(nmax, host.rlim_max), hcur = std::min(ncur, hmax);
-            p.hard_over[res] = nmax > hmax ? nmax + 1 : 0;
+            // (kept as limit + 1; RLIM_INFINITY + 1 would be 0, "none")
+            const auto kept = [](std::uint64_t v) { return std::min(v, ~std::uint64_t{0} - 1) + 1; };
+            p.hard_over[res] = nmax > hmax ? kept(nmax) : 0;
+            p.soft_over[res] = ncur > hcur ? kept(ncur) : 0;
             p.host_cur[res] = hcur + 1;
             p.host_max[res] = hmax + 1;
             struct ::rlimit apply{hcur, hmax};
@@ -1438,25 +1557,304 @@ private:
 #endif
     }
 
+    // RLIMIT_NPROC, kept as limit + 1 (0 = never set, the host's stands).
+    [[nodiscard]] Outcome do_nproc_limit(kernel::ProcInfo& p, std::uint64_t nu, std::uint64_t old) {
+        std::array<std::uint64_t, 2> now{p.nproc_cur - 1, p.nproc_max - 1}, want{};
+#if defined(__linux__)
+        if (!p.nproc_max) {
+            struct ::rlimit host{};
+            if (::getrlimit(RLIMIT_NPROC, &host) == 0) now = {host.rlim_cur, host.rlim_max};
+        }
+#endif
+        if (nu) {
+            if (!mem_.copy_in(uaddr(nu), std::as_writable_bytes(std::span{want}))) return eno(Errno::efault);
+            if (want[0] > want[1]) return eno(Errno::einval);
+            if (want[1] > now[1] && !creds::capable(me(), creds::kCapSysResource)) return eno(Errno::eperm);
+        }
+        if (old && !mem_.copy_out(uaddr(old), std::as_bytes(std::span{now}))) return eno(Errno::efault);
+        // RLIM_INFINITY + 1 would be 0, "never set": as good as the one below
+        if (nu) {
+            p.nproc_cur = std::min(want[0], ~std::uint64_t{0} - 1) + 1;
+            p.nproc_max = std::min(want[1], ~std::uint64_t{0} - 1) + 1;
+        }
+        return val(0);
+    }
+    // Has this user as many processes as it may? Root always may have more.
+    [[nodiscard]] bool nproc_full() {
+        const auto& p = me();
+        if (!p.nproc_cur || p.uids[0] == 0 || creds::capable(p, creds::kCapSysResource) ||
+            creds::capable(p, 21 /*CAP_SYS_ADMIN*/))
+            return false;
+        std::uint64_t n = 0;
+        for (const std::int32_t pid : k_.procs().pids())
+            if (const auto* q = k_.procs().find(pid); q && q->uids[0] == p.uids[0]) n += 1 + q->threads.size();
+        return n >= p.nproc_cur - 1;
+    }
+
     // kill(2) to one process, with the kernel's permission rule in the
     // guest's ids (kill_ok_by_cred): the host can't judge it, linuxity owns
     // every task. Signal 0 probes the same rule.
     Outcome sig_checked(std::int32_t pid, std::int32_t signum) {
+        if (const Errno e = may_signal(pid, signum); e != Errno::ok) return eno(e);
+        return sig(pid, signum);
+    }
+    Outcome thread_sig_checked(std::int32_t tid, std::int32_t signum) {
+        if (const Errno e = may_signal(tid, signum); e != Errno::ok) return eno(e);
+        return Outcome::raise_thread(tid, signum);
+    }
+    Errno may_signal(std::int32_t pid, std::int32_t signum) {
         if (pid > 0 && signum >= 0) {
             const auto pns = kernel::ProcessTable::pid_ns(k_.procs().ns_of(ids().pid));
-            const std::int32_t g = pns ? k_.procs().pid_from(pns, pid) : pid;
+            std::int32_t g = pns ? k_.procs().pid_from(pns, pid) : pid;
+            // a thread's credentials are its process's
+            if (g > 0 && !k_.procs().find(g))
+                if (const std::int32_t p = k_.procs().thread_group_of(g)) g = p;
             const auto* t = g > 0 ? k_.procs().find(g) : nullptr;
-            if (!t && g != ids().pid && !k_.procs().thread_group_of(g)) return eno(Errno::esrch);
+            if (!t && g != ids().pid) return Errno::esrch;
             if (t && g != ids().pid) {
                 const auto me_ = me();
                 const bool same = me_.uids[0] == t->uids[0] || me_.uids[0] == t->uids[2] ||
                                   me_.uids[1] == t->uids[0] || me_.uids[1] == t->uids[2];
                 // SIGCONT within a session is always allowed
                 const bool cont = signum == wire::kSigCont && k_.procs().sid_of(g) == k_.procs().sid_of(ids().pid);
-                if (!same && !cont && !creds::capable(me_, creds::kCapKill)) return eno(Errno::eperm);
+                if (!same && !cont && !creds::capable(me_, creds::kCapKill)) return Errno::eperm;
+                // a Landlock domain scoped for signals: only what is inside it
+                if (const std::size_t n = me_.signal_scope;
+                    n && (t->host_domains.size() < n || t->host_domains[n - 1] != me_.host_domains[n - 1]))
+                    return Errno::eperm;
             }
         }
-        return sig(pid, signum);
+        return Errno::ok;
+    }
+
+    std::uint32_t host_domain_next_{0};   // numbers for ProcInfo::host_domains
+
+    // -- POSIX message queues ------------------------------------------------
+    // The queues are the host's, all of them its one user's. Who made one in
+    // the guest, and with what mode, is kept here and asked for each open.
+    struct MqOwner { std::uint32_t uid, gid, mode; };
+    std::map<std::string, MqOwner> mqueues_;
+    [[nodiscard]] Outcome do_mq_open(const Regs& r) {
+#if defined(__linux__)
+        if constexpr (requires { mem_.host_tid(); }) {
+            if (r.arg[0] == 0) return fwd();
+            const std::string name = read_cstr(uaddr(r.arg[0]));
+            const std::uint64_t flags = r.arg[1];
+            const bool creat = wire::has(flags, wire::OpenFlag::creat), excl = wire::has(flags, wire::OpenFlag::excl);
+            const int probe = static_cast<int>(::syscall(SYS_mq_open, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0, nullptr));
+            const bool there = probe >= 0 || errno == EACCES;
+            if (probe >= 0) ::close(probe);
+            const auto it = mqueues_.find(name);
+            if (there) {
+                if (creat && excl) return fwd();   // EEXIST
+                if (it == mqueues_.end()) return fwd();
+                const int acc = static_cast<int>(flags & 3);
+                const auto& q = it->second;
+                if (!creds::permitted(me(), q.mode, q.uid, q.gid, acc == 0 ? 4 : acc == 1 ? 2 : 6, false))
+                    return eno(Errno::eacces);
+                return fwd();
+            }
+            if (it != mqueues_.end()) mqueues_.erase(it);
+            if (!creat) return fwd();
+            const std::uint32_t mode = static_cast<std::uint32_t>(r.arg[2]) & 07777u & ~guest_umask();
+            const MqOwner own{me().uids[3], me().gids[3], mode};
+            GuestCalls gc;
+            // the host's one user keeps access whatever the guest's mode says
+            gc.steps = {{Sysno::mq_open, {r.arg[0], r.arg[1], r.arg[2] | 0600u, r.arg[3], 0, 0}}};
+            gc.before_resume = [this, name, own](std::int64_t fd) { if (fd >= 0) mqueues_[name] = own; };
+            return gc;
+        }
+#endif
+        return fwd();
+    }
+    [[nodiscard]] Outcome do_mq_unlink(const Regs& r) {
+        if (r.arg[0] == 0) return fwd();
+        const auto it = mqueues_.find(read_cstr(uaddr(r.arg[0])));
+        if (it == mqueues_.end()) return fwd();
+        if (me().uids[3] != it->second.uid && !creds::capable(me(), creds::kCapFowner)) return eno(Errno::eacces);
+        mqueues_.erase(it);
+        return fwd();
+    }
+
+    // -- the namespace ioctls (ioctl_ns(2)) on an fd open_ns_file bound ------
+    [[nodiscard]] Outcome do_ns_ioctl(const Regs& r, const std::string& name) {
+        const auto kl = kernel::parse_ns_leaf(name.substr(0, name.find(':')));
+        if (!kl) return eno(Errno::enotty);
+        std::uint64_t id = std::strtoull(name.c_str() + name.find('[') + 1, nullptr, 10);
+        auto& t = k_.procs();
+        const auto norm = [&](kernel::NsKind k, std::uint64_t v) { return v == t.ns().initial(k) ? 0 : v; };
+        id = norm(kl->kind, id);
+        // a namespace above the caller's own is not for it to see
+        const auto below = [&](std::uint64_t v, std::uint64_t mine, auto parent) {
+            for (int n = 0; n < 64; ++n) {
+                if (v == mine) return true;
+                if (v == 0) return false;
+                v = parent(v);
+            }
+            return false;
+        };
+        const auto user_up = [&](std::uint64_t v) { const auto* u = t.ns().user_ns(v); return u ? u->parent : 0; };
+        const auto pid_up = [&](std::uint64_t v) { return t.pid_ns_parent(v); };
+        const auto mine = me().ns;
+        const auto give = [&](kernel::NsKind k, std::uint64_t v) -> Outcome {
+            const std::string kind{kernel::kNsName[kernel::ns_index(k)]};
+            GuestCalls gc;
+            gc.strings = {"/proc/self/ns/" + kind};
+            gc.steps = {{Sysno::openat, {static_cast<std::uint64_t>(wire::kAtFdCwd), GuestCalls::str0,
+                                         static_cast<std::uint64_t>(O_RDONLY | O_CLOEXEC), 0, 0, 0}}};
+            const std::string bound = kind + ":[" + std::to_string(v ? v : t.ns().initial(k)) + "]";
+            gc.before_resume = [this, bound](std::int64_t fd) { if (fd >= 0) k_.files().bind_fd(static_cast<int>(fd), bound); };
+            return gc;
+        };
+        switch (r.arg[1] & 0xffffffffu) {
+            case 0xb701: {   // NS_GET_USERNS
+                const std::uint64_t u = kl->kind == kernel::NsKind::user ? user_up(id) : t.ns().owner(id);
+                if ((kl->kind == kernel::NsKind::user && id == 0) || !below(u, mine[kernel::NsKind::user], user_up))
+                    return eno(Errno::eperm);
+                return give(kernel::NsKind::user, u);
+            }
+            case 0xb702: {   // NS_GET_PARENT
+                if (kl->kind != kernel::NsKind::user && kl->kind != kernel::NsKind::pid) return eno(Errno::einval);
+                const bool user = kl->kind == kernel::NsKind::user;
+                if (id == 0) return eno(Errno::eperm);
+                const std::uint64_t up = user ? user_up(id) : pid_up(id);
+                if (user ? !below(up, mine[kernel::NsKind::user], user_up) : !below(up, mine[kernel::NsKind::pid], pid_up))
+                    return eno(Errno::eperm);
+                return give(kl->kind, up);
+            }
+            case 0xb703:     // NS_GET_NSTYPE
+                return val(static_cast<std::int64_t>(kernel::kNsFlag[kernel::ns_index(kl->kind)]));
+            case 0xb704: {   // NS_GET_OWNER_UID
+                if (kl->kind != kernel::NsKind::user) return eno(Errno::einval);
+                const auto* u = t.ns().user_ns(id);
+                const std::uint32_t uid = ns_id(u ? u->owner : 0, false);
+                return put_u32(r.arg[2], uid) ? val(0) : eno(Errno::efault);
+            }
+            default: return eno(Errno::enotty);
+        }
+    }
+
+    // pidfd_send_signal(pidfd, sig, info, flags). A directory fd on
+    // /proc/<pid> serves as a pidfd too, and in here that is no real one.
+    [[nodiscard]] Outcome do_pidfd_send_signal(const Regs& r) {
+        if constexpr (requires { mem_.pid_of_pidfd(0); }) {
+            const int fd = static_cast<int>(r.arg[0]), signum = static_cast<int>(r.arg[1]);
+            const std::uint64_t flags = r.arg[3];
+            if ((flags & ~std::uint64_t{7}) || (flags & (flags - 1))) return eno(Errno::einval);
+            struct ::stat st{};
+            if (host_fstat(fd, st) != Errno::ok) return eno(Errno::ebadf);
+            std::int32_t pid = 0;
+            const std::string_view gp = k_.files().path_of_fd(fd);
+            if (gp.starts_with("/proc/") && gp.size() > 6 && gp.size() < 17 &&
+                gp.find_first_not_of("0123456789", 6) == std::string_view::npos) {
+                pid = std::atoi(std::string{gp.substr(6)}.c_str());
+            } else {
+                const std::int32_t g = mem_.pid_of_pidfd(fd);
+                if (g < 0) return eno(Errno::ebadf);
+                if (g == 0) return eno(Errno::esrch);
+                pid = global_to_view(g);
+            }
+            std::array<std::byte, 128> info{};
+            if (r.arg[2]) {
+                if (!mem_.copy_in(uaddr(r.arg[2]), info)) return eno(Errno::efault);
+                std::int32_t signo = 0, code = 0;
+                std::memcpy(&signo, info.data(), 4);
+                std::memcpy(&code, info.data() + 8, 4);
+                if (signo != signum) return eno(Errno::einval);
+                if (pid != global_to_view(ids().pid) && (code >= 0 || code == -6 /*SI_TKILL*/)) return eno(Errno::eperm);
+            }
+            if (signum < 0 || signum > 64) return eno(Errno::einval);
+            if (flags == 4 /*PIDFD_SIGNAL_PROCESS_GROUP*/) {
+                const std::int32_t g = k_.procs().pgid_of(global_of_view(pid));
+                auto m = k_.procs().members_of(g);
+                if (m.empty()) return eno(Errno::esrch);
+                return Outcome::raise_group(-g, signum, std::move(m));
+            }
+            if (!r.arg[2] || signum == 0) return sig_checked(pid, signum);
+            if (const Errno e = may_signal(pid, signum); e != Errno::ok) return eno(e);
+            const int rc = mem_.queue_signal(global_of_view(pid), signum, info.data());
+            return rc < 0 ? eno(wire::errno_from_host(-rc)) : val(0);
+        } else {
+            return fwd();
+        }
+    }
+
+    // ptrace_may_access(PTRACE_MODE_ATTACH): may the caller trace, or read and
+    // write the memory of, this process? CAP_SYS_PTRACE, or the same uids;
+    // then Yama (scope 1: only descendants without the capability).
+    [[nodiscard]] Errno may_attach(std::int32_t pid) {
+        const auto& m = me();
+        auto g = global_of_view(pid);
+        // a thread has no entry of its own: its process answers
+        // (a debugger attaches to every thread, one by one)
+        if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
+        const auto* t = g > 0 ? k_.procs().find(g) : nullptr;
+        if (creds::capable(m, 19 /*CAP_SYS_PTRACE*/)) return Errno::ok;
+        if (!t) return Errno::esrch;
+        if (g == ids().pid) return Errno::ok;
+        if (t->uids[0] != m.uids[0] || t->uids[1] != m.uids[0] || t->uids[2] != m.uids[0] ||
+            t->gids[0] != m.gids[0] || t->gids[1] != m.gids[0] || t->gids[2] != m.gids[0])
+            return Errno::eperm;
+        int scope = 1;
+        if (std::FILE* f = host::fopen_cloexec("/proc/sys/kernel/yama/ptrace_scope", "r")) {
+            if (std::fscanf(f, "%d", &scope) != 1) scope = 1;
+            std::fclose(f);
+        }
+        if (scope >= 2) return Errno::eperm;
+        if (scope < 1) return Errno::ok;
+        bool below = false;
+        for (std::int32_t p = g, hops = 0; p > 1 && hops < 4096; ++hops) {
+            const auto* pi = k_.procs().find(p);
+            if (!pi) break;
+            if (pi->ppid == ids().pid) { below = true; break; }
+            p = pi->ppid;
+        }
+        // ...or the target named us (PR_SET_PTRACER)
+        if constexpr (requires { mem_.ptracer_allows(0); }) {
+            if (!below) below = mem_.ptracer_allows(pid);
+        } else if (const auto it = ptracers_.find(g); !below && it != ptracers_.end()) {
+            // that process, or anything it started
+            below = it->second == -1;
+            for (std::int32_t p = ids().pid, hops = 0; !below && p > 0 && hops < 4096; ++hops) {
+                below = p == it->second;
+                const auto* pi = k_.procs().find(p);
+                p = pi ? pi->ppid : 0;
+            }
+        }
+        return below ? Errno::ok : Errno::eperm;
+    }
+
+    // process_vm_readv/writev(pid, local, liovcnt, remote, riovcnt, flags)
+    [[nodiscard]] Outcome do_process_vm(const Regs& r, bool write) {
+#if defined(__linux__)
+        if constexpr (requires { mem_.vm_transfer(0, std::span<const ::iovec>{}, std::span<const ::iovec>{}, false); }) {
+            if (r.arg[5] != 0) return eno(Errno::einval);
+            std::vector<::iovec> v[2];
+            for (const int i : {0, 1}) {
+                const std::uint64_t n = r.arg[static_cast<std::size_t>(2 + 2 * i)];
+                if (n > 1024 /*UIO_MAXIOV*/) return eno(Errno::einval);
+                v[i].resize(static_cast<std::size_t>(n));
+                if (n && !mem_.copy_in(uaddr(r.arg[static_cast<std::size_t>(1 + 2 * i)]),
+                                       std::as_writable_bytes(std::span{v[i]})))
+                    return eno(Errno::efault);
+                std::uint64_t sum = 0;
+                for (const auto& e : v[i]) {
+                    if (static_cast<std::int64_t>(e.iov_len) < 0) return eno(Errno::einval);
+                    sum += e.iov_len;
+                }
+                if (i == 0 && sum == 0) return val(0);
+            }
+            const auto pid = static_cast<std::int32_t>(r.arg[0]);
+            const std::int32_t g = pid > 0 ? global_of_view(pid) : 0;
+            if (g <= 0 || (!k_.procs().find(g) && !k_.procs().thread_group_of(g))) return eno(Errno::esrch);
+            if (const Errno e = may_attach(pid); e != Errno::ok) return eno(e);
+            const std::int64_t n = mem_.vm_transfer(g, v[0], v[1], write);
+            return n < 0 ? eno(wire::errno_from_host(static_cast<int>(-n))) : val(n);
+        }
+#else
+        (void)r; (void)write;
+#endif
+        return fwd();
     }
     static Outcome eno(Errno e) { return Outcome::error(e); }
 
@@ -1851,6 +2249,9 @@ private:
             case Sysno::unlinkat:   return bits(2, 0x200);                  // REMOVEDIR
             case Sysno::fchownat:   return bits(4, 0x1100);                 // EMPTY_PATH|NOFOLLOW
             case Sysno::fchmodat2:  return bits(3, 0x1100);
+            case Sysno::execveat:   return bits(4, 0x1100);
+            case Sysno::newfstatat: return bits(3, 0x7900);   // NOFOLLOW|NO_AUTOMOUNT|EMPTY_PATH|STATX_SYNC_TYPE
+            case Sysno::statx:      return bits(2, 0x7900) || (r.arg[2] & 0x6000) == 0x6000 || (r.arg[3] & 0x80000000u);
             case Sysno::linkat:     return bits(4, 0x1400);                 // EMPTY_PATH|SYMLINK_FOLLOW
             case Sysno::renameat2:  return bits(4, 7) || ((r.arg[4] & 2) && (r.arg[4] & 5));
             default: return false;
@@ -1912,6 +2313,35 @@ private:
         }
     }
 
+    // Does the walk to this path (its last name aside) go through more than
+    // 40 symlinks? Only a path of that many names can, short of a cycle,
+    // which the resolver finds itself.
+    [[nodiscard]] bool too_many_links(const Regs& r, int path, int dirfd) {
+        if (null_path_arg(r, path)) return false;
+        const std::string raw = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)]));
+        if (std::count(raw.begin(), raw.end(), '/') < 40) return false;
+        Regs q = r;
+        if (dirfd >= 0) q.arg[0] = r.arg[static_cast<std::size_t>(dirfd)];
+        std::string cur = raw.front() == '/' ? root_dir() : dir_base(q, dirfd >= 0);
+        const std::size_t last = raw.find_last_not_of('/');
+        int links = 0;
+        for (std::size_t i = 0; i < raw.size();) {
+            i = raw.find_first_not_of('/', i);
+            if (i == std::string::npos) break;
+            const std::size_t e = std::min(raw.find('/', i), raw.size());
+            if (e > last) break;
+            cur = k_.files().normalize_in_root(cur + "/" + raw.substr(i, e - i));
+            const auto pc = k_.files().classify(cur, false, /*follow=*/false);
+            if (pc.realm != kernel::Realm2::host_backed) return false;
+            if (host_path_is_symlink(pc.host_path)) {
+                if (++links > 40) return true;
+                cur = k_.files().resolve_links(cur);
+            }
+            i = e;
+        }
+        return false;
+    }
+
     // What the kernel says about a call's paths before it judges what they
     // name: EFAULT for a pointer it can't read, EBADF or ENOTDIR for a bad
     // directory fd, EACCES for a directory on the way the caller can't search
@@ -1924,11 +2354,21 @@ private:
         if (a.path < 0) return Errno::ok;
         if (bad_before_walk(sc, r)) return Errno::einval;
         const bool symlink = sc == Sysno::symlink || sc == Sysno::symlinkat;
+        // no path at all: utimensat takes that to mean the fd, and so do the
+        // stats when they are told an empty one may
+        const bool null_ok = sc == Sysno::utimensat || sc == Sysno::futimesat ||
+                             (sc == Sysno::newfstatat && (r.arg[3] & 0x1000)) || (sc == Sysno::statx && (r.arg[2] & 0x1000));
+        if (!null_ok && ((symlink && null_path_arg(r, 0)) || null_path_arg(r, a.path) ||
+                         (a.path2 >= 0 && null_path_arg(r, a.path2))))
+            return Errno::efault;
         if ((symlink && bad_cstr(r, 0)) || bad_cstr(r, a.path) || (a.path2 >= 0 && bad_cstr(r, a.path2)))
             return Errno::efault;
         if (symlink && empty_cstr_arg(r, 0)) return Errno::ok;        // ENOENT, nothing is walked
         auto one = [&](int path, int dirfd) {
+            if (!null_path_arg(r, path) && read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)])).size() >= 4096)
+                return Errno::enametoolong;
             if (const Errno e = dirfd_error(r, path, dirfd); e != Errno::ok) return e;
+            if (too_many_links(r, path, dirfd)) return Errno::eloop;
             if (privileged() || !walk_denied(r, path, dirfd)) return Errno::ok;
             return path_too_long_ ? Errno::enametoolong : Errno::eacces;
         };
@@ -1956,7 +2396,8 @@ private:
             const auto pc = k_.files().classify(dir);
             struct ::stat st{};
             if (pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty() &&
-                k_.files().in_overlay(pc.host_path) && ::stat(pc.host_path.c_str(), &st) == 0 &&
+                (k_.files().in_overlay(pc.host_path) || k_.files().in_scratch(pc.host_path)) &&
+                ::stat(pc.host_path.c_str(), &st) == 0 &&
                 S_ISDIR(st.st_mode) && !(st.st_mode & S_IXOTH)) {
                 d.closed = true;
                 d.mode = st.st_mode & 07777u;
@@ -2016,7 +2457,7 @@ private:
         if (first_dot == 0) {
             if (comps.size() > 1) return Errno::ok;
             const std::string base =
-                (!raw.empty() && raw.front() == '/') ? std::string{"/"}
+                (!raw.empty() && raw.front() == '/') ? root_dir()
                                                      : dir_base(r, at);
             auto pc = k_.files().classify(base, /*for_write=*/false,
                                           /*follow=*/true);
@@ -2030,7 +2471,7 @@ private:
         // Rebuild the guest path one component at a time, up to the dot, and
         // require each to be a real directory.
         std::string cur = (!raw.empty() && raw.front() == '/')
-                              ? std::string{"/"}
+                              ? root_dir()
                               : std::string{dir_base(r, at)};
         for (std::size_t i = 0; i < first_dot; ++i) {
             if (cur.empty() || cur.back() != '/') cur += '/';
@@ -2064,6 +2505,11 @@ private:
         }
         std::string_view c = k_.files().cwd();
         return c.empty() ? std::string{"/"} : std::string{c};
+    }
+    // Where the caller's own absolute paths start: "/", or its chroot.
+    [[nodiscard]] std::string root_dir() {
+        const std::string& r = k_.files().root();
+        return r.empty() ? std::string{"/"} : r;
     }
 
     // Is the PARENT directory of this host path searchable? A name cannot be
@@ -2252,7 +2698,7 @@ private:
                                   : std::string_view{};
         // /proc/self/cwd/.. is the parent of the cwd, not /proc/self: swap
         // the link for its target before the .. walk folds it lexically
-        if (raw.starts_with("/proc/") && raw.find("/..") != std::string::npos) {
+        if (raw.starts_with("/proc/") && raw.find("/..") != std::string::npos && k_.files().root().empty()) {
             const auto s1 = raw.find('/', 6);
             const auto s2 = s1 == std::string::npos ? s1 : raw.find('/', s1 + 1);
             if (s2 != std::string::npos) {
@@ -2262,7 +2708,7 @@ private:
                         return resolve_raw(r, tgt + raw.substr(s2), at, follow_leaf);
             }
         }
-        std::string abs = k_.files().absolutize(raw, dir);
+        std::string abs = k_.files().out_of_root(k_.files().absolutize(raw, dir));
         // A synthesized symlink at the leaf (/dev/stdin -> /proc/self/fd/0)
         // is followed like any link when the call follows: opening
         // /dev/stdout opens the guest's fd 1.
@@ -2270,7 +2716,7 @@ private:
             for (int hops = 0; hops < 8; ++hops) {
                 auto vf = k_.files().produce(abs);
                 if (!vf || vf->symlink_target.empty() || vf->symlink_target == "(proc-link)") break;
-                abs = k_.files().absolutize(vf->symlink_target, "/dev");
+                abs = k_.files().out_of_root(k_.files().absolutize(vf->symlink_target, "/dev"));
             }
         }
         return expand_proc_links(bind_proc_self(std::move(abs)), follow_leaf);
@@ -2456,7 +2902,7 @@ private:
         constexpr std::uint64_t kNoXdev = 0x01, kNoMagic = 0x02, kNoSym = 0x04,
                                 kBeneath = 0x08, kInRoot = 0x10;
         const bool scoped = resolve & (kBeneath | kInRoot);
-        const std::string root = (resolve & kInRoot) ? base : std::string{"/"};
+        const std::string root = (resolve & kInRoot) ? base : root_dir();
         auto split = [](std::string_view p, std::vector<std::string>& out) {
             std::vector<std::string> comps;
             for (std::size_t i = 0, n = 0; i <= p.size(); ++i)
@@ -2580,6 +3026,9 @@ private:
             if (const Errno e = dot_prefix_error(r, path_arg, at); e != Errno::ok)
                 return eno(e);
         std::string abs = walked ? resolve_raw(r, *walked, at) : resolve_arg(r, path_arg, at);
+        if constexpr (requires { mem_.host_tid_of(0); })
+            if (!wire::has_for(arch_, flags, wire::OpenFlag::nofollow))
+                if (auto ns = open_ns_file(abs, flags, path_arg)) return std::move(*ns);
         // Write intent (O_WRONLY / O_RDWR / O_CREAT / O_TRUNC) selects the
         // overlay upper layer.
         // Guest open flags come from abi/wire/open_flags.hpp -- the one
@@ -2722,6 +3171,15 @@ private:
             if (abs == "/dev/tty" && pc.host_path == "/dev/tty" && caller_ctty() < 0)
                 return eno(Errno::enxio);
             pending_new_ = wire::has(flags, wire::OpenFlag::creat) && !guest_exists(abs);
+            pending_setid_ = 0;
+            if (pending_new_ || wire::is_tmpfile(arch_, flags)) {
+                const std::size_t next = static_cast<std::size_t>(path_arg) + 1;
+                const std::uint64_t mode = decode(arch_, r.nr) == Sysno::creat ? r.arg[next]
+                                         : decode(arch_, r.nr) == Sysno::openat2 ? get_u64(r.arg[next] + 8)
+                                         : r.arg[next + 1];
+                if ((mode & 06000u) && creds::capable(me(), creds::kCapFsetid))
+                    pending_setid_ = static_cast<std::uint32_t>(mode) & 07777u & ~guest_umask();
+            }
             // creating a name writes its directory, like mkdir and unlink
             if (pending_new_ && !privileged())
                 if (Errno e = dir_entry_allowed(abs, false); e != Errno::ok) return eno(e);
@@ -2754,6 +3212,20 @@ private:
                         if (m != rec->mode) k_.files().meta().set_mode(abs, m);
                     }
             }
+            // A device node of mknod's: the device, for the few there are in
+            // here; anything else has no driver behind it.
+            if (!k_.files().meta().empty() && !wire::has_for(arch_, flags, wire::OpenFlag::path))
+                if (const auto rec = k_.files().meta().lookup(abs);
+                    rec && (rec->have & (kernel::MetaRecord::kChr | kernel::MetaRecord::kBlk))) {
+                    const std::uint32_t id = rec->major << 8 | rec->minor;
+                    const char* dev = !(rec->have & kernel::MetaRecord::kChr) || rec->minor > 255 ? nullptr
+                                      : id == 0x103 ? "/dev/null" : id == 0x105 ? "/dev/zero" : id == 0x107 ? "/dev/full"
+                                      : id == 0x108 ? "/dev/random" : id == 0x109 ? "/dev/urandom" : nullptr;
+                    if (!dev) return eno(Errno::enxio);
+                    pending_open_ = dev;
+                    pending_flags_ = flags;
+                    return Redirect{PathArg{path_arg, dev}};
+                }
             // An emulated FIFO opens onto its shared pipe instead (only the
             // Linux launcher turns the emulation on; see fifo_open).
 #if defined(__linux__)
@@ -2817,8 +3289,10 @@ private:
             //
             // O_TRUNC counts even with O_RDONLY since it mutates, which is
             // why writable() is the test rather than the access-mode bits.
+            // O_CREAT alone doesn't: the file is there, nothing is created.
             const std::string& vpw = pc.virtual_path.empty() ? abs : pc.virtual_path;
-            if (for_write && !virtual_is_writable(vpw)) return eno(Errno::eacces);
+            if (((flags & 3) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && !virtual_is_writable(vpw))
+                return eno(Errno::eacces);
             if ((flags & 3) != 1 /*not O_WRONLY*/ && virtual_is_write_only(vpw))
                 return eno(Errno::eacces);
             // Follow a cross-mount symlink to the RESOLVED virtual path (e.g.
@@ -2941,7 +3415,7 @@ private:
                     const std::string_view hp = line.substr(slash + 1);
                     out.append(head);
                     if (auto g = k_.files().guest_path_of(hp); !g.empty())
-                        out.append(g);
+                        out.append(k_.files().as_seen(g).value_or(g));
                     else
                         out.append(hp);   // not ours: a host lib, leave it
                 }
@@ -2960,6 +3434,12 @@ private:
     // exactly as a stat by path reports it.
     [[nodiscard]] Outcome stat_fd(int fd, UAddr buf, bool statx) {
         const std::string gp{k_.files().path_of_fd(fd)};
+        if (gp.ends_with(']') && gp.find(":[") < 16) {
+            // a namespace (open_ns_file): its inode number is its identity
+            auto h = synth_hstat(false, 0, false);
+            h.ino = std::strtoull(gp.c_str() + gp.find('[') + 1, nullptr, 10);
+            return statx ? write_statx(buf, h) : write_statbuf(buf, h);
+        }
         if (!gp.empty()) {
             auto pc = k_.files().classify(gp);
             // Reached through a cross-mount link (/etc/mtab ->
@@ -3038,6 +3518,7 @@ private:
 
         std::string abs = resolve_raw(r, raw, at, follow);
         auto pc = k_.files().classify(abs, /*for_write=*/false, follow);
+        if (pc.realm == kernel::Realm2::host_backed) abs = record_name(std::move(abs), pc.host_path);
 
         // "/etc/passwd/" must be ENOTDIR. The Redirect below hands the host a
         // NORMALIZED path with the slash already stripped, so the host kernel
@@ -3137,6 +3618,7 @@ private:
         // target's type ("regular file") and made git's symlink probe fail.
         auto pc = k_.files().classify(abs, /*for_write=*/false, /*follow=*/!nofollow);
         if (pc.realm == kernel::Realm2::host_backed) {
+            abs = record_name(std::move(abs), pc.host_path);
             if (auto fast = fast_stat(pc.host_path, abs))
                 return write_statx(uaddr(r.arg[4]), *fast, abs);
             return Redirect{PathArg{1, std::move(pc.host_path)}}
@@ -3190,6 +3672,7 @@ private:
             if (sc == Sysno::access || sc == Sysno::faccessat || sc == Sysno::faccessat2) {
                 const int want = static_cast<int>(r.arg[static_cast<std::size_t>(path_arg) + 1] & 7u);
                 if (want != 0 && guest_exists(abs)) {
+                    if ((want & 2) && read_only_file(abs)) return eno(Errno::erofs);
                     if (!guest_may(abs, want)) return eno(Errno::eacces);
                     if (!(want & 1)) return val(0);
                 }
@@ -3249,7 +3732,7 @@ private:
             const std::size_t cap0 = static_cast<std::size_t>(r.arg[bi0 + 1]);
             if (static_cast<std::int64_t>(r.arg[bi0 + 1]) <= 0) return eno(Errno::einval);
             if (std::string tgt = proc_symlink_target(p); !tgt.empty())
-                return write_link(buf0, cap0, tgt);
+                return write_link(buf0, cap0, k_.files().as_seen(tgt).value_or(tgt));
             auto pc = k_.files().classify(p, /*for_write=*/false, /*follow=*/false);
             if (pc.realm == kernel::Realm2::host_backed) {
                 char tgt[4096];
@@ -3295,9 +3778,8 @@ private:
         // rebind can erase the link. Found by the differential harness.
         {
             const std::string pre = kernel::FileNamespace::normalize(
-                k_.files().absolutize(raw0,
-                                      at ? dir_of(static_cast<std::int64_t>(r.arg[0]))
-                                         : std::string_view{}));
+                k_.files().out_of_root(k_.files().absolutize(
+                    raw0, at ? dir_of(static_cast<std::int64_t>(r.arg[0])) : std::string_view{})));
             const std::size_t bi0 = static_cast<std::size_t>(path_arg) + 1;
             const auto id = ids();
             const auto vp = k_.procs().view_pid(id.pid), vt = k_.procs().view_pid(id.tid);
@@ -3331,7 +3813,7 @@ private:
         std::size_t cap = static_cast<std::size_t>(r.arg[bi + 1]);
 
         if (std::string tgt = proc_symlink_target(abs); !tgt.empty())
-            return write_link(buf, cap, tgt);
+            return write_link(buf, cap, k_.files().as_seen(tgt).value_or(tgt));
 
         auto pc = k_.files().classify(abs, /*for_write=*/false, /*follow=*/false);
         if (pc.realm == kernel::Realm2::host_backed) {
@@ -3446,7 +3928,10 @@ private:
                                 if (std::string c = mem_.cwd_of_pid(pid); !c.empty()) return c;
                         return std::string{k_.files().cwd()};
                     }
-                    if (tail == "root") return "/";
+                    if (tail == "root") {
+                        const std::string rt = k_.files().root_of(pid);
+                        return rt.empty() ? std::string{"/"} : rt;
+                    }
                     // /proc/<pid>/fd/N -> the GUEST-namespace path the fd was
                     // opened as. Without this the readlink falls to the host
                     // procfs redirect and leaks the real host fd target — for
@@ -3589,8 +4074,28 @@ private:
     }
 
     [[nodiscard]] Outcome path_exec(const Regs& r, int path_arg) {
-        if (empty_path_arg(r, path_arg)) return eno(Errno::enoent);
-        std::string abs = resolve_arg(r, path_arg, path_arg == 1);
+        std::string abs;
+        if (path_arg == 1 && empty_cstr_arg(r, 1) && wire::has_at(r.arg[4], wire::AtFlag::empty_path)) {
+            // execveat(fd, "", ..., AT_EMPTY_PATH), which is fexecve(3): the
+            // file the fd is open on. One with no name we know (a memfd) is
+            // the host's to run.
+            const int fd = static_cast<std::int32_t>(r.arg[0]);
+            if (fd == wire::kAtFdCwd) return eno(Errno::eacces);
+            if constexpr (requires { mem_.host_tid(); }) {
+                struct ::stat st{};
+                if (host_fstat(fd, st) != Errno::ok) return eno(Errno::ebadf);
+            }
+            abs = std::string{k_.files().path_of_fd(fd)};
+            if (abs.empty() || !guest_exists(abs)) return fwd();
+        } else {
+            if (empty_path_arg(r, path_arg)) return eno(Errno::enoent);
+            const bool nofollow = path_arg == 1 && wire::has_at(r.arg[4], wire::AtFlag::symlink_nofollow);
+            abs = resolve_arg(r, path_arg, path_arg == 1, !nofollow);
+            if (nofollow) {
+                const auto lc = k_.files().classify(abs, false, /*follow=*/false);
+                if (lc.realm == kernel::Realm2::host_backed && host_path_is_symlink(lc.host_path)) return eno(Errno::eloop);
+            }
+        }
         auto pc = k_.files().classify(abs);
         // Should this exec get `--overwrite "*"` appended? Only when the
         // program is pacman AND the transparent-overwrite mode is on
@@ -3679,7 +4184,7 @@ private:
                 ExecInterp ei{path_arg,
                               ipc.realm == kernel::Realm2::host_backed
                                   ? std::move(ipc.host_path) : interp,
-                              abs};
+                              k_.files().as_seen(abs).value_or(abs)};
                 ei.extra_args = std::move(extra);
                 return ei;
             }
@@ -3709,7 +4214,7 @@ private:
                     // ld.so opens its program argument through redirected
                     // openat, so pass the interpreter's GUEST path (si_abs),
                     // not its host path — else ld re-translates and double-roots.
-                    prefix.push_back(std::move(si_abs));
+                    prefix.push_back(k_.files().as_seen(si_abs).value_or(si_abs));
                 } else {
                     interp_host = std::move(si_host);   // static interpreter
                 }
@@ -3718,7 +4223,7 @@ private:
                 // given to execve, so $0 / sys.argv[0] read "./s2". A
                 // relative path only resolves if the host cwd is the guest's,
                 // so fall back to the absolute one when it isn't.
-                std::string script = abs;
+                std::string script = k_.files().as_seen(abs).value_or(abs);
                 const std::string given = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)]));
                 if (!given.empty() && given.front() != '/') {
                     const auto cc = k_.files().classify(std::string{k_.files().cwd()});
@@ -3761,7 +4266,8 @@ private:
             if (rc != 0)            return eno(Errno::enoent);
             if (!S_ISDIR(st.st_mode)) return eno(Errno::enotdir);
         }
-        k_.files().set_cwd(abs);
+        // the directory itself, not the symlink it was reached by
+        k_.files().set_cwd(k_.files().canonical(abs));
         // Move the host cwd too, best effort and answer ignored, so an
         // over-long cwd-relative path can be rebased on it (see
         // rebase_on_dirfd). The guest's answer is the check above.
@@ -3808,15 +4314,10 @@ private:
         return fwd();
     }
 
-    // chroot(path): a guest chroot would chroot our real HOST child to an
-    // UNTRANSLATED host path — either failing (unprivileged) or, worse,
-    // escaping linuxity's namespace onto the host tree. linuxity already
-    // confines the guest by translating every path through the rootfs, so we
-    // accept chroot as a satisfied no-op: verify the target exists in the
-    // guest namespace (so a bogus chroot still ENOENTs like the real call),
-    // then report success without touching the host process. Programs that
-    // chroot-then-serve (sshd, some init scripts) proceed believing they are
-    // jailed; the jail is linuxity itself.
+    // chroot(path): the host's root stays where it is (the guest's paths are
+    // translated, and an unprivileged host process couldn't chroot anyway).
+    // What moves is where this process's paths start in the guest's tree; see
+    // FileNamespace::set_root. The cwd stays, as on Linux.
     [[nodiscard]] Outcome do_chroot(const Regs& r) {
         std::string abs = k_.files().absolutize(read_cstr(uaddr(r.arg[0])),
                                                 k_.files().cwd());
@@ -3832,6 +4333,7 @@ private:
         }
         if (!guest_may(k_.files().resolve_links(abs), 1)) return eno(Errno::eacces);
         if (!creds::capable(me(), 18 /*CAP_SYS_CHROOT*/)) return eno(Errno::eperm);
+        k_.files().set_root(abs);
         return val(0);
     }
 
@@ -3951,10 +4453,17 @@ private:
         // the file name against "security." instead of the attribute.
         if (for_write) {
             std::string name = read_string(uaddr(r.arg[at ? 3 : 1]));
-            if (name.rfind("security.", 0) == 0 ||
-                name.rfind("system.",   0) == 0 ||
-                name.rfind("trusted.",  0) == 0)
-                return val(0);
+            if (name.starts_with("system.") || (at && shadow_xattr(name))) return val(0);
+#if defined(__linux__)
+            if (shadow_xattr(name)) {
+                const auto wc = k_.files().classify(abs, /*for_write=*/true, follow, Wi::copy_leaf);
+                if (wc.realm == kernel::Realm2::virtual_file) return eno(Errno::enotsup);
+                if (wc.host_path.empty()) return eno(wc.error);
+                return shadow_xattr_write(r, name, wc.host_path, follow);
+            }
+#else
+            if (shadow_xattr(name)) return val(0);
+#endif
         }
         auto pc = for_write
             ? k_.files().classify(abs, /*for_write=*/true, follow, Wi::copy_leaf)
@@ -3979,32 +4488,145 @@ private:
     }
 
 #if defined(__linux__)
+    // security.* and trusted.* attributes need privilege the guest's root has
+    // and linuxity's host user doesn't, so they are kept under a user.* name:
+    // what the guest set, it reads back and finds listed under its own name.
+    static constexpr std::string_view kShadowXattr = "user.linuxity.";
+    [[nodiscard]] Outcome shadow_xattr_write(const Regs& r, const std::string& name, const std::string& host, bool follow) {
+        const auto sc = decode(arch_, r.nr);
+        if (!creds::capable(me(), name == "security.capability" ? 31 /*CAP_SETFCAP*/ : 21 /*CAP_SYS_ADMIN*/))
+            return eno(Errno::eperm);
+        const std::string key = *shadow_xattr(name);
+        int rc = 0;
+        if (sc == Sysno::removexattr || sc == Sysno::lremovexattr || sc == Sysno::fremovexattr) {
+            rc = follow ? ::removexattr(host.c_str(), key.c_str()) : ::lremovexattr(host.c_str(), key.c_str());
+            if (rc != 0 && !follow) {
+                struct ::stat st{};
+                if (::lstat(host.c_str(), &st) == 0)
+                    if (const auto l = link_xattrs_.find({st.st_dev, st.st_ino}); l != link_xattrs_.end())
+                        return l->second.erase(name) ? val(0) : eno(Errno::enodata);
+            }
+        } else {
+            const std::uint64_t size = r.arg[3];
+            const int flags = static_cast<int>(r.arg[4]);
+            if (flags & ~3) return eno(Errno::einval);
+            if (size > 65536) return eno(Errno::e2big);
+            std::vector<std::byte> v(static_cast<std::size_t>(size));
+            if (size && !mem_.copy_in(uaddr(r.arg[2]), v)) return eno(Errno::efault);
+            rc = follow ? ::setxattr(host.c_str(), key.c_str(), v.data(), v.size(), flags)
+                        : ::lsetxattr(host.c_str(), key.c_str(), v.data(), v.size(), flags);
+            // on a symlink or a device: remembered here, by inode, for as
+            // long as this environment is up
+            if (struct ::stat st{}; rc != 0 && errno == EPERM && !follow && ::lstat(host.c_str(), &st) == 0) {
+                auto& have = link_xattrs_[{st.st_dev, st.st_ino}];
+                if ((flags & 1 /*XATTR_CREATE*/) && have.count(name)) return eno(Errno::eexist);
+                if ((flags & 2 /*XATTR_REPLACE*/) && !have.count(name)) return eno(Errno::enodata);
+                have[name].assign(reinterpret_cast<const char*>(v.data()), v.size());
+                return val(0);
+            }
+        }
+        // a symlink or a device takes no user.* attributes, some filesystems
+        // none at all: accepted and forgotten, so unpacking a package works
+        if (rc != 0 && errno != EPERM && errno != ENOTSUP && errno != EACCES) return eno(wire::errno_from_host(errno));
+        return val(0);
+    }
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::map<std::string, std::string>> link_xattrs_;
+    // The f*xattr calls: the same, on the file the guest's fd is open on.
+    [[nodiscard]] Outcome fd_xattr(const Regs& r, Sysno sc) {
+        if constexpr (requires { mem_.host_tid(); }) {
+            const int fd = static_cast<int>(r.arg[0]);
+            struct ::stat st{};
+            if (host_fstat(fd, st) != Errno::ok || fd_is_o_path(fd)) return eno(Errno::ebadf);
+            const std::string host = "/proc/" + std::to_string(mem_.host_tid()) + "/fd/" + std::to_string(fd);
+            if (sc == Sysno::flistxattr) return host_xattr_read(r, sc, host);
+            const std::string name = read_string(uaddr(r.arg[1]));
+            if (!shadow_xattr(name)) return name.starts_with("system.") && sc != Sysno::fgetxattr ? val(0) : fwd();
+            return sc == Sysno::fgetxattr ? host_xattr_read(r, sc, host) : shadow_xattr_write(r, name, host, true);
+        }
+        return fwd();
+    }
     // getxattr/lgetxattr/listxattr/llistxattr on a host path, done by us and
     // copied out. Same errors the kernel would give the guest: we run as the
     // same host user it does.
     [[nodiscard]] Outcome host_xattr_read(const Regs& r, Sysno sc, const std::string& host) {
-        const bool list = sc == Sysno::listxattr || sc == Sysno::llistxattr;
+        const bool list = sc == Sysno::listxattr || sc == Sysno::llistxattr || sc == Sysno::flistxattr;
         const bool nofollow = sc == Sysno::llistxattr || sc == Sysno::lgetxattr;
         // list(path, buf, size); get(path, name, buf, size)
         const UAddr buf = uaddr(r.arg[list ? 1 : 2]);
         const auto cap = static_cast<std::size_t>(std::min<std::uint64_t>(r.arg[list ? 2 : 3], 1u << 16));
         std::string name;
         if (!list) name = read_string(uaddr(r.arg[1]));
+        if (list) {
+            std::vector<char> raw(1u << 16);
+            const ::ssize_t n = nofollow ? ::llistxattr(host.c_str(), raw.data(), raw.size())
+                                         : ::listxattr(host.c_str(), raw.data(), raw.size());
+            if (n < 0) return eno(wire::errno_from_host(errno));
+            std::string seen;
+            const bool admin = creds::capable(me(), 21 /*CAP_SYS_ADMIN*/);
+            for (std::string_view l{raw.data(), static_cast<std::size_t>(n)}; !l.empty();) {
+                std::string_view one = l.substr(0, l.find('\0'));
+                l.remove_prefix(std::min(one.size() + 1, l.size()));
+                if (one.starts_with(kShadowXattr)) one.remove_prefix(kShadowXattr.size());
+                if (one.starts_with("trusted.") && !admin) continue;
+                seen.append(one).push_back('\0');
+            }
+            if (nofollow && !link_xattrs_.empty())
+                if (struct ::stat st{}; ::lstat(host.c_str(), &st) == 0)
+                    if (const auto l = link_xattrs_.find({st.st_dev, st.st_ino}); l != link_xattrs_.end())
+                        for (const auto& [k, _] : l->second)
+                            if (admin || !k.starts_with("trusted.")) seen.append(k).push_back('\0');
+            if (cap && seen.size() > cap) return eno(Errno::erange);
+            if (cap && !seen.empty() && !mem_.copy_out(buf, std::as_bytes(std::span{seen}))) return eno(Errno::efault);
+            return val(static_cast<std::int64_t>(seen.size()));
+        }
+        if (const auto key = shadow_xattr(name)) {
+            if (name.starts_with("trusted.") && !creds::capable(me(), 21)) return eno(Errno::enodata);
+            if (nofollow && !link_xattrs_.empty())
+                if (struct ::stat st{}; ::lstat(host.c_str(), &st) == 0)
+                    if (const auto l = link_xattrs_.find({st.st_dev, st.st_ino}); l != link_xattrs_.end())
+                        if (const auto x = l->second.find(name); x != l->second.end()) {
+                            if (cap && x->second.size() > cap) return eno(Errno::erange);
+                            if (cap && !mem_.copy_out(buf, std::as_bytes(std::span{x->second}))) return eno(Errno::efault);
+                            return val(static_cast<std::int64_t>(x->second.size()));
+                        }
+            // one the host really has (an SELinux label) reads as ever
+            if ((nofollow ? ::lgetxattr(host.c_str(), key->c_str(), nullptr, 0)
+                          : ::getxattr(host.c_str(), key->c_str(), nullptr, 0)) >= 0)
+                name = *key;
+        }
         std::vector<std::byte> out(cap);
         void* p = cap ? out.data() : nullptr;
-        const ::ssize_t n = list ? (nofollow ? ::llistxattr(host.c_str(), static_cast<char*>(p), cap)
-                                             : ::listxattr(host.c_str(), static_cast<char*>(p), cap))
-                                 : (nofollow ? ::lgetxattr(host.c_str(), name.c_str(), p, cap)
-                                             : ::getxattr(host.c_str(), name.c_str(), p, cap));
+        const ::ssize_t n = nofollow ? ::lgetxattr(host.c_str(), name.c_str(), p, cap)
+                                     : ::getxattr(host.c_str(), name.c_str(), p, cap);
         if (n < 0) return eno(wire::errno_from_host(errno));
         if (cap && n > 0 && !mem_.copy_out(buf, {out.data(), static_cast<std::size_t>(n)}))
             return eno(Errno::efault);
         return val(n);
     }
+#else
+    [[nodiscard]] Outcome fd_xattr(const Regs& r, Sysno sc) {
+        if (sc == Sysno::fgetxattr || sc == Sysno::flistxattr) return fwd();
+        const std::string name = read_string(uaddr(r.arg[1]));
+        return shadow_xattr(name) || name.starts_with("system.") ? val(0) : fwd();
+    }
 #endif
+    [[nodiscard]] static std::optional<std::string> shadow_xattr(const std::string& name) {
+        if (!name.starts_with("security.") && !name.starts_with("trusted.")) return std::nullopt;
+        return "user.linuxity." + name;
+    }
+    // A file (not a device or a pipe, which stay writable) on a read-only mount.
+    [[nodiscard]] bool read_only_file(const std::string& guest) {
+        if (!k_.files().read_only(guest)) return false;
+        const auto pc = k_.files().classify(guest);
+        struct ::stat st{};
+        return pc.realm == kernel::Realm2::host_backed && ::stat(pc.host_path.c_str(), &st) == 0 &&
+               (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
+    }
 
     [[nodiscard]] Outcome do_getcwd(const Regs& r) {
-        std::string_view cwd = k_.files().cwd();
+        // A cwd left outside by chroot has no name in there, and says so.
+        const std::string at{k_.files().cwd()};
+        const std::string cwd = k_.files().as_seen(at).value_or("(unreachable)" + at);
         std::size_t need = cwd.size() + 1;
         std::size_t cap = static_cast<std::size_t>(r.arg[1]);
         // A buffer too small for the path is ERANGE, not EINVAL. glibc's
@@ -4015,7 +4637,7 @@ private:
         if (cap < need) return eno(Errno::erange);
         // The current directory was removed: Linux's getcwd says ENOENT
         // (the dentry is unlinked), it doesn't hand back a dead name.
-        if (const auto pc = k_.files().classify(std::string{cwd});
+        if (const auto pc = k_.files().classify(at);
             pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty() &&
             pc.host_path.size() < host::kHostPathMax && !host_path_is_dir(pc.host_path))
             return eno(Errno::enoent);
@@ -4157,7 +4779,97 @@ private:
         if (r.arg[1] == wire::bits(wire::Fcntl::dupfd) ||
             r.arg[1] == wire::bits(wire::Fcntl::dupfd_cloexec))
             return Forward{DupMirror{static_cast<int>(r.arg[0])}};
+#if defined(__linux__)
+        if constexpr (requires { mem_.host_tid_of(0); mem_.guest_pid_of_host(0); })
+            if (r.arg[1] == 8 || r.arg[1] == 9 || r.arg[1] == 15 || r.arg[1] == 16) return do_fcntl_owner(r);
+#endif
         return fwd();
+    }
+#if defined(__linux__)
+    // F_SETOWN/F_GETOWN[_EX]: who gets the fd's SIGIO, by guest pid. The
+    // owner is the open file's, so linuxity sets it through its own copy of
+    // the fd. A process group is the guest's idea (the host has none of
+    // them): its leader gets the signal, and it reads back as it was set.
+    [[nodiscard]] Outcome do_fcntl_owner(const Regs& r) {
+        const int fd = static_cast<int>(r.arg[0]);
+        const std::uint64_t cmd = r.arg[1];
+        // the guest's own open file, which is what has an owner; opening it
+        // again through /proc would make another
+        const int h = fetch_guest_fd(fd);
+        if (h < 0) return fwd();
+        struct Close { int fd; ~Close() { ::close(fd); } } closer{h};
+        struct ::stat st{};
+        (void)::fstat(h, &st);
+        const std::pair<std::uint64_t, std::uint64_t> file{st.st_dev, st.st_ino};
+        if (cmd == 8 || cmd == 15) {
+            std::array<std::int32_t, 2> ex{1 /*F_OWNER_PID*/, static_cast<std::int32_t>(r.arg[2])};
+            if (cmd == 15) {
+                if (!mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{ex}))) return eno(Errno::efault);
+                if (ex[0] < 0 || ex[0] > 2) return eno(Errno::einval);
+            } else if (ex[1] < 0) {
+                if (ex[1] == INT32_MIN) return eno(Errno::einval);
+                ex = {2 /*F_OWNER_PGRP*/, -ex[1]};
+            }
+            ::pid_t host = 0;
+            if (ex[1] != 0) {
+                host = mem_.host_tid_of(global_of_view(ex[1]));
+                if (host <= 0) return eno(Errno::esrch);
+            }
+            if (ex[0] == 2) group_owned_[file] = ex[1];
+            else group_owned_.erase(file);
+            struct { int type; ::pid_t pid; } own{ex[0] == 0 ? 0 : 1, host};
+            return ::fcntl(h, 15 /*F_SETOWN_EX*/, &own) == 0 ? val(0) : eno(wire::errno_from_host(errno));
+        }
+        struct { int type; ::pid_t pid; } own{};
+        if (::fcntl(h, 16 /*F_GETOWN_EX*/, &own) != 0) return eno(wire::errno_from_host(errno));
+        const std::int32_t g = own.pid > 0 ? mem_.guest_pid_of_host(own.pid) : 0;
+        std::array<std::int32_t, 2> ex{own.type, g > 0 ? global_to_view(g) : 0};
+        if (const auto it = group_owned_.find(file); it != group_owned_.end() && g > 0) ex = {2, it->second};
+        if (cmd == 9) return val(ex[0] == 2 ? -ex[1] : ex[1]);
+        if (!mem_.copy_out(uaddr(r.arg[2]), std::as_bytes(std::span{ex}))) return eno(Errno::efault);
+        return val(0);
+    }
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::int32_t> group_owned_;
+#endif
+
+    // The name a file's recorded mode and owner are kept under: its own, not
+    // the symlink's (or the symlinked directory's) it was reached through.
+    [[nodiscard]] std::string record_name(std::string abs, const std::string& host) {
+        if (k_.files().meta().empty()) return abs;
+        std::string own = k_.files().guest_path_of(host);
+        return own.empty() || k_.files().links().has_aliases(host) ? abs : own;
+    }
+
+    // An open of /proc/<pid>/ns/<kind>: a real one of the host's (they answer
+    // the namespace ioctls), bound to the namespace it names NOW. An fd is
+    // passed to a child or outlives the process; the path alone would mean
+    // whatever that pid is in later.
+    [[nodiscard]] std::optional<Outcome> open_ns_file(const std::string& abs, std::uint64_t flags, int path_arg) {
+        if (!abs.starts_with("/proc/")) return std::nullopt;
+        const auto at = abs.find("/ns/");
+        if (at == std::string::npos) return std::nullopt;
+        const auto leaf = kernel::parse_ns_leaf(std::string_view{abs}.substr(at + 4));
+        if (!leaf) return std::nullopt;
+        const std::string who = abs.substr(6, at - 6);
+        std::int32_t g = ids().pid;
+        if (who != "self") {
+            if (who.empty() || who.size() > 9 || who.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+            g = global_of_view(std::atoi(who.c_str()));
+            if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
+        }
+        if (g <= 0 || !k_.procs().find(g)) return std::nullopt;
+        if ((flags & 3) != 0) return eno(Errno::eperm);
+        const auto set = k_.procs().ns_of(g);
+        const auto& reg = k_.procs().ns();
+        std::uint64_t id = reg.resolve(set, leaf->kind);
+        if (leaf->for_children)
+            if (const auto c = leaf->kind == kernel::NsKind::pid ? set.pid_for_children : set.time_for_children) id = c;
+        const std::string kind{kernel::kNsName[kernel::ns_index(leaf->kind)]};
+        const ::pid_t host = mem_.host_tid_of(g);
+        if (host <= 0) return std::nullopt;
+        pending_open_ = kind + ":[" + std::to_string(id) + "]";
+        pending_flags_ = flags;
+        return Redirect{PathArg{path_arg, "/proc/" + std::to_string(host) + "/ns/" + kind}};
     }
 
     // utimes/utimensat with a NULL path. That is not a missing argument -- it
@@ -4186,7 +4898,48 @@ private:
                 return eno(null_path ? Errno::efault : Errno::enoent);
             return fwd();
         }
-        return path_mut(r, path_arg, at, Wi::copy_leaf);
+        // The time belongs to the file a symlink points at (utimensat can say
+        // otherwise), and setting it takes the guest's leave: its owner sets
+        // any time, whoever may write to it can only touch it.
+        const bool nofollow = flags_arg >= 0 && wire::has_at(r.arg[static_cast<std::size_t>(flags_arg)],
+                                                             wire::AtFlag::symlink_nofollow);
+        std::string abs = resolve_arg(r, path_arg, at, !nofollow);
+        if (path_syntax(r, path_arg) != PathSyntax::ok || k_.files().under_virtual_mount(abs) || !guest_exists(abs))
+            return path_mut(r, path_arg, at, Wi::copy_leaf);
+        if (!nofollow) abs = k_.files().resolve_links(abs);
+        if (!guest_exists(abs)) return eno(resolve_failure_errno(abs, Errno::enoent));
+        if (k_.files().read_only(abs)) return eno(Errno::erofs);
+        if (!creds_may_chown_or_chmod(abs)) {
+            const std::uint64_t times = r.arg[static_cast<std::size_t>(path_arg) + 1];
+            bool now = times == 0;
+            if (!now && decode(arch_, r.nr) == Sysno::utimensat) {
+                std::array<std::int64_t, 4> t{};
+                if (!mem_.copy_in(uaddr(times), std::as_writable_bytes(std::span{t}))) return eno(Errno::efault);
+                constexpr std::int64_t kNow = 0x3fffffff, kOmit = 0x3ffffffe;
+                if (t[1] == kOmit && t[3] == kOmit) return val(0);
+                now = t[1] == kNow && t[3] == kNow;
+            }
+            if (!now) return eno(Errno::eperm);
+            if (!guest_may(abs, 2)) return eno(Errno::eacces);
+        }
+        auto pc = k_.files().classify(abs, /*for_write=*/true, /*follow=*/false, Wi::copy_leaf);
+        if (pc.realm != kernel::Realm2::host_backed) return eno(pc.error);
+        return Redirect{PathArg{path_arg, std::move(pc.host_path), abs}};
+    }
+
+    // truncate(path, length): of the file a symlink names, by one who may
+    // write to it. A name that isn't there is path_mut's to explain.
+    [[nodiscard]] Outcome do_truncate(const Regs& r) {
+        const std::string abs = k_.files().resolve_links(resolve_arg(r, 0, false));
+        if (path_syntax(r, 0) != PathSyntax::ok || k_.files().under_virtual_mount(abs) || !guest_exists(abs))
+            return path_mut(r, 0, false, Wi::copy_leaf);
+        auto pc = k_.files().classify(abs);
+        if (host_path_is_dir(pc.host_path)) return eno(Errno::eisdir);
+        if (k_.files().read_only(abs)) return eno(Errno::erofs);
+        if (!guest_may(abs, 2)) return eno(Errno::eacces);
+        pc = k_.files().classify(abs, /*for_write=*/true, /*follow=*/false, Wi::copy_leaf);
+        if (pc.realm != kernel::Realm2::host_backed) return eno(pc.error);
+        return Redirect{PathArg{0, std::move(pc.host_path), abs}};
     }
 
     // A single-path mutation (mkdir/rmdir/unlink/chmod/chown/truncate/...):
@@ -4241,6 +4994,7 @@ private:
             }
         }
         std::string abs = resolve_arg(r, path_arg, at);
+        if (wi == Wi::remove && k_.files().guest_mounted_at(abs)) return eno(Errno::ebusy);
         // mkdir/mknod: the name is taken if the guest sees it, the image's
         // copy included. Asked before classify, which clears a whiteout.
         const bool create_taken = wi == Wi::parents_only && guest_exists(abs);
@@ -4296,6 +5050,20 @@ private:
         // Creating a name writes the parent directory too.
         if (wi == Wi::parents_only && !privileged()) {
             if (Errno e = dir_entry_allowed(abs, false); e != Errno::ok) return eno(e);
+        }
+        // A device node: recorded, with a placeholder on the host.
+        if (wi == Wi::parents_only) {
+            const Sysno sc = decode(arch_, r.nr);
+            const auto mode = static_cast<std::uint32_t>(r.arg[static_cast<std::size_t>(path_arg) + 1]);
+            const std::uint32_t type = mode & 0170000u;
+            if ((sc == Sysno::mknod || sc == Sysno::mknodat) && (type == 0020000u || type == 0060000u)) {
+                if (!creds::capable(me(), creds::kCapMknod)) return eno(Errno::eperm);
+                const auto d = static_cast<std::uint32_t>(r.arg[static_cast<std::size_t>(path_arg) + 2]);
+                Outcome o = placeholder_create(abs, pc.host_path, mode);
+                if (const auto* v = o.template get_if<Virtualize>(); v && v->ret == 0)
+                    k_.files().meta().set_device(abs, type == 0060000u, (d >> 8) & 0xfffu, (d & 0xffu) | ((d >> 12) & 0xfff00u));
+                return o;
+            }
         }
         // mkfifo on a host that refuses FIFOs (Android): make the placeholder
         // ourselves. The mode is the register after the path.
@@ -4502,6 +5270,7 @@ private:
         // Recording it under the link's name meant stat of the target never
         // saw it.
         const std::string target = k_.files().resolve_links(abs);
+        if (k_.files().read_only(target)) return eno(Errno::erofs);
         if (!creds_may_chown_or_chmod(target)) return eno(Errno::eperm);
         std::uint32_t landed = 0xffffffffu;
         {
@@ -4599,6 +5368,7 @@ private:
                 return eno(Errno::enotsup);
         }
         // holding it open doesn't make it yours to change
+        if (k_.files().read_only(gp)) return eno(Errno::erofs);
         if (!creds_may_chown_or_chmod(std::string{gp})) return eno(Errno::eperm);
         if ((mode & 02000u) && !creds::capable(me(), creds::kCapFsetid) &&
             !in_group(owner_of(std::string{gp}).second))
@@ -4698,6 +5468,7 @@ private:
     // The change of owner itself, however the file was named: a path, an fd,
     // or an fd with AT_EMPTY_PATH.
     [[nodiscard]] Outcome record_chown(const std::string& target, std::uint32_t nu, std::uint32_t ng, bool follow) {
+        if (k_.files().read_only(target)) return eno(Errno::erofs);
         if (Errno e = chown_allowed(target, nu, ng); e != Errno::ok) return eno(e);
         k_.files().meta().set_owner(target, nu, ng);
         // A chown of a non-directory drops set-user-ID, and set-group-ID
@@ -4845,6 +5616,7 @@ private:
         const bool link_follow = !move_meta && link_flags_arg >= 0 &&
             wire::has_at(r.arg[static_cast<std::size_t>(link_flags_arg)], wire::AtFlag::symlink_follow);
         if (link_follow) src = k_.files().resolve_links(src);
+        if (k_.files().crosses_guest_mount(src, dst) && guest_exists(src)) return eno(Errno::exdev);
         // link(2) and RENAME_NOREPLACE never replace: the name is taken if the
         // guest sees it, the image's copy included. Asked before classify,
         // which clears a whiteout at the destination. Flags the kernel
@@ -5223,7 +5995,10 @@ private:
         auto pd = k_.files().classify(dst, true, false, Wi::parents_only);
         if (pd.realm != kernel::Realm2::host_backed || pd.host_path.empty())
             return eno(Errno::exdev);
-        const int sfd = open_tracee_fd(fd);
+        // the fd itself where we can have it: opening the file again takes
+        // read permission its mode may not give
+        int sfd = fetch_guest_fd(fd);
+        if (sfd < 0) sfd = open_tracee_fd(fd);
         if (sfd < 0) return eno(Errno::ebadf);
         struct Closer { int f; ~Closer() { ::close(f); } } closer{sfd};
         struct ::stat st{};
@@ -5410,7 +6185,8 @@ private:
         // A relative sun_path resolves against the caller's cwd. Ours is
         // virtual, so the host's cwd is somewhere else entirely: forwarding
         // it raw put the socket in whatever dir linuxity was started from.
-        if (guest_path.front() != '/')
+        const bool rooted = !k_.files().root().empty() && !k_.files().is_host_side_path(guest_path);
+        if (guest_path.front() != '/' || rooted)
             guest_path = k_.files().absolutize(guest_path, k_.files().cwd());
 
         // ALREADY TRANSLATED? The rewrite below overwrites the guest's
@@ -5432,7 +6208,19 @@ private:
         // not. (This used to unlink it first, so a second bind silently
         // stole the first one's name.)
         if (guest_search_denied(guest_path)) return eno(Errno::eacces);
-        if (for_bind && guest_exists(guest_path)) return eno(Errno::eaddrinuse);
+        if (for_bind && guest_exists(guest_path)) {
+#if defined(__linux__)
+            // a socket of another family says so first
+            if (const int h = fetch_guest_fd(static_cast<int>(r.arg[0])); h >= 0) {
+                int dom = AF_UNIX;
+                ::socklen_t n = sizeof dom;
+                (void)::getsockopt(h, SOL_SOCKET, SO_DOMAIN, &dom, &n);
+                ::close(h);
+                if (dom != AF_UNIX) return fwd();
+            }
+#endif
+            return eno(Errno::eaddrinuse);
+        }
         // and its directory has to be there, and be writable
         if (for_bind)
             if (const Errno e = dir_entry_allowed(guest_path, false); e != Errno::ok) return eno(e);
@@ -6037,6 +6825,9 @@ private:
         // sign-extends it to 0xffffffff802c542a. musl does, glibc does not.
         // Compare the low 32 bits so both spellings hit the same arm.
         const std::uint64_t request = r.arg[1] & 0xffffffffULL;
+        if (request >= 0xb701 && request <= 0xb70f)
+            if (const std::string n{k_.files().path_of_fd(static_cast<int>(r.arg[0]))}; n.ends_with(']') && n.find(":[") < 16)
+                return do_ns_ioctl(r, n);
         // A terminal request on something that isn't a char device is ENOTTY
         // on every kernel. Answer it here: Android's SELinux says EACCES first.
         if (is_tty_request(request) && host_fd_is_file(static_cast<int>(r.arg[0])))
@@ -6284,6 +7075,7 @@ private:
         return val(0);
     }
 
+    std::unordered_map<std::int32_t, int> thread_nice_;   // by tid; those aren't reused
     // getpriority/setpriority on PRIO_PROCESS, PRIO_PGRP and PRIO_USER,
     // over each process's nice. The host process is also renice'd, best
     // effort, so the scheduler sees it. getpriority returns 20 - nice.
@@ -6293,6 +7085,25 @@ private:
         const auto who = static_cast<std::int32_t>(r.arg[1]);
         std::vector<std::int32_t> targets;
         const std::int32_t self = ids().pid;
+        if constexpr (requires { mem_.host_tid_of(0); }) {
+            // nice is a thread's own on Linux; one that isn't the process's
+            // main thread keeps its value here (starting from the process's)
+            const std::int32_t t = which == 0 ? (who ? global_of_view(who) : ids().tid) : 0;
+            if (t > 0 && !k_.procs().find(t))
+                if (const std::int32_t p = k_.procs().thread_group_of(t)) {
+                    const auto it = thread_nice_.find(t);
+                    const auto* pi = k_.procs().find(p);
+                    const int cur = it != thread_nice_.end() ? it->second : pi ? pi->nice : 0;
+                    if (!set) return val(20 - cur);
+                    const int nv = std::clamp(static_cast<int>(static_cast<std::int32_t>(r.arg[2])), -20, 19);
+                    if (nv < cur && !creds::capable(me(), creds::kCapSysNice)) return eno(Errno::eacces);
+                    thread_nice_[t] = nv;
+#if defined(__linux__)
+                    if (const auto h = mem_.host_tid_of(t); h > 0) (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(h), nv);
+#endif
+                    return val(0);
+                }
+        }
         if (which == 0) {                       // PRIO_PROCESS
             const std::int32_t p = who ? who : self;
             if (p != self && !k_.procs().has(p)) return eno(Errno::esrch);
@@ -6354,6 +7165,15 @@ private:
         return val(0);
     }
 
+    // May the caller install the seccomp filter `prog` points at? It takes
+    // no_new_privs or CAP_SYS_ADMIN; what's wrong with the program comes first.
+    [[nodiscard]] bool may_filter(std::uint64_t prog) {
+        const auto& p = me();
+        if (p.no_new_privs || creds::capable(p, 21 /*CAP_SYS_ADMIN*/)) return true;
+        std::array<std::uint16_t, 1> len{};
+        return !mem_.copy_in(uaddr(prog), std::as_writable_bytes(std::span{len})) || len[0] == 0 || len[0] > 4096;
+    }
+
     // The prctls whose state is the process's credentials. no_new_privs is
     // forwarded as well: the host's own copy is what blocks a set-ID exec
     // outside our view, and the kernel won't let anyone clear it.
@@ -6365,8 +7185,21 @@ private:
                 return val(p.keepcaps ? 1 : 0);
             case 8:   // PR_SET_KEEPCAPS
                 if (a > 1) return eno(Errno::einval);
+                if (p.securebits & (creds::kSecKeepCaps << 1)) return eno(Errno::eperm);
                 p.keepcaps = a == 1;
                 return val(0);
+            case 27:  // PR_GET_SECUREBITS
+                return val(p.securebits | (p.keepcaps ? creds::kSecKeepCaps : 0u));
+            case 28: {   // PR_SET_SECUREBITS
+                const std::uint32_t old = p.securebits | (p.keepcaps ? creds::kSecKeepCaps : 0u);
+                const std::uint32_t locks = old & creds::kSecAllLocks;
+                if (((locks >> 1) & (old ^ a)) || (locks & ~a) || (a & ~std::uint64_t{creds::kSecAllBits | creds::kSecAllLocks}) ||
+                    !creds::capable(p, creds::kCapSetpcap))
+                    return eno(Errno::eperm);
+                p.securebits = static_cast<std::uint32_t>(a) & ~creds::kSecKeepCaps;
+                p.keepcaps = (a & creds::kSecKeepCaps) != 0;
+                return val(0);
+            }
             case 23:  // PR_CAPBSET_READ
                 if (a > static_cast<std::uint64_t>(creds::kCapLast)) return eno(Errno::einval);
                 return val((p.cap_bnd >> a) & 1);
@@ -6384,6 +7217,7 @@ private:
                 return val(p.no_new_privs ? 1 : 0);
             case 47: {   // PR_CAP_AMBIENT
                 const int c = static_cast<int>(r.arg[2]);
+                if (r.arg[3] || r.arg[4] || (a == 4 && r.arg[2])) return eno(Errno::einval);
                 if (a == 4) {    // CLEAR_ALL
                     p.cap_amb = 0;
                     return val(0);
@@ -6393,6 +7227,7 @@ private:
                 if (a == 1) return val((p.cap_amb & b) ? 1 : 0);            // IS_SET
                 if (a == 2) {                                                // RAISE
                     if (!(p.cap_prm & b) || !(p.cap_inh & b)) return eno(Errno::eperm);
+                    if (p.securebits & creds::kSecNoAmbientRaise) return eno(Errno::eperm);
                     p.cap_amb |= b;
                     return val(0);
                 }
@@ -6442,6 +7277,9 @@ private:
     }
 
 #include "linuxity/abi/sysv_handlers.inc"
+#include "linuxity/abi/file_handles.inc"
+#include "linuxity/abi/sched_handlers.inc"
+#include "linuxity/abi/tid_handlers.inc"
 
     // -- guest ptrace (runtime/linux/guest_ptrace.inc) ----------------------
     // A guest tracing another guest is emulated by the backend, which is
@@ -6456,48 +7294,7 @@ private:
             if constexpr (requires { mem_.group_of(0); })
                 if (pid > 0) if (const auto g = mem_.group_of(pid); g > 0) pid = g;
             if (req == 16 /*ATTACH*/ || req == 0x4206 /*SEIZE*/) {
-                // ptrace_may_access: CAP_SYS_PTRACE, or the same uids; then
-                // Yama (scope 1: only descendants without the capability)
-                const auto& m = me();
-                if (!creds::capable(m, 19 /*CAP_SYS_PTRACE*/)) {
-                    auto g = global_of_view(pid);
-                    // a thread has no entry of its own: its process answers
-                    // (a debugger attaches to every thread, one by one)
-                    if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
-                    const auto* t = g > 0 ? k_.procs().find(g) : nullptr;
-                    if (!t) return eno(Errno::esrch);
-                    if (t->uids[0] != m.uids[0] || t->uids[1] != m.uids[0] || t->uids[2] != m.uids[0] ||
-                        t->gids[0] != m.gids[0] || t->gids[1] != m.gids[0] || t->gids[2] != m.gids[0])
-                        return eno(Errno::eperm);
-                    int scope = 1;
-                    if (std::FILE* f = host::fopen_cloexec("/proc/sys/kernel/yama/ptrace_scope", "r")) {
-                        if (std::fscanf(f, "%d", &scope) != 1) scope = 1;
-                        std::fclose(f);
-                    }
-                    if (scope >= 2) return eno(Errno::eperm);
-                    if (scope == 1) {
-                        bool below = false;
-                        for (std::int32_t p = g, hops = 0; p > 1 && hops < 4096; ++hops) {
-                            const auto* pi = k_.procs().find(p);
-                            if (!pi) break;
-                            if (pi->ppid == ids().pid) { below = true; break; }
-                            p = pi->ppid;
-                        }
-                        // ...or the target named us (PR_SET_PTRACER)
-                        if constexpr (requires { mem_.ptracer_allows(0); }) {
-                            if (!below) below = mem_.ptracer_allows(pid);
-                        } else if (const auto it = ptracers_.find(g); !below && it != ptracers_.end()) {
-                            // that process, or anything it started
-                            below = it->second == -1;
-                            for (std::int32_t p = ids().pid, hops = 0; !below && p > 0 && hops < 4096; ++hops) {
-                                below = p == it->second;
-                                const auto* pi = k_.procs().find(p);
-                                p = pi ? pi->ppid : 0;
-                            }
-                        }
-                        if (!below) return eno(Errno::eperm);
-                    }
-                }
+                if (const Errno e = may_attach(pid); e != Errno::ok) return eno(e);
             }
             const std::int64_t ret = mem_.guest_ptrace(req, static_cast<std::int32_t>(r.arg[1]), r.arg[2], r.arg[3]);
             return val(ret);
@@ -6565,6 +7362,14 @@ private:
             return Errno::eperm;
         return Errno::ok;
     }
+    // clone's: what can't be shared across a new namespace is EINVAL first.
+    [[nodiscard]] Errno clone_ns_allowed(std::uint64_t flags) {
+        constexpr std::uint64_t kFs = 0x200, kThread = 0x10000, kParent = 0x8000, kNewns = 0x20000,
+                                kNewuser = 0x10000000, kNewpid = 0x20000000;
+        if ((flags & kFs) && (flags & (kNewns | kNewuser))) return Errno::einval;
+        if ((flags & (kThread | kParent)) && (flags & (kNewuser | kNewpid))) return Errno::einval;
+        return ns_allowed(me(), flags & kernel::kCloneNewMask);
+    }
     // unshare(flags)
     [[nodiscard]] Outcome do_unshare(const Regs& r) {
         auto& p = me();
@@ -6608,6 +7413,18 @@ private:
         // the guest path names the target: /proc/<pid>/ns/<kind>
         std::int32_t pid = 0;
         std::string kind;
+        // an fd bound to the namespace itself (open_ns_file)
+        if (char name[16]; std::sscanf(gp.c_str(), "%15[a-z]:[", name) == 1 && gp.back() == ']') {
+            const auto kl = kernel::parse_ns_leaf(name);
+            if (!kl) return eno(Errno::einval);
+            const std::uint64_t id = std::strtoull(gp.c_str() + gp.find('[') + 1, nullptr, 10);
+            if (want && want != kernel::kNsFlag[kernel::ns_index(kl->kind)]) return eno(Errno::einval);
+            if (!creds::capable(p, 21 /*CAP_SYS_ADMIN*/)) return eno(Errno::eperm);
+            if (kl->kind == kernel::NsKind::pid) p.ns.pid_for_children = id;
+            else if (kl->kind == kernel::NsKind::time) p.ns.time_for_children = id;
+            else p.ns[kl->kind] = id == k_.procs().ns().initial(kl->kind) ? 0 : id;
+            return val(0);
+        }
         if (std::sscanf(gp.c_str(), "/proc/%d/ns/", &pid) == 1) {
             kind = gp.substr(gp.rfind('/') + 1);
             pid = global_of_view(pid);
@@ -6754,7 +7571,7 @@ private:
         set(u.release,  m.release.c_str());
         set(u.version,  "#1 linuxity portable Linux ABI");
         set(u.machine,  m.machine_arch.c_str());
-        set(u.domainname, uts_id ? names.second.c_str() : "(none)");
+        set(u.domainname, names.second.c_str());
         if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&u), sizeof u}))
             return val(-static_cast<std::int64_t>(Errno::efault));
         return val(0);
@@ -6790,6 +7607,10 @@ private:
     std::uint64_t kmsg_seq_{0}, kmsg_cleared_{0};
     std::vector<int> kmsg_writers_;   // read ends of pipes guest writers hold
     bool pending_new_{false};    // the pending O_CREAT open makes a new name
+    // ...with this mode, if it has set-ID bits (0 = none) and the guest has
+    // CAP_FSETID: the host takes them away at the first write by its plain
+    // user, which may come before we look at the file
+    std::uint32_t pending_setid_{0};
     bool strict_pending_{false}; // the call just put its task in strict seccomp
 public:
     // Guest bytes a forwarded call borrowed (prlimit's clamped limit), to be
@@ -6869,7 +7690,9 @@ public:
             std::snprintf(link, sizeof link, "/proc/%d/fd/%d", mem_.host_tid(), fd);
             struct ::stat st{};
             if (::stat(link, &st) != 0 || !S_ISREG(st.st_mode)) return;
-            const std::uint32_t want = st.st_mode & wire::kPermMask;
+            const std::uint32_t setid = std::exchange(pending_setid_, 0u);
+            const std::uint32_t want = setid ? setid : st.st_mode & wire::kPermMask;
+            if (setid) k_.files().meta().set_mode(pending_open_, setid);
             if ((want & 0600u) == 0600u || st.st_uid != ::getuid()) return;
             // only now does the host inode need owner rw (root writes 0444)
             const int sfd = open_tracee_fd(fd);
@@ -7212,6 +8035,13 @@ public:
 
     [[nodiscard]] Outcome fifo_create(const std::string& abs, const std::string& host,
                                       std::uint32_t mode) {
+        Outcome o = placeholder_create(abs, host, mode);
+        if (const auto* v = o.template get_if<Virtualize>(); v && v->ret == 0) k_.files().meta().set_fifo(abs);
+        return o;
+    }
+    // The empty file that stands for a node the host won't make.
+    [[nodiscard]] Outcome placeholder_create(const std::string& abs, const std::string& host,
+                                             std::uint32_t mode) {
         // EEXIST against the guest's view, which may be the lower layer
         {
             const auto now = k_.files().classify(abs, false, /*follow=*/false);
@@ -7227,7 +8057,6 @@ public:
         ::close(fd);
         k_.files().clear_whiteout_if_any(abs);
         k_.files().meta().set_mode(abs, mode & 07777u & ~guest_umask());
-        k_.files().meta().set_fifo(abs);
         note_created(abs, false);   // its maker's, like any new name
         return val(0);
     }
@@ -7527,11 +8356,12 @@ public:
         std::vector<kernel::VirtualDirent> entries;
         std::pair<std::int32_t, std::int32_t> comm{0, 0};
         std::pair<std::int32_t, std::string> map{};
+        std::uint32_t setid{0};
     };
     [[nodiscard]] OpenState save_open_state() {
         const auto id = ids();
         return {id.pid, id.ppid, pending_open_, pending_lazy_, pending_flags_, pending_dir_,
-                pending_new_, pending_entries_, pending_comm_, pending_map_};
+                pending_new_, pending_entries_, pending_comm_, pending_map_, pending_setid_};
     }
     void restore_open_state(OpenState s) {
         k_.files().set_current_pid(s.pid, s.ppid);
@@ -7543,6 +8373,7 @@ public:
         pending_entries_ = std::move(s.entries);
         pending_comm_ = s.comm;
         pending_map_ = std::move(s.map);
+        pending_setid_ = s.setid;
     }
 
     // A hard link is the same inode, so the new name gets the source's
@@ -7697,6 +8528,7 @@ public:
                     if (pending_open_.back() != '/') pending_open_ += '/';
                     pending_open_ += '#' + std::to_string(st.st_ino);
                     k_.files().meta().forget(pending_open_);   // an earlier file with this inode
+                    record_created_mode(static_cast<int>(fd));
                 }
             }
             k_.files().bind_fd(static_cast<int>(fd), pending_open_);
@@ -7836,7 +8668,18 @@ public:
         }
 
         // --- mode: overlay the guest-intended permission bits when recorded ---
-        if (rec && (rec->have & (kernel::MetaRecord::kMode | kernel::MetaRecord::kFifo))) {
+        constexpr unsigned kDevice = kernel::MetaRecord::kChr | kernel::MetaRecord::kBlk;
+        if (rec && (rec->have & kDevice)) {   // st_rdev
+            if (is_statx) {
+                (void)put_u32(base + 128, rec->major);
+                (void)put_u32(base + 132, rec->minor);
+            } else {
+                const std::uint64_t at = base + (arch_ == Arch::aarch64 ? 32 : 40);
+                (void)put_u32(at, (rec->minor & 0xffu) | (rec->major << 8) | ((rec->minor & ~0xffu) << 12));
+                (void)put_u32(at + 4, 0);
+            }
+        }
+        if (rec && (rec->have & (kernel::MetaRecord::kMode | kernel::MetaRecord::kFifo | kDevice))) {
             if (is_statx) {
                 std::uint16_t host_mode = get_u16(base + mode_off);
                 std::uint16_t eff = static_cast<std::uint16_t>(

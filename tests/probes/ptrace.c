@@ -168,5 +168,18 @@ int main(void) {
     lx_emit("ptrace", pt(PTRACE_DETACH, p, 0, 0), "DETACH");
     w = wait_st(p, &st);
     lx_emit("ptrace", LX_CHECK(w == p, WIFEXITED(st) && WEXITSTATUS(st) == 5), "a detached child runs on and exits");
+
+    // ---- KILL a child that waits in a stop
+    p = do_fork();
+    if (p == 0) {
+        pt(PTRACE_TRACEME, 0, 0, 0);
+        LX_SYS2(SYS_kill, LX_SYS0(SYS_getpid), SIGUSR2);
+        LX_SYS1(SYS_exit_group, 6);
+    }
+    w = wait_st(p, &st);
+    lx_emit("ptrace", LX_CHECK(w == p, WIFSTOPPED(st) && WSTOPSIG(st) == SIGUSR2), "a traced child stops at a signal");
+    lx_emit("ptrace", pt(PTRACE_KILL, p, 0, 0), "KILL it there");
+    w = wait_st(p, &st);
+    lx_emit("ptrace", LX_CHECK(w == p, WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL), "...and it dies of SIGKILL");
     return 0;
 }

@@ -11,6 +11,8 @@ if(MSVC)
     add_compile_options(/UNDEBUG)
 else()
     add_compile_options(-UNDEBUG)
+    # and none is worth optimising: most of a build's time went into that
+    add_compile_options(-O0)
 endif()
 set(LX_PORTABLE_TESTS
     core authority vfs interp file_namespace sysfs_proctree
@@ -32,6 +34,7 @@ set(LX_PORTABLE_TESTS
 if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     enable_language(C)
     add_executable(bench_syscall EXCLUDE_FROM_ALL bench_syscall.c)
+    target_compile_options(bench_syscall PRIVATE -O2)
 endif()
 
 # The intercepted-syscall list that conform_coverage divides by is GENERATED
@@ -61,7 +64,7 @@ set(LX_LIVE_TESTS
     run_open_procfs run_mutate run_dev run_socket run_daemon run_shebang
     run_tty_jobcontrol run_ttyname run_termios2 run_trap_insn run_pid_namespace run_seccomp run_meta run_bind
     run_foreign_exec run_untranslated run_empty_path run_rewinddir run_fd_reuse run_proc_self run_proc_link run_path_escape
-    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_thread_tid run_fairness)
+    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_chroot run_sysv_perms run_thread_tid run_kernel_tids run_fairness)
 
 # ---- differential conformance -------------------------------------------
 #
@@ -86,8 +89,10 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
         set_target_properties(probe_${p} PROPERTIES
             OUTPUT_NAME ${p}
             RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/probes)
-        # A probe must observe the kernel, not the optimiser.
-        target_compile_options(probe_${p} PRIVATE -O0)
+        # A probe must observe the kernel, not the optimiser -- nor a
+        # sanitizer's runtime, which installs an alt stack of its own.
+        target_compile_options(probe_${p} PRIVATE -O0 -fno-sanitize=all)
+        target_link_options(probe_${p} PRIVATE -fno-sanitize=all)
     endforeach()
 
     add_executable(test_conform_diff test_conform_diff.cpp)
@@ -147,8 +152,17 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     list(APPEND LX_TESTS ${LX_LIVE_TESTS})
 endif()
 
+# The live tests' way into the engine (see guest_harness.cpp).
+if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
+    add_library(guest_harness STATIC guest_harness.cpp)
+    target_link_libraries(guest_harness PRIVATE linuxity_engine)
+endif()
+
 foreach(t IN LISTS LX_TESTS)
     add_executable(test_${t} test_${t}.cpp)
+    if(t IN_LIST LX_LIVE_TESTS)
+        target_link_libraries(test_${t} PRIVATE guest_harness)
+    endif()
     target_link_libraries(test_${t} PRIVATE linuxity_core)
     add_test(NAME ${t} COMMAND test_${t})
 endforeach()

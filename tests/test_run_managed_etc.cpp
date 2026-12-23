@@ -19,8 +19,6 @@
 
 #include <cstdio>
 
-using namespace lx;
-
 static const char* kSrc =
     "#define _GNU_SOURCE\n"
     "#include <errno.h>\n"
@@ -55,16 +53,8 @@ int main() {
     const auto tree = lxtest::make_tree("managed_etc", true,
                                         "mkdir -p " + root + "/etc && ln -s ../proc/self/mounts " + root + "/etc/mtab");
     if (!lxtest::compile_guest("run_managed_etc", tree, kSrc)) return 0;
-    auto r = lxtest::run_guest(tree, [](auto& k) {
-        // what guest_files.hpp serves when network.manage-hosts is on
-        k.files().mount_virtual("/etc/hosts", [](std::string_view) -> Result<kernel::VirtualFile> {
-            constexpr std::string_view body = "127.0.0.1\tlocalhost\n";
-            kernel::VirtualFile vf;
-            vf.bytes.assign(reinterpret_cast<const std::byte*>(body.data()),
-                            reinterpret_cast<const std::byte*>(body.data() + body.size()));
-            return vf;
-        });
-    });
+    // what guest_files.hpp serves when network.manage-hosts is on
+    auto r = lxtest::run_guest(tree, {.files = {{"/etc/hosts", "127.0.0.1\tlocalhost\n"}}});
     lxtest::remove_tree(tree);
 
     if (!r) { std::puts("run_managed_etc: skipped (ptrace unavailable)"); return 0; }

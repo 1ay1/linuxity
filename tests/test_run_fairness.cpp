@@ -8,11 +8,12 @@
 //
 // So: 24 processes in the same loop for the same time, and none may have been
 // left out. (The parent is no measure: the kernel's order happens to favour it.)
+//
+// And a program's unreaped children are its own affair: each was looked at on
+// every call anybody made, so 2000 of them slowed all others a hundredfold.
 #include "guest_harness.hpp"
 
 #include <cstdio>
-
-using namespace lx;
 
 static const char* kSrc =
     "#define _GNU_SOURCE\n"
@@ -24,6 +25,18 @@ static const char* kSrc =
     "#include <unistd.h>\n"
     "enum { HOGS = 24 };\n"
     "static long ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }\n"
+    // the best of ten rounds of 200 calls, in ns
+    "static long cost(void) {\n"
+    "  long best = 1L << 60;\n"
+    "  for (int k = 0; k < 10; ++k) {\n"
+    "    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);\n"
+    "    for (int i = 0; i < 200; ++i) syscall(SYS_getsid, 0);\n"
+    "    clock_gettime(CLOCK_MONOTONIC, &b);\n"
+    "    long t = (b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec;\n"
+    "    if (t < best) best = t;\n"
+    "  }\n"
+    "  return best;\n"
+    "}\n"
     "int main(void) {\n"
     "  volatile long* n = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);\n"
     "  if (n == MAP_FAILED) return 10;\n"
@@ -42,7 +55,15 @@ static const char* kSrc =
     "  long lo = n[0], sum = 0;\n"
     "  for (int i = 0; i < HOGS; ++i) { sum += n[i]; if (n[i] < lo) lo = n[i]; }\n"
     // a twentieth of an even share is still far more than the starved ones got
-    "  return lo >= sum / HOGS / 20 ? 77 : 21;\n"
+    "  if (lo < sum / HOGS / 20) return 21;\n"
+    "  long before = cost();\n"
+    "  for (int i = 0; i < 800; ++i) { pid_t p = fork(); if (p < 0) return 11; if (!p) _exit(0); }\n"
+    "  siginfo_t si;\n"
+    "  waitid(P_ALL, 0, &si, WEXITED | WNOWAIT);\n"
+    "  usleep(200000);\n"
+    "  long with = cost();\n"
+    "  while (wait(0) > 0) {}\n"
+    "  return with < before * 6 ? 77 : 22;\n"
     "}\n";
 
 int main() {
@@ -57,10 +78,11 @@ int main() {
 
     if (!r) { std::puts("run_fairness: skipped (ptrace unavailable)"); return 0; }
     if (*r == 77) {
-        std::puts("run_fairness: 24 busy processes each get their turn, exit=77");
+        std::puts("run_fairness: 24 busy processes each get their turn, and 800 zombies cost others nothing, exit=77");
         return 0;
     }
-    if (*r == 21) std::puts("run_fairness: FAIL some processes were hardly served at all while others ran.");
+    if (*r == 22) std::puts("run_fairness: FAIL every call got slower with 800 unreaped children around.");
+    else if (*r == 21) std::puts("run_fairness: FAIL some processes were hardly served at all while others ran.");
     else std::printf("run_fairness: FAIL guest exit=%d\n", *r);
     return 1;
 #endif

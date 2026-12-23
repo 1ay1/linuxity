@@ -50,8 +50,9 @@ for d in /proc /sys /etc; do
 done
 
 cd "$BUILD"
-gcov -b -o ./CMakeFiles/linuxity.dir/src/ \
-        ./CMakeFiles/linuxity.dir/src/run_linux.cpp.gcda >/tmp/lx-gcov-summary.txt 2>&1
+gcov -b ./CMakeFiles/linuxity.dir/src/run_linux.cpp.gcda \
+        ./CMakeFiles/linuxity_engine.dir/src/engine/syscalls.cpp.gcda \
+        ./CMakeFiles/linuxity_engine.dir/src/engine/cpu.cpp.gcda >/tmp/lx-gcov-summary.txt 2>&1
 
 # BRANCH coverage is the number that says something about handler
 # correctness. Line coverage asks "did this line run"; branch coverage asks

@@ -35,6 +35,15 @@
 
 namespace lx::kernel {
 
+// A scheduling policy the guest was given and the host wouldn't take from its
+// user (abi/sched_handlers.inc). Policy -1: none, the host's stands.
+struct Sched {
+    std::int32_t policy{-1}, prio{0};
+    bool reset_on_fork{false};
+    std::int32_t owner{0};   // who set it: with reset_on_fork a child doesn't have it
+    std::uint64_t dl_flags{0}, runtime{0}, deadline{0}, period{0};
+};
+
 // What a process INHERITS across fork and keeps across exec, transformed
 // only by the kernel's rules (abi/creds.hpp): its credentials, capability
 // sets, no_new_privs, Landlock domain and nice value. One value, so a fork
@@ -55,18 +64,27 @@ struct Creds {
                   cap_bnd{kAllCaps}, cap_amb{0};
     bool keepcaps{false};
     bool no_new_privs{false};
+    std::uint32_t securebits{0};   // PR_SET_SECUREBITS, keep-caps aside
     // Landlock layers linuxity enforces itself (hosts with no Landlock);
     // shared with a fork, replaced by a new restriction
     landlock::Domain landlock{};
+    // The Landlock domains it is in that the host keeps, by our numbers, and
+    // how many of the outermost ones a signal may not leave (its signals
+    // are linuxity's to deliver, so the host never judges them).
+    std::vector<std::uint32_t> host_domains{};
+    std::uint32_t signal_scope{0};
     std::int32_t nice{0};
+    Sched sched{};
     // A hard rlimit the guest raised past what the host lets linuxity hold
     // (root has CAP_SYS_RESOURCE, linuxity's host user doesn't). Indexed by
     // RLIMIT_*; 0 = none recorded, else value+1. The host still enforces its
-    // own, lower limit; this is what the guest reads back.
-    std::array<std::uint64_t, 16> hard_over{};
+    // own, lower limit; this is what the guest reads back. soft_over likewise.
+    std::array<std::uint64_t, 16> hard_over{}, soft_over{};
     // What the host holds for this task, as we last set it (value+1), for
     // hosts where we can't read another task's limits (Android).
     std::array<std::uint64_t, 16> host_cur{}, host_max{};
+    // RLIMIT_NPROC as the guest set it, + 1 (0 = never)
+    std::uint64_t nproc_cur{0}, nproc_max{0};
     // SECCOMP_MODE_STRICT. The host enforces it on calls that run natively;
     // linuxity must on the ones it answers itself. Kept across fork and exec.
     bool seccomp_strict{false};
@@ -82,6 +100,7 @@ struct ProcInfo : Creds {
     std::int32_t ppid{0};
     std::int32_t oom_score_adj{0};   // /proc/<pid>/oom_score_adj, inherited
     bool oom_set{false};             // the guest wrote it (else it is the host's)
+    bool locked_all{false};          // mlockall(MCL_CURRENT) the host has no room for
     // Process GROUP. 0 means "not set yet, so it is my own pid" -- resolved
     // through ProcessTable::pgid_of rather than stored eagerly, because a
     // fork-time snapshot does not always know the parent's group yet.
@@ -120,6 +139,8 @@ struct ProcInfo : Creds {
     bool live_seen{false};
     // its clone's CLONE_NEW* flags were applied to it (see apply_proc_events)
     bool clone_ns_applied{false};
+    // it has called execve since its fork: its parent can't setpgid it now
+    bool execed{false};
     // owner ids of a set-user/group-ID file the pending execve runs
     std::uint32_t exec_setuid{0xffffffffu}, exec_setgid{0xffffffffu};
     // the namespaces it is in (copied at fork, changed by unshare/setns)
@@ -302,7 +323,8 @@ public:
         w.pod(c.groups_set);
         w.pod(c.uids); w.pod(c.gids);
         w.pod(c.cap_eff); w.pod(c.cap_prm); w.pod(c.cap_inh); w.pod(c.cap_bnd); w.pod(c.cap_amb);
-        w.pod(c.keepcaps); w.pod(c.no_new_privs); w.pod(c.nice); w.pod(c.hard_over); w.pod(c.host_cur); w.pod(c.host_max); w.pod(c.seccomp_strict);
+        w.pod(c.keepcaps); w.pod(c.no_new_privs); w.pod(c.nice); w.pod(c.hard_over); w.pod(c.host_cur); w.pod(c.host_max); w.pod(c.seccomp_strict); w.pod(c.securebits);
+        w.pod(c.nproc_cur); w.pod(c.nproc_max); w.pod(c.soft_over); w.pod(c.sched);
         // The namespaces (a fresh-process child must land in the same ones,
         // its pid-for-children made current) and the pid-namespace chain
         // above them with each one's numbering so far.
@@ -339,6 +361,11 @@ public:
         c.host_cur = r.pod<decltype(c.host_cur)>();
         c.host_max = r.pod<decltype(c.host_max)>();
         c.seccomp_strict = r.pod<bool>();
+        c.securebits = r.pod<std::uint32_t>();
+        c.nproc_cur = r.pod<std::uint64_t>();
+        c.nproc_max = r.pod<std::uint64_t>();
+        c.soft_over = r.pod<decltype(c.soft_over)>();
+        c.sched = r.pod<Sched>();
         inherited_creds_ = std::move(c);
         inherited_ns_ = r.pod<NsSet>();
         const auto n = r.pod<std::uint32_t>();
@@ -640,6 +667,10 @@ public:
     // ones the rest of linuxity uses; these translate at the edges.
     struct PidNs { std::uint64_t parent{0}; std::int32_t next{1};
                    std::map<std::int32_t, std::int32_t> local_of, global_of; };
+    [[nodiscard]] std::uint64_t pid_ns_parent(std::uint64_t id) const {
+        const auto it = pidns_.find(id);
+        return it == pidns_.end() ? 0 : it->second.parent;
+    }
     // Give `pid` its numbers in its pid namespace and every one above it.
     void assign_ns_pid(std::int32_t pid) {
         const auto set = ns_of(pid);
@@ -735,11 +766,15 @@ public:
     // Give `p` a fresh namespace of each kind in `flags`, as unshare(2)
     // does (pid and time apply to its future children).
     void unshare_ns(ProcInfo& p, std::uint64_t flags) {
-        for (std::size_t k = 0; k < kNsKinds; ++k) {
+        const std::size_t user = ns_index(NsKind::user);
+        // the user namespace first: it is the others' owner
+        for (std::size_t i = 0; i < kNsKinds; ++i) {
+            const std::size_t k = i == 0 ? user : i <= user ? i - 1 : i;
             if (!(flags & kNsFlag[k])) continue;
             const auto kind = static_cast<NsKind>(k);
             const std::uint64_t old = ns_.resolve(p.ns, kind);
             const std::uint64_t id = ns_.fresh();
+            if (kind != NsKind::user) ns_.set_owner(id, p.ns[NsKind::user]);
             if (kind == NsKind::pid) {
                 new_pid_ns(id, p.ns.id[k]);
                 p.ns.pid_for_children = id;
@@ -747,7 +782,7 @@ public:
             }
             if (kind == NsKind::time) { p.ns.time_for_children = id; continue; }
             if (kind == NsKind::uts) ns_.copy_uts(old == ns_.initial(kind) ? 0 : old, id);
-            if (kind == NsKind::user) ns_.new_user_ns(id, old == ns_.initial(kind) ? 0 : old);
+            if (kind == NsKind::user) ns_.new_user_ns(id, old == ns_.initial(kind) ? 0 : old, p.uids[1]);
             if (kind == NsKind::mnt && on_new_mnt_ns_) on_new_mnt_ns_(p.ns.id[k], id);
             p.ns.id[k] = id;
         }
@@ -792,6 +827,22 @@ private:
 public:
     // Called with (parent, child) when a mount namespace is made, so the
     // file namespace can copy its mounts.
+    // A mount the guest made, for its mount table; an empty fs is the root's
+    // (a bind).
+    struct MadeMount { std::uint64_t id; std::string at, fs; bool ro; };
+    void set_made_mounts(std::function<std::vector<MadeMount>()> f) { made_mounts_ = std::move(f); }
+    // The id of the mount at exactly this path, 0 if there is none.
+    void set_mount_ids(std::function<int(const std::string&)> f) { mount_ids_ = std::move(f); }
+    [[nodiscard]] int mount_id(const std::string& at) const { return mount_ids_ ? mount_ids_(at) : 0; }
+    // "major:minor" of the host directory mounted there, as stat shows it.
+    void set_mount_devs(std::function<std::string(const std::string&)> f) { mount_devs_ = std::move(f); }
+    [[nodiscard]] std::string mount_dev(const std::string& at) const { return mount_devs_ ? mount_devs_(at) : std::string{}; }
+    [[nodiscard]] std::vector<MadeMount> made_mounts() const { return made_mounts_ ? made_mounts_() : std::vector<MadeMount>{}; }
+private:
+    std::function<std::vector<MadeMount>()> made_mounts_;
+    std::function<int(const std::string&)> mount_ids_;
+    std::function<std::string(const std::string&)> mount_devs_;
+public:
     void set_on_new_mnt_ns(std::function<void(std::uint64_t, std::uint64_t)> f) {
         on_new_mnt_ns_ = std::move(f);
     }

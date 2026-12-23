@@ -10,20 +10,127 @@
     [[nodiscard]] kernel::IpcSpace& ipc_space() { return k_.procs().ipc().space(ipc_ns()); }
     [[nodiscard]] static std::int64_t now_s() { return static_cast<std::int64_t>(std::time(nullptr)); }
 
-    // ipcperms(): may the caller do `want` (4 read, 2 write) to this object?
+    // ipcperms(): may the caller do `want` (4 read, 2 write, 1) to this object?
     [[nodiscard]] bool ipc_allowed(const kernel::IpcPerm& p, std::uint32_t want) {
         const auto& m = me();
         if (creds::capable(m, 13 /*CAP_IPC_OWNER*/)) return true;
-        const std::uint32_t uid = m.uids[1], gid = m.gids[1];
+        const std::uint32_t uid = m.uids[1];
         std::uint32_t bits = p.mode & 07;
         if (uid == p.uid || uid == p.cuid) bits = (p.mode >> 6) & 07;
-        else if (gid == p.gid || gid == p.cgid) bits = (p.mode >> 3) & 07;
+        else if (ipc_in_group(p.gid) || ipc_in_group(p.cgid)) bits = (p.mode >> 3) & 07;
         return (bits & want) == want;
     }
+    [[nodiscard]] bool ipc_in_group(std::uint32_t gid) {
+        const auto& m = me();
+        if (m.gids[1] == gid) return true;
+        const auto& g = k_.procs().groups_of(m.pid);
+        return std::find(g.begin(), g.end(), gid) != g.end();
+    }
+    // What a *get asks for in its flags, whichever class it wrote it under.
+    [[nodiscard]] static std::uint32_t ipc_want(std::uint32_t flg) { return (flg | flg >> 3 | flg >> 6) & 07; }
     [[nodiscard]] bool ipc_owner(const kernel::IpcPerm& p) {
         const auto& m = me();
         return creds::capable(m, 21 /*CAP_SYS_ADMIN*/) || m.uids[1] == p.uid || m.uids[1] == p.cuid;
     }
+
+    // ---- the host's objects, with the guest's owners and modes ------------
+#if defined(__linux__)
+    using IpcKind = kernel::SysvIpc::Kind;
+    [[nodiscard]] kernel::SysvIpc::HostObject* host_ipc(IpcKind k, std::uint64_t id) {
+        return k_.procs().ipc().host_object(k, static_cast<std::int32_t>(id));
+    }
+    // An operation on an object: ours to judge if a guest made it.
+    [[nodiscard]] Outcome host_ipc_use(IpcKind k, std::uint64_t id, std::uint32_t want) {
+        if (const auto* o = host_ipc(k, id); o && !ipc_allowed(o->perm, want)) return eno(Errno::eacces);
+        return fwd();
+    }
+    // msgget, semget, shmget: `get(key, flags, sized)` makes the host's call.
+    // An object a guest makes is linuxity's on the host, closed to others there.
+    template <class Get>
+    [[nodiscard]] Outcome host_ipc_get(IpcKind k, std::int32_t key, std::uint32_t flg, Get get) {
+        constexpr std::uint32_t kCreat = 01000, kExcl = 02000;
+        if (key != 0 && get(key, 0u, false) >= 0) {
+            if ((flg & kCreat) && (flg & kExcl)) return eno(Errno::eexist);
+            const long id = get(key, 0u, true);   // the size is checked before permission
+            if (id < 0) return eno(wire::errno_from_host(errno));
+            const auto* o = host_ipc(k, static_cast<std::uint64_t>(id));
+            if (!o) return fwd();
+            if (!ipc_allowed(o->perm, ipc_want(flg))) return eno(Errno::eacces);
+            return val(id);
+        }
+        const long id = get(key, (flg & ~0777u) | 0600u, true);
+        if (id < 0) return eno(wire::errno_from_host(errno));
+        kernel::SysvIpc::HostObject o;
+        o.perm.key = key;
+        o.perm.uid = o.perm.cuid = me().uids[1];
+        o.perm.gid = o.perm.cgid = me().gids[1];
+        o.perm.mode = flg & 0777;
+        o.cpid = ids().pid;
+        k_.procs().ipc().note_host_object(k, static_cast<std::int32_t>(id), o);
+        return val(id);
+    }
+    [[nodiscard]] std::int32_t ipc_pid_seen(::pid_t host) const {
+        if constexpr (requires { mem_.guest_pid_of_host(host); })
+            if (const auto p = host > 0 ? mem_.guest_pid_of_host(host) : 0; p > 0) return global_to_view(p);
+        return 0;
+    }
+    // IPC_RMID, IPC_SET and the *_STATs on an object a guest made. nullopt:
+    // not one of those. `ctl(id, cmd, buf)` makes the host's call, `size` is
+    // its *id_ds and `pids` the offsets of the process ids in it.
+    template <class Ctl>
+    [[nodiscard]] std::optional<Outcome> host_ipc_ctl(IpcKind k, std::uint64_t arg_id, int cmd, std::uint64_t buf,
+                                                      int stat_cmd, int stat_any, std::size_t size,
+                                                      std::initializer_list<std::size_t> pids, Ctl ctl) {
+        const auto id = static_cast<std::int32_t>(arg_id);
+        std::vector<std::byte> b(256);
+        if (cmd == 0 || cmd == 1) {
+            auto* o = host_ipc(k, arg_id);
+            if (!o) return std::nullopt;
+            auto np = o->perm;
+            if (cmd == 1 && !get_perm_set(buf, np)) return eno(Errno::efault);
+            if (!ipc_owner(o->perm)) return eno(Errno::eperm);
+            if (cmd == 0) {
+                if (ctl(id, 0, nullptr) < 0) return eno(wire::errno_from_host(errno));
+                if (k == IpcKind::shm) o->perm.key = 0;   // still there while attached
+                else k_.procs().ipc().forget_host_object(k, id);
+                return val(0);
+            }
+            // the rest of the struct (a queue's size limit) is the host's to
+            // set; the owner and mode it has there stay
+            if (!mem_.copy_in(uaddr(buf), {b.data(), size})) return eno(Errno::efault);
+            put_at(b, 4, static_cast<std::uint32_t>(::geteuid()));
+            put_at(b, 8, static_cast<std::uint32_t>(::getegid()));
+            put_at(b, 20, std::uint32_t{0600});
+            if (ctl(id, 1, b.data()) < 0) return eno(wire::errno_from_host(errno));
+            o->perm = np;
+            return val(0);
+        }
+        if (cmd != 2 && cmd != stat_cmd && cmd != stat_any) return std::nullopt;
+        const long rc = ctl(id, cmd, b.data());
+        if (rc < 0) return eno(wire::errno_from_host(errno));
+        const auto* o = host_ipc(k, cmd == 2 ? arg_id : static_cast<std::uint64_t>(rc));
+        if (!o) return std::nullopt;
+        if (cmd != stat_any && !ipc_allowed(o->perm, 4)) return eno(Errno::eacces);
+        std::uint32_t mode = 0;
+        std::uint16_t seq = 0;
+        std::memcpy(&mode, b.data() + 20, 4);
+        std::memcpy(&seq, b.data() + 24, 2);
+        auto p = o->perm;
+        p.mode |= mode & ~0777u;   // SHM_DEST, SHM_LOCKED
+        p.seq = seq;
+        put_perm(b, p);
+        for (const std::size_t at : pids) {
+            ::pid_t h = 0;
+            std::memcpy(&h, b.data() + at, 4);
+            put_at(b, at, ipc_pid_seen(h));
+        }
+        if (k == IpcKind::shm) put_at(b, 80, global_to_view(o->cpid));
+        b.resize(size);
+        if (!mem_.copy_out(uaddr(buf), b)) return eno(Errno::efault);
+        return val(rc);
+    }
+#endif
+
     // The shared *get logic: find by key, honour IPC_CREAT/IPC_EXCL.
     template <class Map, class Make>
     [[nodiscard]] Outcome ipc_get(Map& m, std::int32_t key, std::uint32_t flg, Make make) {
@@ -33,9 +140,8 @@
                 if (o.perm.key != key) continue;
                 if constexpr (requires { o.removed; }) if (o.removed) continue;
                 if ((flg & kCreat) && (flg & kExcl)) return eno(Errno::eexist);
-                const std::uint32_t want = ((flg & 0444) ? 4u : 0u) | ((flg & 0222) ? 2u : 0u);
-                if (!ipc_allowed(o.perm, want)) return eno(Errno::eacces);
                 if (const Errno e = make(o, false); e != Errno::ok) return eno(e);
+                if (!ipc_allowed(o.perm, ipc_want(flg))) return eno(Errno::eacces);
                 return val(id);
             }
             if (!(flg & kCreat)) return eno(Errno::enoent);
@@ -96,6 +202,11 @@
 
     // ---- message queues ---------------------------------------------------
     [[nodiscard]] Outcome do_msgget(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv())
+            return host_ipc_get(IpcKind::msg, static_cast<std::int32_t>(r.arg[0]), static_cast<std::uint32_t>(r.arg[1]),
+                                [](std::int32_t key, std::uint32_t f, bool) { return ::syscall(SYS_msgget, key, f); });
+#endif
         if (host_has_sysv()) return fwd();
         return ipc_get(ipc_space().msq, static_cast<std::int32_t>(r.arg[0]),
                        static_cast<std::uint32_t>(r.arg[1]),
@@ -106,6 +217,9 @@
     }
     // msgsnd(id, msgp, size, flg): msgp is {long mtype; char mtext[]}
     [[nodiscard]] Outcome do_msgsnd(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv()) return host_ipc_use(IpcKind::msg, r.arg[0], 2);
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -134,6 +248,9 @@
     }
     // msgrcv(id, msgp, size, type, flg)
     [[nodiscard]] Outcome do_msgrcv(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv()) return host_ipc_use(IpcKind::msg, r.arg[0], 4);
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -181,6 +298,13 @@
     }
     // msgctl(id, cmd, buf)
     [[nodiscard]] Outcome do_msgctl(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv()) {
+            auto o = host_ipc_ctl(IpcKind::msg, r.arg[0], static_cast<int>(r.arg[1] & ~0x100u), r.arg[2], 11, 13, 120,
+                                  {96, 100}, [](std::int32_t id, int c, void* b) { return ::syscall(SYS_msgctl, id, c, b); });
+            return o ? std::move(*o) : fwd();
+        }
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -233,6 +357,13 @@
 
     // ---- semaphores -------------------------------------------------------
     [[nodiscard]] Outcome do_semget(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv())
+            return host_ipc_get(IpcKind::sem, static_cast<std::int32_t>(r.arg[0]), static_cast<std::uint32_t>(r.arg[2]),
+                                [&](std::int32_t key, std::uint32_t f, bool sized) {
+                                    return ::syscall(SYS_semget, key, sized ? static_cast<int>(r.arg[1]) : 0, f);
+                                });
+#endif
         if (host_has_sysv()) return fwd();
         const auto n = static_cast<std::int64_t>(static_cast<std::int32_t>(r.arg[1]));
         return ipc_get(ipc_space().sem, static_cast<std::int32_t>(r.arg[0]),
@@ -250,6 +381,19 @@
     }
     // semop/semtimedop(id, sops, nsops[, timeout]): all of them or none
     [[nodiscard]] Outcome do_semop(const Regs& r, bool timed) {
+#if defined(__linux__)
+        if (host_has_sysv()) {
+            const auto* o = host_ipc(IpcKind::sem, r.arg[0]);
+            if (!o || ipc_allowed(o->perm, 6) || r.arg[2] == 0 || r.arg[2] > 500) return fwd();
+            // waiting for zero only reads
+            std::vector<std::byte> raw(static_cast<std::size_t>(r.arg[2]) * 6);
+            if (!mem_.copy_in(uaddr(r.arg[1]), raw)) return eno(Errno::efault);
+            std::uint32_t want = 4;
+            for (std::size_t i = 2; i < raw.size(); i += 6)
+                if (raw[i] != std::byte{0} || raw[i + 1] != std::byte{0}) want = 2;
+            return host_ipc_use(IpcKind::sem, r.arg[0], want);
+        }
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -317,6 +461,21 @@
     }
     // semctl(id, num, cmd, arg)
     [[nodiscard]] Outcome do_semctl(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv()) {
+            const int c = static_cast<int>(r.arg[2] & ~0x100u);
+            if (const auto* s = c == 11 ? host_ipc(IpcKind::sem, r.arg[0]) : nullptr) {   // GETPID
+                if (!ipc_allowed(s->perm, 4)) return eno(Errno::eacces);
+                const long p = ::syscall(SYS_semctl, static_cast<int>(r.arg[0]), static_cast<int>(r.arg[1]), c, 0L);
+                return p < 0 ? eno(wire::errno_from_host(errno)) : val(ipc_pid_seen(static_cast<::pid_t>(p)));
+            }
+            if (c >= 12 && c <= 15) return host_ipc_use(IpcKind::sem, r.arg[0], 4);   // GET*
+            if (c == 16 || c == 17) return host_ipc_use(IpcKind::sem, r.arg[0], 2);   // SETVAL, SETALL
+            auto o = host_ipc_ctl(IpcKind::sem, r.arg[0], c, r.arg[3], 18, 20, arch_ == Arch::x86_64 ? 104 : 88, {},
+                                  [](std::int32_t id, int cc, void* b) { return ::syscall(SYS_semctl, id, 0, cc, b); });
+            return o ? std::move(*o) : fwd();
+        }
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -408,6 +567,13 @@
     // The memory is a host file; each attach maps it MAP_SHARED inside the
     // guest task, so every attacher really shares the same pages.
     [[nodiscard]] Outcome do_shmget(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv())
+            return host_ipc_get(IpcKind::shm, static_cast<std::int32_t>(r.arg[0]), static_cast<std::uint32_t>(r.arg[2]),
+                                [&](std::int32_t key, std::uint32_t f, bool sized) {
+                                    return ::syscall(SYS_shmget, key, sized ? r.arg[1] : 0, f);
+                                });
+#endif
         if (host_has_sysv()) return fwd();
         const std::uint64_t size = r.arg[1];
         return ipc_get(ipc_space().shm, static_cast<std::int32_t>(r.arg[0]),
@@ -432,6 +598,10 @@
     }
     // shmat(id, addr, flg)
     [[nodiscard]] Outcome do_shmat(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv())   // SHM_RDONLY, SHM_EXEC
+            return host_ipc_use(IpcKind::shm, r.arg[0], ((r.arg[2] & 010000) ? 4u : 6u) | ((r.arg[2] & 0100000) ? 1u : 0u));
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);
@@ -492,6 +662,17 @@
     }
     // shmctl(id, cmd, buf)
     [[nodiscard]] Outcome do_shmctl(const Regs& r) {
+#if defined(__linux__)
+        if (host_has_sysv()) {
+            const int c = static_cast<int>(r.arg[1] & ~0x100u);
+            if (const auto* o = host_ipc(IpcKind::shm, r.arg[0]); o && (c == 11 || c == 12) &&
+                !creds::capable(me(), 14 /*CAP_IPC_LOCK*/) && !ipc_owner(o->perm))
+                return eno(Errno::eperm);
+            auto o = host_ipc_ctl(IpcKind::shm, r.arg[0], c, r.arg[2], 13, 15, 112, {80, 84},
+                                  [](std::int32_t id, int cc, void* b) { return ::syscall(SYS_shmctl, id, cc, b); });
+            return o ? std::move(*o) : fwd();
+        }
+#endif
         if (host_has_sysv()) return fwd();
         auto& sp = ipc_space();
         const auto id = static_cast<std::int32_t>(r.arg[0]);

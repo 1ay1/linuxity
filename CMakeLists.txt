@@ -7,6 +7,16 @@ project(linuxity
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# There are no modules here. Scanning for them preprocessed every file twice,
+# and the -fmodules-ts it adds makes ccache give up on every compile.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(LX_CCACHE ccache)
+    if(LX_CCACHE)
+        set(CMAKE_C_COMPILER_LAUNCHER ${LX_CCACHE})
+        set(CMAKE_CXX_COMPILER_LAUNCHER ${LX_CCACHE})
+    endif()
+endif()
 
 # Default to an OPTIMIZED build. linuxity is a runtime: every guest syscall
 # runs through this code, so a Debug default made everything ~35% slower
@@ -173,9 +183,15 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
         ".section .note.GNU-stack,\"\",%progbits\n")
     set_source_files_properties(${CMAKE_BINARY_DIR}/inguest_blob.S PROPERTIES OBJECT_DEPENDS ${LX_IG_BIN})
 
+    # The engine, one file per half so they compile side by side; the live
+    # tests link the same objects.
+    add_library(linuxity_engine STATIC src/engine/syscalls.cpp src/engine/cpu.cpp)
+    target_include_directories(linuxity_engine PUBLIC src)
+    target_link_libraries(linuxity_engine PUBLIC linuxity_core)
+
     add_executable(linuxity ${LX_MAIN_SOURCES} src/run_linux.cpp
                             ${CMAKE_BINARY_DIR}/bridge_blob.S ${CMAKE_BINARY_DIR}/inguest_blob.S)
-    target_link_libraries(linuxity PRIVATE ${LX_MAIN_LIBS} linuxity_host)
+    target_link_libraries(linuxity PRIVATE ${LX_MAIN_LIBS} linuxity_engine linuxity_host)
     # Every guest exec re-runs nothing of ours, but every linuxity run does:
     # resolving symbols against a shared libstdc++ was 0.7ms of a 0.9ms
     # start. Linked in, it is a few hundred relative relocations.

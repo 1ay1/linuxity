@@ -5,16 +5,12 @@
 // subsystems rather than the host's real values. This is "run a real distro
 // binary natively" as a regression test. Skips gracefully off Linux/x86-64,
 // without gcc, or without ptrace permission.
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
+
+#include "guest_harness.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // A real libc program: printf exercises the full libc startup path, and it
 // prints the pid/uid linuxity reports so we can verify virtualization.
@@ -40,17 +36,12 @@ int main() {
         return 0;
     }
 
-    // Deliberately NOT on guest_harness.hpp: this test runs a host binary with
+    // Deliberately NOT run_guest: this test runs a host binary with
     // NO rootfs and NO mounts -- not even /proc -- because the thing it proves
     // is that a real static glibc program reaches main() with nothing
     // virtualized but identity. Giving it the harness's rootfs and procfs
     // would change what it tests.
-    host::PosixHost hw;
-    kernel::Kernel<host::PosixHost> k{hw};
-    runtime::PtraceTrap trap{"/tmp/lx_run_native", {"/tmp/lx_run_native"}};
-    runtime::Cpu cpu{trap, k, trap, abi::Arch::x86_64};
-
-    auto r = cpu.run(uaddr(0), uaddr(0));
+    auto r = lxtest::run_bare("/tmp/lx_run_native");
     std::remove("/tmp/lx_run_native");
     std::remove("/tmp/lx_run_native.c");
 

@@ -23,18 +23,11 @@
 // runtime returns 42 PROMPTLY (well under the daemon's sleep) with both marks.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <string>
 #include <unistd.h>
-
-using namespace lx;
 
 // Marks progress on fd 3 (a file the harness reads), spawns a detached daemon
 // that outlives the process, and returns 42. The daemon sleeps 60s so if the

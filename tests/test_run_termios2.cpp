@@ -20,15 +20,9 @@
 // not merely non-failing. It passes on a host that permits termios2 natively
 // too -- that is the point, the rewrite must not change the answer.
 #include "guest_harness.hpp"
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/vfs/devfs.hpp"
 
 #include <cstdio>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#define _GNU_SOURCE\n"
@@ -96,14 +90,8 @@ int main() {
                                         "/bin/termios2");
     if (!lxtest::compile_guest("run_termios2", tree, kProbe)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        // devfs for /dev/ptmx and /dev/pts/N, mounted the way main.cpp does.
-        k.files().mount_virtual("/dev", vfs::make_devfs());
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    // devfs for /dev/ptmx and /dev/pts/N, mounted the way main.cpp does.
+    auto r = lxtest::run_guest(tree, {.dev = lxtest::GuestSetup::Dev::plain, .init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

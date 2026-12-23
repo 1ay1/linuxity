@@ -105,7 +105,7 @@ coherent tiny pid namespace (which proot does NOT have — proot leaks host pids
    synthesizes a tmpfs statfs for virtual /proc,/sys), openat2 reads its flags
    from the guest `open_how` struct and drives the same redirect/inject core as
    openat, xattr path variants redirect to the overlay upper, and a guest chroot
-   is accepted as a satisfied no-op (linuxity's namespace already confines).
+   moves that process's root within the guest's tree (FileNamespace::set_root).
    CRITICAL companion fix: every newly-serviced number was added to the
    seccomp trap filter (kTrappedX86_64) — a dispatcher case is dead unless the
    filter also traps that number. Regression: tests/test_run_untranslated.cpp
@@ -115,19 +115,19 @@ coherent tiny pid namespace (which proot does NOT have — proot leaks host pids
    Second wave (the remaining audit gaps, all coherently serviced): file
    watchers `inotify_add_watch`/`fanotify_mark` translate the watched path to
    the overlay (build tools / `inotifywait` watch the ROOTFS, not the host);
-   the file-handle API `name_to_handle_at`/`open_by_handle_at` is REFUSED with
-   ENOTSUP (the handle encodes host inode identity — glibc/nfs/tar fall back to
-   path ops); the new mount API `fsopen`/`fsconfig`/`fsmount`/`move_mount`/
+   the file-handle API `name_to_handle_at`/`open_by_handle_at` gives handles of
+   linuxity's own (abi/file_handles.inc), never the host's, which would encode
+   host inode identity; the new mount API `fsopen`/`fsconfig`/`fsmount`/`move_mount`/
    `open_tree`/`mount_setattr` and mount-info `statmount`/`listmount` return
    ENOSYS (callers fall back to classic mount(2) + our virtualized
-   /proc/self/mountinfo); classic `mount`/`umount2` are accepted as satisfied
-   no-ops (the pseudo-filesystems already exist virtually, so init scripts /
-   containers that mount /proc proceed instead of aborting on EPERM); and the
+   /proc/self/mountinfo); classic `mount`/`umount2` mount tmpfs, binds, proc,
+   sysfs and /dev for real in the guest's mount table (others are accepted and
+   remembered), with CAP_SYS_ADMIN; and the
    privileged sysadmin ops `pivot_root`/`swapon`/`swapoff`/`acct` EPERM,
    `quotactl`/`ustat` ENOSYS — never a raw host-scoped forward. All wired into
    the seccomp filter and the aarch64 decode table. Regression: the extended
-   test_run_untranslated (inotify path-translated, name_to_handle_at ENOTSUP,
-   mount no-op'd), plus real-rootfs `mount -t proc none /proc` -> rc=0.
+   test_run_untranslated (inotify path-translated, name_to_handle_at a handle of
+   ours) and test_run_chroot, plus real-rootfs `mount -t proc none /proc` -> rc=0.
 
 ## Order of attack
 

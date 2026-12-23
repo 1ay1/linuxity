@@ -67,7 +67,10 @@ struct MetaRecord {
     // records here how many names the guest believes share the inode. Zero
     // means "ask the host", which is the normal case.
     std::uint32_t nlink{0};
-    enum Have : std::uint8_t { kMode = 1, kUid = 2, kGid = 4, kNlink = 8, kFifo = 16 };
+    // The device a mknod(2) by guest root made. The host won't create one for
+    // us, so there it is an empty regular file.
+    std::uint32_t major{0}, minor{0};
+    enum Have : std::uint8_t { kMode = 1, kUid = 2, kGid = 4, kNlink = 8, kFifo = 16, kChr = 32, kBlk = 64 };
     std::uint8_t have{0};
 };
 
@@ -208,13 +211,22 @@ public:
         return it != table_.end() && (it->second.have & MetaRecord::kFifo) != 0;
     }
 
+    void set_device(const std::string& guest_path, bool block, std::uint32_t major, std::uint32_t minor) {
+        catch_up();
+        auto& r = table_[guest_path];
+        r.have |= block ? MetaRecord::kBlk : MetaRecord::kChr;
+        r.major = major;
+        r.minor = minor;
+        append(guest_path, r);
+    }
+
     // A record that says nothing the default view doesn't already: owner
     // root (or unset) and no mode. Such records are dropped.
     [[nodiscard]] static bool is_redundant(const MetaRecord& r) noexcept {
         const bool owner_default = (!(r.have & MetaRecord::kUid) || r.uid == 0) &&
                                    (!(r.have & MetaRecord::kGid) || r.gid == 0);
         return owner_default && !(r.have & MetaRecord::kMode) &&
-               !(r.have & MetaRecord::kNlink) && !(r.have & MetaRecord::kFifo);
+               !(r.have & (MetaRecord::kNlink | MetaRecord::kFifo | MetaRecord::kChr | MetaRecord::kBlk));
     }
 
     // On rename/link the metadata should travel with the file. Move any record
@@ -313,6 +325,8 @@ public:
         // now replaced it and says what it is
         if ((r.have & MetaRecord::kFifo) && (host_mode & abi::wire::kFileTypeMask) == 0100000u)
             host_mode = (host_mode & ~abi::wire::kFileTypeMask) | 0010000u;
+        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) && (host_mode & abi::wire::kFileTypeMask) == 0100000u)
+            host_mode = (host_mode & ~abi::wire::kFileTypeMask) | ((r.have & MetaRecord::kChr) ? 0020000u : 0060000u);
         if (!(r.have & MetaRecord::kMode)) return host_mode;
         // Keep the host's file-type; take the guest's permission+special bits.
         return (host_mode & abi::wire::kFileTypeMask) | (r.mode & abi::wire::kPermMask);
@@ -340,7 +354,10 @@ private:
     // field existed still parses (the reader asks for 4 fields and takes
     // a 5th if it is there) and the common record stays the same size.
     static void write_line(std::FILE* fp, const std::string& path, const MetaRecord& r) {
-        if ((r.have & MetaRecord::kNlink) != 0)
+        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0)
+            std::fprintf(fp, "%o %u %u %u %u:%u %s\n", r.mode, r.uid, r.gid,
+                         static_cast<unsigned>(r.have), r.major, r.minor, path.c_str());
+        else if ((r.have & MetaRecord::kNlink) != 0)
             std::fprintf(fp, "%o %u %u %u %u %s\n", r.mode, r.uid, r.gid,
                          static_cast<unsigned>(r.have), r.nlink, path.c_str());
         else
@@ -378,8 +395,11 @@ private:
         // "%o %u %u %u " then the rest (which may contain spaces) is the
         // path -- unless `have` says a 5th number (nlink) comes first.
         if (std::sscanf(line.c_str(), "%o %u %u %u %n", &mode, &uid, &gid, &have, &off) < 4) return;
-        unsigned nlink = 0;
-        if (have != 255u && (have & MetaRecord::kNlink) != 0) {
+        unsigned nlink = 0, major = 0, minor = 0;
+        if (have != 255u && (have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0) {
+            int off2 = 0;
+            if (std::sscanf(line.c_str() + off, "%u:%u %n", &major, &minor, &off2) == 2) off += off2;
+        } else if (have != 255u && (have & MetaRecord::kNlink) != 0) {
             int off2 = 0;
             if (std::sscanf(line.c_str() + off, "%u %n", &nlink, &off2) == 1) off += off2;
         }
@@ -388,6 +408,7 @@ private:
         if (have == 255u) { table_.erase(path); return; }   // tombstone
         MetaRecord r;
         r.mode = mode; r.uid = uid; r.gid = gid; r.nlink = nlink;
+        r.major = major; r.minor = minor;
         r.have = static_cast<std::uint8_t>(have);
         if (is_redundant(r)) { table_.erase(path); return; }
         table_[path] = r;   // last line for a path wins

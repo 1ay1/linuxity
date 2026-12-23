@@ -228,7 +228,10 @@ public:
                     // through /proc/<us>/fd/N, with exactly the flags it asked
                     // for. No temp file, nothing under /tmp for a sandbox to
                     // hide, and the same inode refresh_virtual_fd rewrites.
-                    if (!in.is_dir && !in.keep_name && in.reopen_ok && memfd_reopen_ok())
+                    // A task in a real user namespace of its own (that of a real
+                    // network namespace) may not look into our /proc: a temp file.
+                    if (!in.is_dir && !in.keep_name && in.reopen_ok && memfd_reopen_ok() &&
+                        !kernel_.procs().net_isolated(kernel_.files().current_pid()))
                         if (const int m = memfd_of(in.content); m >= 0) {
                             const std::string via = "/proc/" + std::to_string(::getpid()) +
                                                     "/fd/" + std::to_string(m);
@@ -338,7 +341,11 @@ public:
                             if (rc == 0 && rd.created)
                                 locked([&] { sys.note_created(*rd.created, rd.created_dir); });
                             if (rc == 0 && rd.moved)
-                                locked([&] { sys.note_moved(rd.moved->first, rd.moved->second); });
+                                locked([&] {
+                                    sys.note_moved(rd.moved->first, rd.moved->second);
+                                    if constexpr (requires { trap_.ig_sync(kernel_, sys); })
+                                        trap_.ig_sync(kernel_, sys);
+                                });
                             if (rc == 0 && rd.removed)
                                 locked([&] { sys.note_removed(*rd.removed); });
                             if (rc == 0 && rd.linked)
@@ -412,6 +419,8 @@ public:
                     // si_uid is the sender's real uid, a guest fact
                     if constexpr (requires { trap_.set_sender_uid(0u); })
                         locked([&] { trap_.set_sender_uid(sys.sender_uid()); });
+                    if constexpr (requires { trap_.signal_thread_next(false); })
+                        trap_.signal_thread_next(k.to_thread);
                     if constexpr (runtime::DeliversSignals<T>) {
                         if (k.grouped) {
                             // A group, already resolved to its members by the
@@ -562,6 +571,11 @@ public:
                         }
                     }
                     if constexpr (requires { trap_.wait_then_retry(std::int64_t{0}); }) {
+                        if (v.wait_call) {
+                            auto st = trap_.call_then_retry(v.wait_call->nr, v.wait_call->a);
+                            if (!st) return recover(st.error());
+                            return Step::next;
+                        }
                         if (v.retry_ns > 0) {
                             auto st = trap_.wait_then_retry(v.retry_ns);
                             if (!st) return recover(st.error());
@@ -874,6 +888,7 @@ private:
                         if (auto* pi = kernel_.procs().find(
                                 static_cast<std::int32_t>(e.pid))) {
                             kernel::ProcInfo np = *pi;
+                            np.locked_all = false;
                             if (!e.comm.empty()) {
                                 np.comm = e.comm;
                                 // Prefer the real argv captured at exec; fall
@@ -883,6 +898,7 @@ private:
                             }
                             np.state = 'R';
                             np.creds_given = false;      // exec keeps them (upsert)
+                            np.execed = true;
                             if (!np.exe_next.empty()) np.exe = std::move(np.exe_next);
                             else np.exe.clear();   // started by us: argv[0] decides
                             np.exe_next.clear();

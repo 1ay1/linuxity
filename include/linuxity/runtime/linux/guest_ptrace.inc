@@ -57,7 +57,6 @@ public:
             tr.seized = req == kSeize;
             tr.opts = req == kSeize ? data : 0;
             auto& t = gtr_.emplace(host, tr).first->second;
-            if (t.opts & kOptExit) gt_sync_exit_opt(host, t);
             if (req == kAttach) {
                 if (stopped_.count(host)) {
                     // already in a group-stop: that is its attach stop
@@ -176,7 +175,6 @@ public:
             case kSetOptions:
                 if (data & ~kGtOptMask) return -EINVAL;
                 tr.opts = data;
-                gt_sync_exit_opt(host, tr);
                 return 0;
             case kGetSyscallInfo:
                 return gt_syscall_info(host, tr, addr, data);
@@ -736,8 +734,8 @@ private:
         return true;
     }
 
-    // A traced task about to exit (PTRACE_EVENT_EXIT, which linuxity turns on
-    // only for tracees whose tracer asked). True if it now waits for them.
+    // A traced task about to exit. True if it now waits for its tracer, who
+    // asked to be told (PTRACE_O_TRACEEXIT).
     bool gt_on_exit_event(::pid_t w) {
         auto it = gtr_.find(w);
         if (it == gtr_.end() || !(it->second.opts & kOptExit)) return false;
@@ -747,11 +745,6 @@ private:
         it->second.after_event = true;
         gt_park(w);
         return true;
-    }
-    // linuxity's own options plus TRACEEXIT when the guest tracer asked.
-    void gt_sync_exit_opt(::pid_t w, const GtTrace& tr) {
-        ::ptrace(PTRACE_SETOPTIONS, w, 0,
-                 base_opts_ | ((tr.opts & kOptExit) ? PTRACE_O_TRACEEXIT : 0));
     }
 
     // A traced task or a tracer exited.

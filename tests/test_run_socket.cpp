@@ -19,18 +19,11 @@
 // translation worked) and NOT at the literal host path.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
-
-using namespace lx;
 
 // Drops dumpable, then binds /run/test.sock (absolute guest path). Returns 42
 // iff bind() succeeds.

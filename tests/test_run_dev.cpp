@@ -7,19 +7,10 @@
 // /dev/stdin reads it back. Skips gracefully off Linux/x86-64 or without gcc.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/devfs.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
-
-using namespace lx;
 
 // Returns 42 iff /dev behaves. Writes are swallowed by /dev/null, /dev/zero
 // yields zeros, /dev/urandom yields bytes, /dev/stdin echoes the byte the test
@@ -89,9 +80,7 @@ int main() {
 
     // /dev is this test's own concern, so it mounts it; the rootfs and /proc
     // come from the harness.
-    auto r = lxtest::run_guest(tree, [](auto& k) {
-        k.files().mount_virtual("/dev", vfs::make_devfs());
-    });
+    auto r = lxtest::run_guest(tree, {.dev = lxtest::GuestSetup::Dev::plain});
 
     ::dup2(saved_stdin, 0);
     ::close(saved_stdin);

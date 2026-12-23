@@ -126,6 +126,11 @@ struct Virtualize {
     // Nonzero: don't answer yet. Wait this long in the guest's kernel and run
     // the call again (an open that has to block on another guest task).
     std::int64_t retry_ns{0};
+    // Don't answer yet: make this call in the guest, which may block. If it
+    // was woken or interrupted, run the guest's own again; else (a timeout,
+    // a fault) its result is the answer.
+    struct WaitCall { Sysno nr; std::array<std::uint64_t, 6> a; };
+    std::optional<WaitCall> wait_call{};
 
     constexpr explicit Virtualize(std::int64_t v) noexcept : ret{v} {}
     [[nodiscard]] static constexpr Virtualize retry_after(std::int64_t ns) noexcept {
@@ -248,6 +253,9 @@ struct Raise {
     // backend that models groups itself). `grouped` says the list is
     // authoritative even when empty: an empty group is ESRCH.
     std::vector<std::int32_t> members{};
+    // tkill/tgkill: this very thread. A kill is the process's to take, by
+    // whichever of its threads doesn't block it.
+    bool to_thread{false};
     bool grouped{false};
 
     Raise(std::int32_t pid, std::int32_t sig) noexcept
@@ -393,6 +401,11 @@ public:
     }
     [[nodiscard]] static Outcome raise_at(std::int32_t pid, std::int32_t sig) {
         return Outcome{Raise{pid, sig}};
+    }
+    [[nodiscard]] static Outcome raise_thread(std::int32_t tid, std::int32_t sig) {
+        Raise r{tid, sig};
+        r.to_thread = true;
+        return Outcome{std::move(r)};
     }
     [[nodiscard]] static Outcome raise_group(std::int32_t pid, std::int32_t sig,
                                              std::vector<std::int32_t> members) {

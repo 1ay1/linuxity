@@ -29,9 +29,15 @@ inline constexpr std::uint64_t kFsCaps =
     bit(kCapChown) | bit(kCapDacOverride) | bit(kCapDacReadSearch) | bit(kCapFowner) |
     bit(kCapFsetid) | bit(kCapLinuxImmutable) | bit(kCapMacOverride) | bit(kCapMknod);
 
+// securebits(7): the ones that change what linuxity does. Each has a lock
+// bit right above it.
+inline constexpr std::uint32_t kSecNoroot = 1u << 0, kSecNoSetuidFixup = 1u << 2, kSecKeepCaps = 1u << 4,
+                               kSecNoAmbientRaise = 1u << 6, kSecAllBits = 0x55, kSecAllLocks = 0xaa;
+
 // After a uid change: the fixups of capabilities(7) "Effect of user ID
 // changes on capabilities".
 inline void fix_caps_after_uid_change(ProcInfo& p, const std::array<std::uint32_t, 4>& old) {
+    if (p.securebits & kSecNoSetuidFixup) return;
     const bool had_root = old[0] == 0 || old[1] == 0 || old[2] == 0;
     const bool no_root = p.uids[0] != 0 && p.uids[1] != 0 && p.uids[2] != 0;
     if (had_root && no_root) {
@@ -124,7 +130,7 @@ inline void on_exec(ProcInfo& p, std::uint32_t set_uid, std::uint32_t set_gid) {
     if (set_gid != kKeep) p.gids[1] = set_gid;
     p.uids[2] = p.uids[3] = p.uids[1];
     p.gids[2] = p.gids[3] = p.gids[1];
-    const bool root = p.uids[0] == 0 || p.uids[1] == 0;
+    const bool root = (p.uids[0] == 0 || p.uids[1] == 0) && !(p.securebits & kSecNoroot);
     // ambient only survives where it is also permitted and inheritable
     p.cap_amb &= p.cap_prm & p.cap_inh;
     if (root) {

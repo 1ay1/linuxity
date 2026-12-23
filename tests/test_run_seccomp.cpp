@@ -11,17 +11,9 @@
 // mishandled the clone/wait exit, the codes would diverge.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#include <unistd.h>\n#include <sys/wait.h>\n#include <fcntl.h>\n"
@@ -54,12 +46,7 @@ int main() {
     // The same guest is run twice -- once with the seccomp filter, once
     // forced onto PTRACE_SYSCALL -- and both must agree, so wrap the harness.
     auto run = [&] {
-        auto r = lxtest::run_guest(tree, [&](auto& k) {
-            kernel::ProcInfo init;
-            init.pid = 1;
-            init.cmdline = tree.exec;
-            k.procs().upsert(init);
-        });
+        auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec});
         return r ? *r : -1;
     };
 

@@ -369,13 +369,8 @@ int main(void) {
 #endif
 
     // -- the file-handle API -----------------------------------------------
-    // linuxity refuses BOTH of these on purpose: the handle encodes host
-    // filesystem inode identity, so round-tripping one would leak host-fs
-    // structure into the guest and cannot be made coherent with the overlay.
-    // That is a deliberate divergence from the kernel, not a bug, so the
-    // probe asserts the REFUSAL is clean rather than demanding agreement:
-    // whatever each side answers, a program must be able to fall back (glibc,
-    // nfs-utils and tar all have a path-based fast-path fallback).
+    // linuxity's handles are its own (abi/file_handles.inc), and a host may
+    // refuse to make any, so the probe asks for no more than a clean answer.
     {
         // struct file_handle { u32 handle_bytes; int handle_type; u8 f[]; }
         static unsigned char fh[136];
@@ -390,10 +385,92 @@ int main(void) {
         lx_emit("name_to_handle_at", (r == 0 || r < 0) ? 1 : 0,
                 "name_to_handle_at either works or is cleanly refused");
         const long o = LX_SYS3(SYS_open_by_handle_at, mnt, fh, O_RDONLY);
-        // Unprivileged, this is EPERM natively and ENOTSUP under linuxity.
-        // Both are refusals; a SUCCESS here would be an escape.
+        // Unprivileged, this is EPERM.
         lx_emit("open_by_handle_at", o < 0 ? 1 : 0,
                 "open_by_handle_at is refused (a success here escapes the namespace)");
+    }
+
+    // -- calls judged by the guest's own ids and pids ----------------------
+    {
+        const long f = LX_SYS4(SYS_openat, AT_FDCWD, F1, O_RDONLY, 0);
+        static char val[8], list[256];
+        lx_emit("fgetxattr", LX_SYS4(SYS_fgetxattr, f, "user.lx.none", val, sizeof val) < 0,
+                "fgetxattr of an attribute that isn't there fails");
+        lx_emit("flistxattr", LX_SYS3(SYS_flistxattr, 987, list, sizeof list) < 0,
+                "flistxattr on a closed fd fails");
+        if (f >= 0) LX_SYS1(SYS_close, f);
+
+        const long q = LX_SYS4(SYS_mq_open, "lx-probe-mq", O_RDWR | O_CREAT, 0600, 0);
+        const long q2 = LX_SYS4(SYS_mq_open, "lx-probe-mq", O_RDWR | O_CREAT | O_EXCL, 0600, 0);
+        lx_emit("mq_open", LX_CHECK(q >= 0, q2 < 0), "mq_open with O_EXCL refuses a queue that exists");
+        lx_emit("mq_unlink", LX_CHECK(q >= 0, LX_SYS1(SYS_mq_unlink, "lx-probe-mq") == 0),
+                "its owner may unlink it");
+        if (q >= 0) LX_SYS1(SYS_close, q);
+
+        const long me = LX_SYS0(SYS_getpid);
+        const long pfd = LX_SYS2(434 /*pidfd_open*/, me, 0);
+        lx_emit("pidfd_send_signal", LX_CHECK(pfd >= 0, LX_SYS4(424 /*pidfd_send_signal*/, pfd, 0, 0, 0) == 0),
+                "signal 0 to ourselves through a pidfd");
+        if (pfd >= 0) LX_SYS1(SYS_close, pfd);
+
+        static char from[8] = "across", to[8];
+        struct { void* at; unsigned long len; } l = {to, sizeof to}, r = {from, sizeof from};
+        const long rd = LX_SYS6(SYS_process_vm_readv, me, &l, 1, &r, 1, 0);
+        lx_emit("process_vm_readv", rd == 8 && memcmp(to, from, 8) == 0, "read our own memory by pid");
+        memcpy(to, "changed", 8);
+        const long wr = LX_SYS6(SYS_process_vm_writev, me, &l, 1, &r, 1, 0);
+        lx_emit("process_vm_writev", wr == 8 && memcmp(from, "changed", 8) == 0, "and write it");
+
+        int prio = 0;
+        lx_emit("sched_setscheduler", LX_SYS3(SYS_sched_setscheduler, 0, 0, &prio), "SCHED_OTHER is anyone's");
+        lx_emit("sched_setparam", LX_SYS2(SYS_sched_setparam, 0, 0) < 0, "sched_setparam without a param fails");
+        lx_emit("sched_setattr", LX_SYS3(SYS_sched_setattr, 0, 0, 0) < 0, "sched_setattr without an attr fails");
+        lx_emit("sched_setaffinity", LX_SYS3(SYS_sched_setaffinity, me, 8, 8) < 0,
+                "sched_setaffinity with a bad mask pointer fails");
+        lx_emit("vhangup", LX_SYS0(SYS_vhangup) < 0, "vhangup takes privilege");
+
+        struct { unsigned size, policy; unsigned long long flags; int nice; unsigned prio;
+                 unsigned long long rt[3]; unsigned util[2]; } at = {0};
+        int got = -1;
+        long ts[2] = {-1, -1};
+        lx_emit("sched_getscheduler", LX_SYS1(SYS_sched_getscheduler, 0), "we run as SCHED_OTHER");
+        lx_emit("sched_getparam", LX_CHECK(LX_SYS2(SYS_sched_getparam, 0, &got) == 0, got == 0), "at priority 0");
+        lx_emit("sched_getattr", LX_CHECK(LX_SYS4(SYS_sched_getattr, 0, &at, sizeof at, 0) == 0, at.policy == 0),
+                "and sched_getattr says so too");
+        lx_emit("sched_rr_get_interval",
+                LX_CHECK(LX_SYS2(SYS_sched_rr_get_interval, 0, ts) == 0, ts[0] == 0 && ts[1] >= 0),
+                "our time slice is under a second");
+
+        static char page[8192];
+        lx_emit("mlock", LX_SYS2(SYS_mlock, page, 1), "lock one page");
+        lx_emit("mlock2", LX_SYS3(SYS_mlock2, page, 1, 8) < 0, "mlock2 with a flag there isn't fails");
+        lx_emit("mlockall", LX_SYS1(SYS_mlockall, 0) < 0, "mlockall of nothing fails");
+        lx_emit("munlockall", LX_SYS0(SYS_munlockall), "unlock it all");
+
+        // the kernel writes the owner's tid into a PI futex's word
+        static unsigned word;
+        const long tid = LX_SYS0(SYS_gettid);
+        const long lock = LX_SYS4(SYS_futex, &word, 6 /*LOCK_PI*/, 0, 0);
+        const int mine = (word & 0x3fffffffu) == (unsigned)tid;
+        const long again = LX_SYS4(SYS_futex, &word, 6, 0, 0);
+        const long unlock = LX_SYS4(SYS_futex, &word, 7 /*UNLOCK_PI*/, 0, 0);
+        lx_emit("futex", LX_CHECK(lock == 0 && mine, again < 0 && unlock == 0 && word == 0),
+                "a PI futex is ours, can't be taken twice, and is free after");
+        struct { long value; int signo, notify, tid, pad[11]; } sev = {0, 10, 4 /*SIGEV_THREAD_ID*/, (int)tid, {0}};
+        int timer = -1;
+        const long tc = LX_SYS3(SYS_timer_create, 1, &sev, &timer);
+        lx_emit("timer_create", LX_CHECK(tc == 0, sev.tid == (int)tid), "a timer that signals this thread");
+        if (tc == 0) LX_SYS1(SYS_timer_delete, timer);
+        const long tfd = LX_SYS2(SYS_timerfd_create, 1, 0);
+        lx_emit("timerfd_create", LX_CHECK(tfd >= 0, LX_SYS2(SYS_timerfd_create, 99, 0) < 0),
+                "a timerfd on a clock there is, none on one there isn't");
+        if (tfd >= 0) LX_SYS1(SYS_close, tfd);
+
+        void *head = 0;
+        unsigned long len = 0;
+        lx_emit("get_robust_list", LX_SYS3(SYS_get_robust_list, me, &head, &len), "our own robust list, by pid");
+        lx_emit("move_pages", LX_SYS6(SYS_move_pages, 0x7ffffff0, 1, 0, 0, 0, 0) < 0, "move_pages of nobody fails");
+        lx_emit("migrate_pages", LX_SYS4(SYS_migrate_pages, 0x7ffffff0, 0, 0, 0) < 0, "migrate_pages of nobody fails");
     }
 
     // -- tear down ---------------------------------------------------------

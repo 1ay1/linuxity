@@ -474,8 +474,9 @@ inline std::string sysvipc_text(const kernel::ProcessTable& procs, std::string_v
 }
 
 // The host's /proc/sysvipc file, re-printed with the kernel's formats after
-// mapping its host pids to guest pids (0 when not one of ours) and the host
-// uid running linuxity to the guest's root, through the reader's user ns.
+// mapping its host pids to guest pids (0 when not one of ours) and its owners
+// and modes to the guest's: the ones kept for an object a guest made, else
+// root for the host user running linuxity.
 inline std::string sysvipc_from_host(const kernel::ProcessTable& procs, const std::string& h,
                                      std::string_view which) {
     const auto set = procs.ns_of(procs.reader());
@@ -508,28 +509,43 @@ inline std::string sysvipc_from_host(const kernel::ProcessTable& procs, const st
         long long k = 0, i = 0;
         unsigned long long v[16]{};
         unsigned mode = 0;
+        // uid gid cuid cgid, the first of them at v[at]
+        auto owner = [&](kernel::SysvIpc::Kind kind, std::size_t first_id, unsigned long (&o)[4]) {
+            const auto* g = procs.ipc().host_object(kind, static_cast<std::int32_t>(i));
+            if (!g) {
+                for (std::size_t j = 0; j < 4; ++j) o[j] = id(v[first_id + j], j & 1);
+                return;
+            }
+            mode = (mode & ~0777u) | g->perm.mode;
+            const std::uint32_t ids[4] = {g->perm.uid, g->perm.gid, g->perm.cuid, g->perm.cgid};
+            for (std::size_t j = 0; j < 4; ++j)
+                o[j] = user_ns ? procs.ns().to_ns(user_ns, ids[j], j & 1) : ids[j];
+        };
+        unsigned long o[4]{};
         if (which == "msg" &&
             std::sscanf(line.c_str(), "%lld %lld %o %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                         &k, &i, &mode, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10]) == 14) {
+            owner(kernel::SysvIpc::Kind::msg, 4, o);
             std::snprintf(row, sizeof row, "%10lld %10lld  %4o  %10llu %10llu %5lu %5lu %5lu %5lu %5lu %5lu %10llu %10llu %10llu\n",
-                          k, i, mode, v[0], v[1], pid(v[2]), pid(v[3]), id(v[4], false), id(v[5], true),
-                          id(v[6], false), id(v[7], true), v[8], v[9], v[10]);
+                          k, i, mode, v[0], v[1], pid(v[2]), pid(v[3]), o[0], o[1], o[2], o[3], v[8], v[9], v[10]);
             out += row;
         } else if (which == "sem" &&
                    std::sscanf(line.c_str(), "%lld %lld %o %llu %llu %llu %llu %llu %llu %llu",
                                &k, &i, &mode, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) == 10) {
+            owner(kernel::SysvIpc::Kind::sem, 1, o);
             std::snprintf(row, sizeof row, "%10lld %10lld  %4o %10llu %5lu %5lu %5lu %5lu %10llu %10llu\n",
-                          k, i, mode, v[0], id(v[1], false), id(v[2], true), id(v[3], false), id(v[4], true),
-                          v[5], v[6]);
+                          k, i, mode, v[0], o[0], o[1], o[2], o[3], v[5], v[6]);
             out += row;
         } else if (which == "shm" &&
                    std::sscanf(line.c_str(), "%lld %lld %o %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                                &k, &i, &mode, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9],
                                &v[10], &v[11], &v[12]) == 16) {
+            owner(kernel::SysvIpc::Kind::shm, 4, o);
+            const auto* g = procs.ipc().host_object(kernel::SysvIpc::Kind::shm, static_cast<std::int32_t>(i));
             std::snprintf(row, sizeof row,
                           "%10lld %10lld  %4o %21llu %5lu %5lu  %5llu %5lu %5lu %5lu %5lu %10llu %10llu %10llu %21llu %21llu\n",
-                          k, i, mode, v[0], pid(v[1]), pid(v[2]), v[3], id(v[4], false), id(v[5], true),
-                          id(v[6], false), id(v[7], true), v[8], v[9], v[10], v[11], v[12]);
+                          k, i, mode, v[0], g ? static_cast<unsigned long>(procs.view_pid(g->cpid)) : pid(v[1]), pid(v[2]),
+                          v[3], o[0], o[1], o[2], o[3], v[8], v[9], v[10], v[11], v[12]);
             out += row;
         }
     }
@@ -1065,17 +1081,21 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     {"/dev/shm", "tmpfs", "rw,nosuid,nodev"},
                     {"/tmp", "tmpfs", "rw,nosuid,nodev"}};
                 std::string s;
-                int id = 21, minor = 2;
+                int id = 21, root_id = 21, minor = 2;
                 auto add = [&](const std::string& majmin, const std::string& root,
                                const std::string& mnt, const std::string& opts,
                                const std::string& fs, const std::string& src) {
+                    // the id statx and fdinfo give for it
+                    if (const int real = procs.mount_id(mnt)) id = real;
+                    else id += 1000;
+                    const std::string dev = mountinfo ? procs.mount_dev(mnt) : std::string{};
                     if (mountinfo)
-                        s += std::to_string(id) + " " + (id == 21 ? "1" : "21") + " " + majmin +
+                        s += std::to_string(id) + " " + (mnt == "/" ? "1" : std::to_string(root_id)) + " " + (dev.empty() ? majmin : dev) +
                              " " + root + " " + mnt + " " + opts + " - " + fs + " " + src +
                              " " + opts + "\n";
                     else
                         s += src + " " + mnt + " " + fs + " " + opts + " 0 0\n";
-                    ++id;
+                    if (mnt == "/") root_id = id;
                 };
                 const GuestMount& r = gm.front();
                 add(r.majmin, r.root, r.guest, r.opts, r.fstype, r.source);
@@ -1084,6 +1104,13 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 for (std::size_t i = 1; i < gm.size(); ++i)
                     add(gm[i].majmin, gm[i].root, gm[i].guest, gm[i].opts, gm[i].fstype,
                         gm[i].source);
+                // and the ones made since
+                for (const auto& m : procs.made_mounts()) {
+                    id = static_cast<int>(m.id);
+                    const std::string fs = m.fs.empty() ? r.fstype : m.fs;
+                    add(m.fs.empty() ? r.majmin : "0:" + std::to_string(m.id), "/", m.at,
+                        m.ro ? "ro,relatime" : "rw,relatime", fs, m.fs.empty() ? r.source : fs);
+                }
                 return ok(text_file(std::move(s)));
             }
             // No host mount table to translate (macOS): the root is still a
@@ -1285,7 +1312,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     {"io",false},{"oom_score",false},{"task",true},
                     {"environ",false},{"fdinfo",true},{"mountinfo",false},
                     {"mounts",false},{"limits",false},{"ns",true},{"net",true},
-                    {"smaps",false},{"smaps_rollup",false},{"oom_score_adj",false},
+                    {"smaps",false},{"smaps_rollup",false},{"pagemap",false},{"oom_score_adj",false},
                     {"oom_adj",false},{"wchan",false},{"sched",false},{"schedstat",false},
                     {"cgroup",false},{"children",false},{"autogroup",false},
                     {"personality",false},{"timerslack_ns",false},{"coredump_filter",false},
@@ -1523,7 +1550,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             if (oom_ours && !I.oom_set && host > 0)
                 if (std::string v = host_file("oom_score_adj"); !v.empty()) return ok(text_file(std::move(v)));
             static constexpr std::string_view kHostLeaves[] = {
-                "statm", "smaps", "smaps_rollup", "oom_score", "oom_score_adj",
+                "statm", "smaps", "smaps_rollup", "pagemap", "oom_score", "oom_score_adj",
                 "oom_adj", "wchan", "schedstat", "autogroup", "personality",
                 "timerslack_ns", "coredump_filter", "loginuid", "sessionid",
                 "syscall", "stack"};
@@ -1606,7 +1633,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 for (const char* k : {"VmPeak", "VmSize", "VmLck", "VmPin", "VmHWM", "VmRSS",
                                       "RssAnon", "RssFile", "RssShmem", "VmData", "VmStk",
                                       "VmExe", "VmLib", "VmPTE", "VmSwap"}) {
-                    std::string v = host_status(k);
+                    std::string v = host_status(I.locked_all && std::string_view{k} == "VmLck" ? "VmSize" : k);
                     if (v.empty()) {
                         if (std::string_view{k} == "VmSize") v = "\t" + std::to_string(I.vsize_bytes / 1024) + " kB";
                         else if (std::string_view{k} == "VmRSS") v = "\t" + std::to_string(I.rss_pages * 4) + " kB";

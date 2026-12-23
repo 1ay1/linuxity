@@ -57,6 +57,7 @@
 #include <set>
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/host/stat_fields.hpp"
+#include "linuxity/host/stdio.hpp"
 
 namespace lx::runtime {
 
@@ -101,6 +102,10 @@ public:
         // this call was refused by a host seccomp filter and is being
         // answered by the dispatcher (see next())
         bool refused{false};
+        // a sigtimedwait with a timeout: when that runs out, and whether the
+        // call coming in is that wait going on (see rerun_if_ignored)
+        std::chrono::steady_clock::time_point wait_end{};
+        bool wait_on{false};
     };
 
     [[nodiscard]] Status start(UAddr, UAddr) {
@@ -214,9 +219,9 @@ public:
             // ENOSYS-fails, the child never stops, and the parent waits
             // forever (observed: guests ran to completion printing nothing).
             // kill, getpid, gettid, tkill and tgkill are all trapped now, so
-            // the stop goes through rt_tgsigqueueinfo(297), which linuxity has
-            // no handler for and never needs to intercept. Reserving one
-            // obscure syscall is cheaper than leaving the whole kill family
+            // the stop goes through rt_tgsigqueueinfo(297), marked as ours
+            // where the filter sees it and the kernel doesn't look. One
+            // exception there is cheaper than leaving the whole kill family
             // native -- untrapped tkill/tgkill returned EPERM to guests,
             // because the guest passes a GUEST pid the host cannot signal.
             //
@@ -228,8 +233,8 @@ public:
             } info{};
             info.si_signo = SIGSTOP;
             info.si_code = -6;                 // SI_TKILL
-            if (::syscall(SYS_rt_tgsigqueueinfo, pre_pid, pre_tid, SIGSTOP,
-                          &info) != 0) {
+            if (::syscall(SYS_rt_tgsigqueueinfo, pre_pid, pre_tid,
+                          (std::uint64_t{kSelfStopMark} << 32) | SIGSTOP, &info) != 0) {
                 // Pre-5.x kernels or a seccomp policy we did not expect.
                 // If the stop never happens the parent's waitpid reports the
                 // exec instead, which the loop handles -- a degradation, not
@@ -271,7 +276,7 @@ public:
         // then resume it past the stop into its bootstrap execve.
         int opts = PTRACE_O_EXITKILL | PTRACE_O_TRACESYSGOOD |
                    PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-                   PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC;
+                   PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEEXIT;
         if (seccomp_) opts |= PTRACE_O_TRACESECCOMP;
         base_opts_ = opts;
         ::ptrace(PTRACE_SETOPTIONS, pid, 0, opts);
@@ -387,6 +392,7 @@ public:
                     if (leader && w != root_pid_) {
                         proc_events_.push_back({ProcEvent::zombie, g, 0, {}, {}});
                         zombies_[g] = w;
+                        zombies_due_.push_back(g);
                     } else {
                         proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
                     }
@@ -464,7 +470,8 @@ public:
                 // A CLONE event is a thread only if the child shares the
                 // creator's thread group; clone3() for a plain fork (what
                 // glibc's posix_spawn and subprocess use) reports CLONE too.
-                const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
+                // And a CLONE_THREAD whose exit signal is SIGCHLD says FORK.
+                const bool is_thread = np && (event == PTRACE_EVENT_CLONE || thread_clone_.erase(w)) &&
                                        !gone && tgid_of(child) == host_tgid_of(w);
                 if (gone) {
                 } else if (np && !is_thread) {
@@ -502,9 +509,12 @@ public:
                 continue;
             }
             if (event == PTRACE_EVENT_EXIT) {
-                // a traced task about to exit: its tracer sees it first
+                robust_on_exit(w);
+                // a traced task about to exit: its tracer sees it first. If
+                // it didn't ask to, on to the exit: a stop still queued for
+                // it is void (PTRACE_KILL of a stopped task parked it again)
                 if (gt_on_exit_event(w)) continue;
-                resume_run(w, 0);
+                ::ptrace(PTRACE_CONT, w, 0, 0);
                 continue;
             }
             if (event == PTRACE_EVENT_EXEC) {
@@ -713,6 +723,7 @@ public:
                 if (::ptrace(PTRACE_GETSIGINFO, w, 0, &csi) == 0) {
                     if (gt_fix_chld(w, csi)) {
                         ::ptrace(PTRACE_SETSIGINFO, w, 0, &csi);
+                        rerun_if_ignored(w, sig);
                         resume_run(w, sig);
                         continue;
                     }
@@ -724,6 +735,7 @@ public:
                             csi.si_pid = g;
                             ::ptrace(PTRACE_SETSIGINFO, w, 0, &csi);
                         }
+                        rerun_if_ignored(w, sig);
                         resume_run(w, sig);
                         continue;
                     }
@@ -763,8 +775,53 @@ public:
             // a fault in the in-guest handler's guarded copy: make the call fall back
             if ((sig == SIGSEGV || sig == SIGBUS) && ig_fixup_fault(w)) { resume_run(w, 0); continue; }
             trace_fault(w, sig);
+            rerun_if_ignored(w, sig);
             resume_run(w, sig);
         }
+    }
+
+    // A signal a process ignores never reaches it, except under a tracer:
+    // then it stops for us, and the kernel ends the wait it was in with EINTR.
+    // Most waits restart by themselves; these return it to a program that on
+    // its own would have slept on. Put it back in the call.
+    void rerun_if_ignored(::pid_t w, int sig) {
+#if defined(__x86_64__)
+        Regs rr{};
+        if (!Regs::fetch(w, rr) || static_cast<std::int64_t>(rr.ret()) != -EINTR) return;
+        using S = abi::Sysno;
+        const S sc = abi::decode(kTraceeArch, rr.nr());
+        // With a timeout only sigtimedwait, whose start we saw; the rest get
+        // their EINTR rather than a wait that starts over.
+        switch (sc) {
+            case S::rt_sigtimedwait: case S::semop: break;
+            case S::epoll_wait: case S::epoll_pwait:
+                if (static_cast<int>(rr.arg(3)) >= 0) return;
+                break;
+            case S::epoll_pwait2: case S::semtimedop:
+                if (rr.arg(3) != 0) return;
+                break;
+            case S::io_getevents:
+                if (rr.arg(4) != 0) return;
+                break;
+            default: return;
+        }
+        char path[40], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(w));
+        std::FILE* f = host::fopen_cloexec(path, "r");
+        if (!f) return;
+        unsigned long long ign = 0, cgt = 0;
+        while (std::fgets(line, sizeof line, f))
+            if (std::sscanf(line, "SigIgn: %llx", &ign) != 1 && std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
+        std::fclose(f);
+        const unsigned long long bit = 1ull << (sig - 1);
+        const bool quiet = sig == SIGCHLD || sig == SIGWINCH || sig == SIGURG || sig == SIGCONT;
+        if (!(ign & bit) && !(quiet && !(cgt & bit))) return;
+        if (sc == S::rt_sigtimedwait) tasks_[w].wait_on = true;
+        rr.rewind_to_syscall();
+        (void)rr.store(w);
+#else
+        (void)w; (void)sig;   // the first argument is gone by now
+#endif
     }
 
     // PTRACE_GET_SYSCALL_INFO's op for a syscall stop: 1 entry, 2 exit,
@@ -905,8 +962,11 @@ public:
             else untraced_clone_.erase(w);
             if (flags & 0x00008000 /*CLONE_PARENT*/) sibling_clone_.insert(w);
             else sibling_clone_.erase(w);
+            if ((flags & 0x00010000 /*CLONE_THREAD*/) && sc == abi::Sysno::clone && (flags & 0xff) == SIGCHLD)
+                thread_clone_.insert(w);
+            else thread_clone_.erase(w);
             if (!(flags & (kNew | kUntraced))) return;
-            if (flags & kNew) pending_clone_ns_[w] = flags & kNew;
+            if (flags & kNew) pending_clone_ns_[w] = flags & (kNew | kCloneShares);
             std::uint64_t keep = 0;
             if ((flags & host::kCloneNewnet) && host::host_can_netns()) {
                 keep = host::real_netns_flags();
@@ -945,6 +1005,44 @@ public:
             rewrite_scm_creds(w, rr.arg(1), t);
             return;
         }
+        // a CPU clock names its process or thread: ~pid << 3 | which
+        if (sc == abi::Sysno::clock_gettime) {
+            const auto id = static_cast<std::int32_t>(rr.arg(0));
+            const std::int32_t g = ~(id >> 3);
+            if (id >= 0 || (id & 7) == 3 /*an fd's*/ || g <= 0) return;
+            const ::pid_t host = host_tid_of(global_pid(known_gpid_of(host_tgid_of(w)), g));
+            Regs wr = rr;
+            wr.set_arg(0, static_cast<std::uint64_t>(static_cast<std::int64_t>((~(host > 0 ? host : 0x0fffffff)) << 3 | (id & 7))));
+            (void)wr.store(w);
+            t.regs = wr;
+            rr = wr;
+            return;
+        }
+        if (sc == abi::Sysno::rt_sigtimedwait) {
+            const bool on = std::exchange(t.wait_on, false);
+            ::timespec ts{};
+            ::iovec here{&ts, sizeof ts}, there{reinterpret_cast<void*>(rr.arg(2)), sizeof ts};
+            const auto now = std::chrono::steady_clock::now();
+            if (rr.arg(2) == 0) return;
+            if (!on) {
+                if (::process_vm_readv(w, &here, 1, &there, 1, 0) != sizeof ts || ts.tv_sec < 0 || ts.tv_sec > 1000000000) return;
+                t.wait_end = now + std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+                return;
+            }
+            // what is left of it, from below the stack's red zone
+            const auto left = std::max(std::chrono::nanoseconds(0),
+                                       std::chrono::duration_cast<std::chrono::nanoseconds>(t.wait_end - now)).count();
+            ts = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
+            const std::uint64_t at = (rr.sp() - 256) & ~15ull;
+            there.iov_base = reinterpret_cast<void*>(at);
+            if (::process_vm_writev(w, &here, 1, &there, 1, 0) != sizeof ts) return;
+            Regs wr = rr;
+            wr.set_arg(2, at);
+            (void)wr.store(w);
+            t.regs = wr;
+            rr = wr;
+            return;
+        }
         if (sc == abi::Sysno::getsockname || sc == abi::Sysno::getpeername) {
             errno = 0;
             const long cap = rr.arg(2) ? ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(rr.arg(2)), 0) : 0;
@@ -959,12 +1057,13 @@ public:
             const bool is_pid = (sc != abi::Sysno::ioprio_get && sc != abi::Sysno::ioprio_set) ||
                                 rr.arg(0) == 1;
             if (gpid > 0 && is_pid) {
-                const ::pid_t host = host_tid_of(gpid);
+                const std::int32_t viewer = known_gpid_of(host_tgid_of(w));
+                const ::pid_t host = host_tid_of(global_pid(viewer, gpid));
                 Regs wr = rr;
                 wr.set_arg(at, static_cast<std::uint64_t>(host > 0 ? host : 0x7fffffff));
-                if (sc == abi::Sysno::kcmp) {
+                if (sc == abi::Sysno::kcmp || sc == abi::Sysno::rt_tgsigqueueinfo) {
                     const auto g2 = static_cast<std::int32_t>(static_cast<long long>(rr.arg(1)));
-                    const ::pid_t h2 = g2 > 0 ? host_tid_of(g2) : -1;
+                    const ::pid_t h2 = g2 > 0 ? host_tid_of(global_pid(viewer, g2)) : -1;
                     if (g2 > 0) wr.set_arg(1, static_cast<std::uint64_t>(h2 > 0 ? h2 : 0x7fffffff));
                 }
                 // the siginfo the guest built names the sender by guest ids
@@ -1341,7 +1440,7 @@ public:
         // (run_seccomp, 15 vs 0). The exit stop is where that translation
         // happens, so skipping it is only safe per-syscall.
         if (seccomp_ && !owes_exit_stop(t.regs.nr()) && !needs_out_fixup(t.regs) && !t.on_exit &&
-            !gt_wants_exit(cur_)) {
+            !gt_wants_exit(cur_) && !args_rewritten(t)) {
             sys_done(cur_);
             resume_run(cur_, 0);
             return ok(std::int64_t{0});
@@ -1349,6 +1448,14 @@ public:
         t.forwarded = true;
         ::ptrace(PTRACE_SYSCALL, cur_, 0, 0);   // run the real syscall to exit
         return ok(std::int64_t{0});
+    }
+
+    // Did the entry translation change an argument? The guest gets its own
+    // registers back at the exit: a syscall leaves them as they were.
+    [[nodiscard]] static bool args_rewritten(const Task& t) noexcept {
+        for (int k = 0; k < 6; ++k)
+            if (t.regs.arg(k) != t.guest_regs.arg(k)) return true;
+        return false;
     }
 
     // Like forward(), but SYNCHRONOUS: step the syscall to its EXIT stop and
@@ -1490,6 +1597,7 @@ public:
             // a real wait4 here reports a host pid; the guest gets its own
             if (calls[i].nr == abi::Sysno::wait4 && prev > 0) {
                 const std::int32_t g = known_gpid_of(static_cast<::pid_t>(prev));
+                zombies_due_.push_back(g);
                 const std::int32_t l = local_pid(known_gpid_of(host_tgid_of(cur_)), g);
                 prev = l > 0 ? l : g;
             }
@@ -1556,6 +1664,77 @@ public:
         return std::pair{arg, old};
     }
     void drop_blob() noexcept { blob_arg_ = -1; blob_.clear(); }
+
+    [[nodiscard]] std::uint64_t stack_pointer() const {
+        const auto it = tasks_.find(cur_);
+        return it == tasks_.end() ? 0 : it->second.regs.sp();
+    }
+    // Virtualize::wait_call: `nr` in place of the task's own call, not waited
+    // for here. A wakeup, a changed word or a signal runs the task's own again.
+    [[nodiscard]] Status call_then_retry(abi::Sysno nr, const std::array<std::uint64_t, 6>& a) {
+        Task& t = tasks_[cur_];
+        Regs r = t.regs;
+        for (int k = 0; k < 6; ++k) r.set_arg(k, a[static_cast<std::size_t>(k)]);
+        r.set_nr(encode(kTraceeArch, nr));
+        if (!r.store(cur_) || !r.commit_nr(cur_)) return err(Errno::eio);
+        t.action = Action::none;
+        t.on_exit = [w = cur_, own = t.guest_regs](std::int64_t ret) {
+            Regs back = own;
+            const bool restart = ret <= -512 && ret >= -516;   // ERESTART*
+            if (ret == 0 || ret == -EAGAIN || ret == -EINTR || restart) back.rewind_to_syscall();
+            else back.set_ret(ret);
+            (void)back.store(w);
+        };
+        ::ptrace(PTRACE_SYSCALL, cur_, 0, 0);
+        return ok();
+    }
+
+    // A task is about to exit. The kernel goes through the robust futexes it
+    // still holds, marks the ones whose word has its tid OWNER_DIED and wakes
+    // a waiter -- but the words have the guest's tid. Put the host's in, and
+    // leave the rest to it. (Someone may be setting WAITERS as we write; then
+    // its wait finds the word changed, and it looks again.)
+    void robust_on_exit(::pid_t w) {
+        if (host_pids_) return;
+        std::uint64_t head = 0;
+        std::size_t len = 0;
+        if (::syscall(SYS_get_robust_list, w, &head, &len) != 0 || !head) return;
+        const auto get = [w](std::uint64_t at, void* to, std::size_t n) {
+            ::iovec l{to, n}, r{reinterpret_cast<void*>(at), n};
+            return ::process_vm_readv(w, &l, 1, &r, 1, 0) == static_cast<ssize_t>(n);
+        };
+        const auto put = [w](std::uint64_t at, const void* from, std::size_t n) {
+            ::iovec l{const_cast<void*>(from), n}, r{reinterpret_cast<void*>(at), n};
+            return ::process_vm_writev(w, &l, 1, &r, 1, 0) == static_cast<ssize_t>(n);
+        };
+        struct { std::uint64_t next; std::int64_t offset; std::uint64_t pending; } h{};
+        if (!get(head, &h, sizeof h) || ((h.next & ~std::uint64_t{1}) == head && !h.pending)) return;
+        const auto mine = static_cast<std::uint32_t>(local_pid(known_gpid_of(host_tgid_of(w)), known_gpid_of(w)));
+        if (!mine) return;
+        // `link` is the pointer that led to the entry; its low bit says PI. A
+        // PI futex's waiters sleep as any other's here (do_futex_pi), so the
+        // kernel is to wake them as such.
+        const auto settle = [&](std::uint64_t link, std::uint64_t entry) {
+            const std::uint64_t at = (entry & ~std::uint64_t{1}) + static_cast<std::uint64_t>(h.offset);
+            std::uint32_t v = 0;
+            if (!get(at, &v, sizeof v) || (v & 0x3fffffffu) != mine) return;
+            v = (v & ~0x3fffffffu) | static_cast<std::uint32_t>(w);
+            (void)put(at, &v, sizeof v);
+            if (entry & 1) {
+                const std::uint64_t plain = entry & ~std::uint64_t{1};
+                (void)put(link, &plain, sizeof plain);
+            }
+        };
+        std::uint64_t link = head, entry = h.next;
+        for (int n = 0; n < 2048 && (entry & ~std::uint64_t{1}) != head; ++n) {
+            std::uint64_t next = 0;
+            if (!get(entry & ~std::uint64_t{1}, &next, sizeof next)) break;
+            settle(link, entry);
+            link = entry & ~std::uint64_t{1};
+            entry = next;
+        }
+        if (h.pending) settle(head + 16, h.pending);
+    }
 
     [[nodiscard]] Status wait_then_retry(std::int64_t ns) {
         Task& t = tasks_[cur_];
@@ -2157,22 +2336,49 @@ public:
         // A zombie lives as long as the host keeps it: once its parent's wait
         // (or an auto-reap: SIGCHLD ignored, parent gone) frees it, the host
         // drops /proc/<pid>, and so do we. Every wait form works the same.
+        //
+        // This runs at every call any guest makes, so it looks at the ones
+        // likely gone (just dead, or named by a wait's result), and at all of
+        // them only now and then: with 2000 unreaped children of one program,
+        // each call of every other took milliseconds.
         if (!zombies_.empty()) {
-            for (auto it = zombies_.begin(); it != zombies_.end();) {
+            const auto gone = [](::pid_t host) {
                 char p[32];
-                std::snprintf(p, sizeof p, "/proc/%d", static_cast<int>(it->second));
-                if (::access(p, F_OK) != 0) {
-                    proc_events_.push_back({ProcEvent::reap, it->first, 0, {}, {}});
-                    it = zombies_.erase(it);
-                } else ++it;
+                std::snprintf(p, sizeof p, "/proc/%d", static_cast<int>(host));
+                return ::access(p, F_OK) != 0;
+            };
+            using Clock = std::chrono::steady_clock;
+            const auto now = zombies_.size() > 8 ? Clock::now() : Clock::time_point{};
+            if (zombies_.size() <= 8 || now >= zombie_sweep_at_) {
+                for (auto it = zombies_.begin(); it != zombies_.end();) {
+                    if (gone(it->second)) {
+                        proc_events_.push_back({ProcEvent::reap, it->first, 0, {}, {}});
+                        it = zombies_.erase(it);
+                    } else ++it;
+                }
+                // a twentieth of the time at most
+                if (now != Clock::time_point{})
+                    zombie_sweep_at_ = now + std::max<Clock::duration>((Clock::now() - now) * 20, std::chrono::milliseconds{1});
+            } else {
+                for (const std::int32_t g : zombies_due_)
+                    if (const auto it = zombies_.find(g); it != zombies_.end() && gone(it->second)) {
+                        proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
+                        zombies_.erase(it);
+                    }
             }
         }
+        zombies_due_.clear();
         return std::exchange(proc_events_, {});
     }
     // Zombies keyed by guest pid -> host pid, until the host reaps them.
     std::unordered_map<std::int32_t, ::pid_t> zombies_;
+    std::vector<std::int32_t> zombies_due_;   // to look at next time
+    std::chrono::steady_clock::time_point zombie_sweep_at_{};
     // CLONE_NEW* flags of a clone a task is in, by host tid
     std::unordered_map<::pid_t, std::uint64_t> pending_clone_ns_;
+    std::unordered_set<::pid_t> thread_clone_;   // in a CLONE_THREAD clone with SIGCHLD
+    // CLONE_VM, FS, SIGHAND, THREAD, PARENT: some don't go with a new namespace
+    static constexpr std::uint64_t kCloneShares = 0x100 | 0x200 | 0x800 | 0x10000 | 0x8000;
     // Those flags for the current task's clone. They are off its registers by
     // the time the call is dispatched: the host never makes the namespaces.
     [[nodiscard]] std::uint64_t clone_namespaces() const {
@@ -2409,6 +2615,10 @@ public:
         return false;
     }
 
+    // The signal being raised is a tkill/tgkill's (see Raise::to_thread).
+    void signal_thread_next(bool on) noexcept { signal_thread_ = on; }
+    bool signal_thread_{false};
+
     // Deliver one signal to one host tid, with the guest sender in si_pid.
     [[nodiscard]] std::int64_t deliver_to_tid(::pid_t tid, std::int32_t signum) {
 
@@ -2437,21 +2647,27 @@ public:
         siginfo_t si{};
         si.si_signo = signum;
         si.si_code  = SI_QUEUE;
-        si.si_pid   = gpid_of(cur_);
+        // the sender's PROCESS, as the receiver's pid namespace numbers it:
+        // glibc's setuid() signals every thread and each ignores one that
+        // isn't SI_TKILL from its own getpid() -- then setuid() never returns
+        const ::pid_t tg = host_tgid_of(tid);
+        si.si_pid   = local_pid(known_gpid_of(tg), known_gpid_of(host_tgid_of(cur_)));
         si.si_uid   = sender_uid_;       // the sender's real uid in the guest
-        // marks it as a kill(2), turned back into SI_USER at delivery
-        si.si_value.sival_int = kKillMark;
+        // marks it as a kill(2) or tkill(2), turned back into one at delivery
+        si.si_value.sival_int = signal_thread_ ? kTkillMark : kKillMark;
 
         // signal 0 queues nothing -- it is a pure permission/liveness probe --
-        // so it must go through the plain form.
+        // so it must go through the plain form. A stop is the main thread's
+        // to take, which is where stop_owed_ expects it.
+        const bool one = signal_thread_ || signum == SIGSTOP;
         long rc = signum == 0
-                      ? ::syscall(SYS_tgkill, tid, tid, signum)
-                      : ::syscall(SYS_rt_tgsigqueueinfo, tid, tid, signum, &si);
-        if (rc != 0) {
+                      ? ::syscall(SYS_tgkill, tg, tid, signum)
+                  : one ? ::syscall(SYS_rt_tgsigqueueinfo, tg, tid, signum, &si)
+                        : ::syscall(SYS_rt_sigqueueinfo, tg, signum, &si);
+        if (rc != 0 && errno != EAGAIN && errno != ESRCH) {
             // A kernel that refuses the queued form still has to deliver;
             // fall back to the direct ones, which are right apart from si_pid.
-            rc = ::syscall(SYS_tgkill, tid, tid, signum);
-            if (rc != 0) rc = ::kill(tid, signum);
+            rc = one ? ::syscall(SYS_tgkill, tg, tid, signum) : ::kill(tg, signum);
         }
         // Translate through the ONE table (abi/wire/errno_map.hpp) rather than
         // casting: `Errno{errno}` asserts the host's errno numbering equals
@@ -2673,9 +2889,9 @@ public:
             case S::sched_getscheduler: case S::sched_setparam:
             case S::sched_getparam: case S::sched_rr_get_interval:
             case S::sched_setattr: case S::sched_getattr:
-            case S::prlimit64: case S::process_vm_readv:
-            case S::process_vm_writev: case S::kcmp:
-            case S::rt_sigqueueinfo:
+            case S::prlimit64: case S::kcmp:
+            case S::rt_sigqueueinfo: case S::rt_tgsigqueueinfo:
+            case S::migrate_pages: case S::move_pages: case S::get_robust_list:
                 return 0;
             case S::ioprio_get: case S::ioprio_set:
             case S::perf_event_open:   // (attr, pid, cpu, group_fd, flags)
@@ -2701,6 +2917,61 @@ public:
     }
 
     // -- GuestMem: the CURRENT task's pages ARE the guest memory. -----------
+
+    // process_vm_readv/writev for the current task: bytes moved between its
+    // `local` ranges and guest process `pid`'s `remote` ones, or -errno.
+    // Whether the host's kernel would let one guest process at another says
+    // nothing about the guest's rules; linuxity traces both and may.
+    [[nodiscard]] std::int64_t vm_transfer(std::int32_t pid, std::span<const ::iovec> local,
+                                           std::span<const ::iovec> remote, bool write) const {
+        const ::pid_t other = host_tid_of(pid);
+        if (other <= 0) return -ESRCH;
+        const ::pid_t from = write ? cur_ : other, to = write ? other : cur_;
+        std::vector<std::byte> buf;
+        std::int64_t total = 0;
+        std::size_t li = 0, lo = 0, ri = 0, ro = 0;
+        for (;;) {
+            while (li < local.size() && lo == local[li].iov_len) { ++li; lo = 0; }
+            while (ri < remote.size() && ro == remote[ri].iov_len) { ++ri; ro = 0; }
+            if (li == local.size() || ri == remote.size()) return total;
+            const std::size_t n = std::min({local[li].iov_len - lo, remote[ri].iov_len - ro, std::size_t{1} << 20});
+            if (buf.size() < n) buf.resize(n);
+            void* const lp = static_cast<char*>(local[li].iov_base) + lo;
+            void* const rp = static_cast<char*>(remote[ri].iov_base) + ro;
+            ::iovec here{buf.data(), n}, there{write ? lp : rp, n};
+            ::ssize_t got = ::process_vm_readv(from, &here, 1, &there, 1, 0);
+            if (got > 0) {
+                here.iov_len = static_cast<std::size_t>(got);
+                there = {write ? rp : lp, here.iov_len};
+                got = ::process_vm_writev(to, &here, 1, &there, 1, 0);
+            }
+            if (got <= 0) return total ? total : errno == ESRCH ? -ESRCH : -EFAULT;
+            total += got;
+            if (static_cast<std::size_t>(got) < n) return total;
+            lo += n;
+            ro += n;
+        }
+    }
+    // Queue a signal with its siginfo to a guest process. -errno or 0.
+    [[nodiscard]] int queue_signal(std::int32_t pid, int sig, const void* info) const {
+        const ::pid_t host = host_tid_of(pid);
+        if (host <= 0) return -ESRCH;
+        return ::syscall(SYS_rt_sigqueueinfo, host, sig, info) == 0 ? 0 : -errno;
+    }
+    // The guest process the current task's pidfd `fd` names: 0 = it is gone,
+    // -1 = not a pidfd.
+    [[nodiscard]] std::int32_t pid_of_pidfd(int fd) const {
+        char path[64], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/fdinfo/%d", static_cast<int>(cur_), fd);
+        std::FILE* f = host::fopen_cloexec(path, "r");
+        if (!f) return -1;
+        int host = 0;
+        bool found = false;
+        while (!found && std::fgets(line, sizeof line, f)) found = std::sscanf(line, "Pid: %d", &host) == 1;
+        std::fclose(f);
+        if (!found) return -1;
+        return host > 0 ? std::max(guest_pid_of_host(host), 0) : 0;
+    }
     [[nodiscard]] Status copy_in(UAddr src, std::span<std::byte> dst) const {
         ::iovec local{dst.data(), dst.size()};
         ::iovec remote{reinterpret_cast<void*>(value(src)), dst.size()};
@@ -2980,7 +3251,13 @@ private:
             Regs r{};
             (void)Regs::fetch(w, r);
             auto fn = std::exchange(t.on_exit, {});
+            // The hook reads and writes the guest's memory and fds as those of
+            // the current task, which by now may be another: a buffer put back
+            // after prlimit, connect or timer_create landed in some other
+            // process's stack.
+            const ::pid_t keep = std::exchange(cur_, w);
             fn(static_cast<std::int64_t>(r.ret()));
+            cur_ = keep;
             // a deferred redirect owns its result; a forwarded call that only
             // borrowed a buffer still gets the usual translations below
             if (t.action != Action::none || !t.forwarded) {
@@ -3055,6 +3332,9 @@ private:
                             static_cast<std::uint32_t>(word & 0xffffffffu));
                         if (host > 0) {
                             std::int32_t g = gpid_of(host);
+                            zombies_due_.push_back(g);
+                            // as the caller's pid namespace numbers it
+                            if (const std::int32_t l = local_pid(known_gpid_of(host_tgid_of(w)), g); l > 0) g = l;
                             std::uint64_t uw = static_cast<std::uint64_t>(word);
                             uw = (uw & ~0xffffffffull) |
                                  static_cast<std::uint32_t>(g);
@@ -3069,6 +3349,15 @@ private:
                 // its host pid; other senders already carry a guest pid
                 const auto ret = static_cast<long long>(r.ret());
                 const std::uint64_t infop = r.arg(1);
+                // a kill(2) queued by us says so: it reads as the kill it was
+                // (a signal taken here never stops at a delivery, where the
+                // others are put right)
+                if (ret > 0 && infop != 0) {
+                    siginfo_t si{};
+                    ::iovec here{&si, 32}, there{reinterpret_cast<void*>(infop), 32};
+                    if (::process_vm_readv(w, &here, 1, &there, 1, 0) == 32 && unmark_kill(si))
+                        (void)::process_vm_writev(w, &here, 1, &there, 1, 0);
+                }
                 if (ret == SIGCHLD && infop != 0) {
                     errno = 0;
                     const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(infop + 16), 0);
@@ -3118,6 +3407,7 @@ private:
                 auto host = static_cast<::pid_t>(static_cast<long long>(r.ret()));
                 if (host > 0) {
                     const std::int32_t g = gpid_of(host);
+                    zombies_due_.push_back(g);   // if it is a wait's
                     // as the caller's pid namespace numbers it
                     const std::int32_t me = gpid_of(host_tgid_of(w));
                     const std::int32_t l = local_pid(me, g);
@@ -3164,6 +3454,7 @@ private:
             if (!WIFSTOPPED(st)) return false;
             if (WSTOPSIG(st) == (SIGTRAP | 0x80)) return true;   // the entry stop
             if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_SECCOMP) return true;
+            if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_EXIT) robust_on_exit(w);
             // a signal arrived first: hold it for after the chain
             if (WSTOPSIG(st) != SIGTRAP && (st >> 16) == 0)
                 if (auto it = tasks_.find(w); it != tasks_.end()) it->second.pending_sig = WSTOPSIG(st);
@@ -3191,6 +3482,7 @@ private:
                     if (leader && w != root_pid_) {
                         proc_events_.push_back({ProcEvent::zombie, g, 0, {}, {}});
                         zombies_[g] = w;
+                        zombies_due_.push_back(g);
                     } else {
                         proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
                     }
@@ -3207,6 +3499,11 @@ private:
             }
             if (!WIFSTOPPED(st)) return false;
             int event = st >> 16;
+            if (event == PTRACE_EVENT_EXIT) {   // killed during the call
+                robust_on_exit(w);
+                ::ptrace(PTRACE_CONT, w, 0, 0);
+                continue;
+            }
             if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK ||
                 event == PTRACE_EVENT_CLONE) {
                 unsigned long np = 0;
@@ -3290,14 +3587,13 @@ private:
         if (si.si_code != SI_USER && si.si_code != SI_QUEUE &&
             si.si_code != -6)
             return;
-        if (si.si_pid <= 0) return;
+        if (si.si_pid <= 0 && si.si_code != SI_QUEUE) return;
         // a kill(2) we had to queue: the tracer may set SI_USER, so it does
-        if (si.si_code == SI_QUEUE && si.si_value.sival_int == kKillMark) {
-            si.si_code = SI_USER;
-            si.si_value.sival_int = 0;
+        if (unmark_kill(si)) {
             ::ptrace(PTRACE_SETSIGINFO, w, 0, &si);
             return;
         }
+        if (si.si_pid <= 0) return;
 
         // LOOK UP ONLY -- never allocate. gpid_of() mints a fresh guest pid
         // for an unknown tid, so calling it here invented pid 3 for a sender
@@ -3310,8 +3606,15 @@ private:
         ::ptrace(PTRACE_SETSIGINFO, w, 0, &si);
     }
 
-    // A known guest pid for a host id we have ALREADY seen, or 0.
-    static constexpr int kKillMark = 0x4c58eb1d;
+    // A signal deliver_to_tid queued: make it the kill or tkill it stands for.
+    [[nodiscard]] static bool unmark_kill(siginfo_t& si) noexcept {
+        const int mark = si.si_value.sival_int;
+        if (si.si_code != SI_QUEUE || (mark != kKillMark && mark != kTkillMark)) return false;
+        si.si_code = mark == kKillMark ? SI_USER : -6 /*SI_TKILL*/;
+        si.si_value.sival_int = 0;
+        return true;
+    }
+    static constexpr int kKillMark = 0x4c58eb1d, kTkillMark = 0x4c58eb1e;
 public:
     // The guest uid of the task about to send a signal (set per kill).
     void set_sender_uid(std::uint32_t u) noexcept { sender_uid_ = u; }

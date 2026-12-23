@@ -25,7 +25,12 @@ public:
     void ig_sync(K& k, S& sys) {
         if (!ig_table_) return;
         auto& fs = k.files();
-        const bool off = sys.landlock_active() || fs.has_private_mounts() ||
+        // a rename moved some process's cwd along with it
+        if (const auto n = fs.cwd_moves(); n != ig_cwd_moves_seen_) {
+            ig_cwd_moves_seen_ = n;
+            for (const auto& [t, reg] : ig_regions_) ig_note_cwd_of(k, t);
+        }
+        const bool off = sys.landlock_active() || fs.has_private_mounts() || fs.any_chroot() ||
                          ig_own_.exc_crowded();
         if (off != ig_off_) {
             ig_off_ = off;
@@ -95,10 +100,13 @@ public:
         const abi::Sysno sc = abi::decode(kTraceeArch, ar.nr);
         const ::pid_t tg = host_tgid_of(cur_);
         auto it = ig_regions_.find(tg);
-        if (it == ig_regions_.end() || !it->second.base) return;
+        if (it == ig_regions_.end()) return;
         using S2 = abi::Sysno;
+        // The cwd counts from the first call we saw, not from when the region
+        // is mapped: a chdir in between left the blob in the old directory.
+        if (sc == S2::chdir || sc == S2::fchdir || sc == S2::chroot) ig_note_cwd_of(k, tg);
+        if (!it->second.base) return;
         if (sc == S2::dup2 || sc == S2::dup3) { ig_mark_bound(it->second, static_cast<int>(ar.arg[1])); ig_clear_fd(it->second, static_cast<int>(ar.arg[1])); }
-        else if (sc == S2::chdir || sc == S2::fchdir) ig_note_cwd_of(k, tg);
         else if (sc == S2::getdents64 || sc == S2::lseek) ig_note_stream(k, it->second, static_cast<int>(ar.arg[0]));
         else ig_note_privileged(it->second, sys.caller_privileged());
     }
@@ -248,6 +256,7 @@ private:
     std::uint64_t ig_patch_count_{0};
     std::vector<std::string> ig_meta_log_, ig_wo_log_;
     std::uint64_t ig_layout_seen_{~0ull}, ig_links_seen_{~0ull}, ig_dirs_seen_{0};
+    std::uint64_t ig_cwd_moves_seen_{0};
     std::size_t ig_socks_seen_{~std::size_t{0}};
     std::uint32_t ig_evsum_seen_{0};
     bool ig_off_{true}, ig_live_{false};
@@ -503,9 +512,9 @@ private:
         fs.for_each_shared_mount([&](const std::string& prefix, const std::string& base,
                                      const std::string& upper, bool is_virtual, bool ro,
                                      bool moved, std::uint64_t idx) {
-            (void)ro;
             if (moved && !is_virtual) describable = false;
-            ms.push_back({prefix, base, upper, is_virtual, static_cast<std::uint32_t>(idx + 21)});
+            // the handler knows nothing of read-only: it leaves such a mount alone
+            ms.push_back({prefix, base, upper, is_virtual || ro, static_cast<std::uint32_t>(idx + 21)});
         });
         if (!describable) ms.clear();
         ig_own_.set_mounts(ms);
@@ -521,7 +530,7 @@ private:
         ig_links_seen_ = fs.links().version();
         ig_dirs_seen_ = fs.dirs_version();
         ig_socks_seen_ = sys.sock_placeholder_count();
-        const bool off = sys.landlock_active() || fs.has_private_mounts() || ms.empty() ||
+        const bool off = sys.landlock_active() || fs.has_private_mounts() || fs.any_chroot() || ms.empty() ||
                          ig_own_.exc_crowded();
         ig_off_ = off;
         ig_live_ = !off;

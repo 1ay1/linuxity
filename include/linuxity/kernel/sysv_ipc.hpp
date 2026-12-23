@@ -86,6 +86,17 @@ public:
             for (auto& [__, g] : s.shm) if (!g.file.empty()) ::unlink(g.file.c_str());
         if (!dir_.empty()) ::rmdir(dir_.c_str());
 #endif
+#if defined(__linux__)
+        // The guest's objects end with it, as an IPC namespace's do; on the
+        // host they would stay until a reboot, against its limits. Only in
+        // the process that made them: a fork has a copy of this table.
+        if (::getpid() == made_by_)
+            for (const auto& [k, _] : host_) {
+                if (k.first == Kind::msg) (void)::syscall(SYS_msgctl, k.second, 0, nullptr);
+                else if (k.first == Kind::sem) (void)::syscall(SYS_semctl, k.second, 0, 0, 0L);
+                else (void)::syscall(SYS_shmctl, k.second, 0, nullptr);
+            }
+#endif
     }
     [[nodiscard]] IpcSpace& space(std::uint64_t ns) { return spaces_[ns]; }
     // Does the host kernel have SysV IPC? Then the syscalls (and
@@ -206,6 +217,29 @@ public:
         s.shm.erase(it);
     }
 
+    // -- the host's own objects ----------------------------------------------
+    // Where the host has SysV IPC, guests use its objects; but every one of
+    // them belongs to the one host user, open to nobody else (mode 0600). Who
+    // owns it in the guest, and what mode it has there, is kept here. An
+    // object some host program made has no entry and is the host's to judge.
+    enum class Kind : std::uint8_t { msg, sem, shm };
+    struct HostObject { IpcPerm perm; std::int32_t cpid{0}; };
+    [[nodiscard]] HostObject* host_object(Kind k, std::int32_t id) {
+        auto it = host_.find({k, id});
+        return it == host_.end() ? nullptr : &it->second;
+    }
+    [[nodiscard]] const HostObject* host_object(Kind k, std::int32_t id) const {
+        auto it = host_.find({k, id});
+        return it == host_.end() ? nullptr : &it->second;
+    }
+    void note_host_object(Kind k, std::int32_t id, HostObject o) {
+#if defined(__linux__)
+        made_by_ = ::getpid();
+#endif
+        host_[{k, id}] = o;
+    }
+    void forget_host_object(Kind k, std::int32_t id) { host_.erase({k, id}); }
+
 private:
     ShmSeg* seg(const ShmAttach& a) {
         auto& s = spaces_[a.ns];
@@ -221,6 +255,8 @@ private:
     std::map<std::uint64_t, IpcSpace> spaces_;
     std::map<std::int32_t, std::map<std::uint64_t, ShmAttach>> att_;
     std::map<std::int32_t, std::map<UndoKey, int>> undo_;
+    std::map<std::pair<Kind, std::int32_t>, HostObject> host_;
+    int made_by_{-1};
     std::string dir_;
 };
 

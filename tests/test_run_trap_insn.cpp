@@ -14,13 +14,9 @@
 // The probe just traps. Native, that is death by SIGTRAP -- 128+5 = 133 as a
 // shell-style status -- so the guest must report the same, promptly.
 #include "guest_harness.hpp"
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
 
+#include <csignal>
 #include <cstdio>
-
-using namespace lx;
 
 // The probe raises a genuine BREAKPOINT, not an undefined instruction.
 // __builtin_trap() compiles to ud2 on x86-64, which is SIGILL and travels a
@@ -50,12 +46,7 @@ int main() {
                                         "/bin/trapinsn");
     if (!lxtest::compile_guest("run_trap_insn", tree, kProbe)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
 
     if (!r) { std::puts("run_trap_insn: skipped (ptrace unavailable)"); return 0; }

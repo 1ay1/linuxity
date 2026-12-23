@@ -14,18 +14,9 @@
 // also checks TIOCSPGRP succeeds. Exit 0 iff both hold.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/devfs.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // A static probe. The job-control ioctls are answered in the guest's own
 // namespace -- TIOCGPGRP/TIOCGSID report the caller's OWN pgrp/sid -- which is
@@ -100,19 +91,12 @@ int main() {
                                         "/bin/ttyprobe");
     if (!lxtest::compile_guest("run_tty_jobcontrol", tree, kProbe)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        // The probe needs a real pty, so it needs /dev/ptmx and /dev/pts.
-        // /dev/tty must resolve to the guest's OWN controlling terminal, so
-        // devfs gets the same resolver main.cpp gives it -- without it the
-        // open falls through to the host's /dev/tty and the probe is
-        // testing the harness's terminal instead of the one it claimed.
-        k.files().mount_virtual("/dev", vfs::make_devfs(
-            [&k] { return k.procs().ctty_of(k.files().current_pid()); }));
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    // The probe needs a real pty, so it needs /dev/ptmx and /dev/pts.
+    // /dev/tty must resolve to the guest's OWN controlling terminal, so
+    // devfs gets the same resolver main.cpp gives it -- without it the
+    // open falls through to the host's /dev/tty and the probe is
+    // testing the harness's terminal instead of the one it claimed.
+    auto r = lxtest::run_guest(tree, {.dev = lxtest::GuestSetup::Dev::with_ctty, .init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

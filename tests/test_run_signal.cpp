@@ -13,17 +13,9 @@
 // Skips gracefully off Linux/x86-64, without static gcc, or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // fork a child that blocks forever in pause(); parent kills it with SIGTERM
 // and reports success (exit 0) iff wait4 sees the child DIE FROM the signal.
@@ -49,13 +41,7 @@ int main() {
                                         "/bin/signaller");
     if (!lxtest::compile_guest("run_signal", tree, kSignaller)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.comm = "signaller";
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec, .init_comm = "signaller"});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

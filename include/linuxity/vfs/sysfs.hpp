@@ -622,7 +622,11 @@ make_sysfs(const kernel::MachineSpec& mach) {
         if (abs == "/sys/devices/system/node/node0/distance") return T("10\n");
         if (abs == "/sys/devices/system/node/node0/meminfo")
             return T("Node 0 MemTotal:       " + std::to_string(mach.mem_total_kb()) + " kB\n"
-                     "Node 0 MemFree:        " + std::to_string(mach.mem_free() >> 10) + " kB\n");
+                     "Node 0 MemFree:        " + std::to_string(mach.mem_free() >> 10) + " kB\n"
+                     "Node 0 MemUsed:        " +
+                     std::to_string(mach.mem_total_kb() - std::min<std::uint64_t>(mach.mem_total_kb(), mach.mem_free() >> 10)) +
+                     " kB\nNode 0 FilePages:      " +
+                     std::to_string(kernel::MachineSpec::host_meminfo_kb("Cached:").value_or(0)) + " kB\n");
 
         // ---- memory block size (btop reads this for hotplug memory) ------
         if (abs == "/sys/devices/system/memory")

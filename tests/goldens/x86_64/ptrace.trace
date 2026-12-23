@@ -31,3 +31,6 @@ ptrace = 0 | INTERRUPT it
 ptrace = 1 | ...it stops with PTRACE_EVENT_STOP
 ptrace = 0 | DETACH
 ptrace = 1 | a detached child runs on and exits
+ptrace = 1 | a traced child stops at a signal
+ptrace = 0 | KILL it there
+ptrace = 1 | ...and it dies of SIGKILL

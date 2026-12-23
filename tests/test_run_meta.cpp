@@ -18,17 +18,9 @@
 // chmod, one of the ~10 checks below diverges and the probe returns its code.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#include <unistd.h>\n#include <sys/stat.h>\n#include <fcntl.h>\n"
@@ -99,12 +91,7 @@ int main() {
     // A real environment: a static glibc startup reads it, and an empty envp
     // is a different code path than a populated one.
     auto probe = [&] {
-        auto r = lxtest::run_guest(tree, [&](auto& k) {
-            kernel::ProcInfo init;
-            init.pid = 1;
-            init.cmdline = tree.exec;
-            k.procs().upsert(init);
-        }, {}, {"PATH=/bin:/usr/bin", "HOME=/root"});
+        auto r = lxtest::run_guest(tree, {.init_cmdline = tree.exec}, {}, {"PATH=/bin:/usr/bin", "HOME=/root"});
         return r ? *r : -1;
     };
 

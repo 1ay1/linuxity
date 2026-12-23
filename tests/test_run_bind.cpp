@@ -13,19 +13,11 @@
 // asserts the bind shadows it (longest-prefix / later-registration wins).
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
-
-using namespace lx;
 
 // The probe reads a single byte from a path and returns it as the exit code,
 // so the harness can assert the bytes came from the bound directory.
@@ -68,13 +60,7 @@ int main() {
     // block, and an entirely empty one can perturb its early I/O.
     using Binds = std::vector<std::pair<std::string, std::string>>;
     auto run = [&](const Binds& binds, const std::vector<std::string>& argv) {
-        auto r = lxtest::run_guest(tree, [&](auto& k) {
-            for (auto& [h, g] : binds) k.files().mount_host(g, h);
-            kernel::ProcInfo init;
-            init.pid = 1;
-            init.cmdline = argv.empty() ? "" : argv[0];
-            k.procs().upsert(init);
-        }, argv, {"PATH=/bin:/usr/bin", "HOME=/root"});
+        auto r = lxtest::run_guest(tree, {.init_cmdline = argv.empty() ? "" : argv[0], .binds = binds}, argv, {"PATH=/bin:/usr/bin", "HOME=/root"});
         return r ? *r : -1;
     };
 

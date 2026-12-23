@@ -58,6 +58,10 @@ Optional, only for the precise resource-limit path:
 git clone <this-repo> linuxity && cd linuxity
 cmake -S . -B build -G Ninja
 cmake --build build
+
+# working on the engine: less optimisation, about half the compile time
+cmake -S . -B build-dev -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DCMAKE_BUILD_TYPE=Release
+cmake --build build-dev --target linuxity
 ```
 
 The runnable binary is `./build/linuxity`. Run the test suite (optional):
@@ -503,6 +507,16 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
   non-goal for now.
 - **Heavily-threaded `futex`/`epoll`-bound programs** have growing but not yet
   exhaustive coverage.
+- **What only a privileged host user can switch on** is granted in the guest's
+  own terms and kept by linuxity, without the effect on the hardware: a realtime
+  or deadline policy reads back and is inherited, but the host schedules the task
+  as before; `mlock` past the host's limit brings the pages in, but the host may
+  still swap them; alarm timers don't wake a suspended machine. PI mutexes work
+  but lend no priority.
+- **Not provided** (the call fails, as in an unprivileged container):
+  `fanotify` marks that need privilege, raw and packet sockets, hardware perf
+  events, `chattr +i`, mount propagation, and the new mount API
+  (`open_tree`/`move_mount`; `mount(2)` works).
 - Some `/proc` counters are static snapshots rather than live-advancing.
 
 None of these affect the common case: running a distro shell, building

@@ -17,12 +17,12 @@
 #include "linuxity/runtime/linux/dns_proxy.hpp"
 #include "linuxity/runtime/linux/ptrace_trap.hpp"
 #include "linuxity/runtime/resource_governor.hpp"
-#include "linuxity/runtime/trap.hpp"
 #include "linuxity/vfs/devfs.hpp"
 #include "linuxity/vfs/procfs.hpp"
 #include "linuxity/vfs/sysfs.hpp"
 
 #include "display_attach.hpp"
+#include "engine/linux.hpp"
 #include "guest_env.hpp"
 #include "guest_files.hpp"
 #include "host_run.hpp"
@@ -30,6 +30,7 @@
 #include "supervisor.hpp"
 
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -325,6 +326,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         spec = res.advertise(std::move(spec));
         if (res.pids_max) spec.task_limit = *res.pids_max;
         k.set_machine(std::move(spec));
+        k.procs().ns().set_initial_hostname(o.hostname);   // what a new UTS namespace starts with
     }
 
     // Establish the host-side enforcement for the guest tree. The governor
@@ -707,7 +709,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     // openat(56) as an x86-64 number and forward it untranslated -- the guest
     // then loaded host libraries, or failed to load any. conform::host_arch()
     // is the one place that answers this.
-    runtime::Cpu cpu{trap, k, trap, conform::host_arch()};
+    const abi::Arch arch = conform::host_arch();
     trap.set_host_pids(host_pids);
     k.procs().set_host_pids(host_pids);
     // procfs reads live per-task facts from the guest's real host task
@@ -717,6 +719,26 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     // a new mount namespace starts with its parent's guest mounts
     k.procs().set_on_new_mnt_ns([&k](std::uint64_t parent, std::uint64_t child) {
         k.files().clone_mnt_ns(parent, child);
+    });
+    k.procs().set_mount_ids([&k](const std::string& at) {
+        const auto m = k.files().mount_of(at);
+        return m.root ? static_cast<int>(m.id) : 0;
+    });
+    k.procs().set_mount_devs([&k](const std::string& at) -> std::string {
+        if (!k.files().mount_of(at).root) return {};
+        const auto pc = k.files().classify(at);
+        struct ::stat st{};
+        if (pc.realm != kernel::Realm2::host_backed || ::stat(pc.host_path.c_str(), &st) != 0) return {};
+        return std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+    });
+    k.procs().set_made_mounts([&k] {
+        std::vector<kernel::ProcessTable::MadeMount> v;
+        k.files().for_each_guest_mount([&](std::uint64_t id, const std::string& at, bool tmpfs, bool ro, const std::string& origin) {
+            v.push_back({id, at, tmpfs ? "tmpfs" : origin == "/proc" ? "proc" : origin == "/sys" ? "sysfs"
+                                     : origin.starts_with("/dev/pts") ? "devpts" : origin == "/dev" ? "devtmpfs" : "",
+                         ro});
+        });
+        return v;
     });
     trap.set_guest_ids([&k](std::int32_t g) {
         const auto* p = k.procs().find(g);
@@ -781,7 +803,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         trap.set_on_exit([&sup](::pid_t h2, std::int32_t g, int code) { sup->on_exit(h2, g, code); });
     }
 
-    auto rc = cpu.run(uaddr(0), uaddr(0));
+    auto rc = run_engine(trap, k, arch);
     if (sup) {
         sup->cleanup();
         st.event("down", "instance " + o.env_name + " stopped");

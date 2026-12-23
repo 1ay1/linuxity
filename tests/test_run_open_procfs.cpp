@@ -10,17 +10,9 @@
 // Linux/x86-64, without gcc, or without ptrace.
 #include "guest_harness.hpp"
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-
-using namespace lx;
 
 // Read /proc/stat via the RAW open(2) syscall (path in rdi), 32 times; exit 9
 // iff every read returns bytes that start with "cpu". Any corrupted open would

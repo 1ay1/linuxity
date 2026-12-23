@@ -22,15 +22,9 @@
 //   isatty, ttyname non-NULL, ttyname is the /dev/pts/N it opened, and
 //   readlink of both /proc/self/fd/N and /proc/<pid>/fd/N succeed.
 #include "guest_harness.hpp"
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/vfs/devfs.hpp"
 
 #include <cstdio>
 #include <string>
-
-using namespace lx;
 
 static const char* kProbe =
     "#include <stdio.h>\n#include <unistd.h>\n"
@@ -59,17 +53,9 @@ int main() {
                                         "/bin/ttyname");
     if (!lxtest::compile_guest("run_ttyname", tree, kProbe)) return 0;
 
-    auto r = lxtest::run_guest(tree, [&](auto& k) {
-        // procfs for /proc/self/fd, devfs for /dev/ptmx and /dev/pts/N: the
-        // two halves ttyname() needs, mounted the way main.cpp mounts them.
-        k.files().mount_virtual("/proc",
-                                vfs::make_procfs(k.procs(), k.machine()));
-        k.files().mount_virtual("/dev", vfs::make_devfs());
-        kernel::ProcInfo init;
-        init.pid = 1;
-        init.cmdline = tree.exec;
-        k.procs().upsert(init);
-    });
+    // procfs for /proc/self/fd, devfs for /dev/ptmx and /dev/pts/N: the
+    // two halves ttyname() needs, mounted the way main.cpp mounts them.
+    auto r = lxtest::run_guest(tree, {.dev = lxtest::GuestSetup::Dev::plain, .init_cmdline = tree.exec});
     lxtest::remove_tree(tree);
     const int code = r ? *r : -1;
 

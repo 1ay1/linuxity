@@ -23,17 +23,13 @@
 // an absent toolchain trains people to ignore red.
 #pragma once
 
-#include "linuxity/host/posix_host.hpp"
-#include "linuxity/kernel/kernel.hpp"
-#include "linuxity/runtime/linux/ptrace_trap.hpp"
-#include "linuxity/runtime/trap.hpp"
-#include "linuxity/vfs/procfs.hpp"
-
+// No engine headers here: guest_harness.cpp compiles it once for every test.
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <sys/stat.h>
+#include <utility>
 #include <vector>
 
 namespace lxtest {
@@ -169,6 +165,17 @@ inline void write_guest_file(const GuestTree& g, const std::string& guest_path,
     if (mode) std::system(("chmod " + std::string{mode} + " " + host).c_str());
 }
 
+// What a test mounts or states beyond the rootfs and /proc.
+struct GuestSetup {
+    // /dev, as main.cpp mounts it; with_ctty resolves /dev/tty to the guest's
+    // own controlling terminal
+    enum class Dev { none, plain, with_ctty } dev{Dev::none};
+    // pid 1's record; no command line = none
+    std::string init_cmdline{}, init_comm{};
+    std::vector<std::pair<std::string, std::string>> binds{};   // host dir, guest path
+    std::vector<std::pair<std::string, std::string>> files{};   // guest path, content
+};
+
 // Run the compiled guest under the ptrace backend, with the rootfs mounted
 // (over an overlay upper when `g.upper` is set) and /proc synthesized.
 //
@@ -181,33 +188,13 @@ inline void write_guest_file(const GuestTree& g, const std::string& guest_path,
 // Returns the guest's exit code, or nullopt when ptrace is unavailable --
 // which happens under a restrictive container or an existing tracer, and is
 // a skip rather than a failure.
-template <class Setup>
-[[nodiscard]] inline std::optional<int> run_guest(
-        const GuestTree& g, Setup&& extra_setup,
+[[nodiscard]] std::optional<int> run_guest(
+        const GuestTree& g, const GuestSetup& setup = {},
         std::vector<std::string> argv = {},
-        std::vector<std::string> env = {}) {
-    lx::host::PosixHost hw;
-    lx::kernel::Kernel<lx::host::PosixHost> k{hw};
-    if (g.upper.empty()) k.files().mount_host("/", g.root);
-    else                 k.files().mount_host("/", g.root, g.upper);
-    if (g.with_procfs)
-        k.files().mount_virtual("/proc",
-                                lx::vfs::make_procfs(k.procs(), k.machine()));
-    // Whatever else this particular test needs mounted or bound.
-    extra_setup(k);
+        std::vector<std::string> env = {});
 
-    if (argv.empty()) argv.push_back(g.exec);
-    const std::string host_exec = g.root + g.exec;
-    lx::runtime::PtraceTrap trap{host_exec, argv, env, {}};
-    lx::runtime::Cpu cpu{trap, k, trap, lx::abi::Arch::x86_64};
-    auto r = cpu.run(lx::uaddr(0), lx::uaddr(0));
-    if (!r) return std::nullopt;
-    return *r;
-}
-
-[[nodiscard]] inline std::optional<int> run_guest(const GuestTree& g) {
-    return run_guest(g, [](auto&) {});
-}
+// Run a host binary with no rootfs and no mounts, not even /proc.
+[[nodiscard]] std::optional<int> run_bare(const std::string& host_exec);
 
 // Does this path exist on the HOST? Used by tests asserting that a write
 // landed in the overlay upper and left the lower pristine.
