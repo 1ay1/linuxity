@@ -76,15 +76,28 @@ struct Origin {
 };
 
 inline constexpr std::size_t kStubLen = 104;
+// Which calls rewrite() finds and what it makes of them: raise it when
+// either changes, so copies made before are not used.
+inline constexpr std::uint64_t kRewriter = 1;
 // A stub changes no flag before the syscall it may fall back to (the kernel
 // keeps them across a syscall, so the stub does too): it branches on rcx,
 // which a syscall clobbers anyway.
 
-// `b`: the five bytes before a `syscall`, with at least three more before
-// them readable. `nr`: the call's number where the site says it, else ~0.
-[[nodiscard]] inline bool static_site(const unsigned char* b, std::uint32_t& nr) {
+// The length of a register clear (`xor %edi,%edi`) that ends at `sys`, else 0.
+// Compilers put one between the call's number and the syscall.
+[[nodiscard]] inline std::size_t clear_before(const unsigned char* sys) {
+    const unsigned char m = sys[-1];
+    if (sys[-2] != 0x31 || m < 0xc0 || ((m >> 3) & 7) != (m & 7)) return 0;
+    return sys[-3] == 0x45 ? 3 : 2;   // %r8d and up
+}
+
+// `b`: the five bytes before a `syscall` (or before `gap` bytes that clear a
+// register, and then it), with at least three more before them readable.
+// `nr`: the call's number where the site says it, else ~0.
+[[nodiscard]] inline bool static_site(const unsigned char* b, std::uint32_t& nr, std::size_t gap = 0) {
     nr = ~0u;
-    if (b[5] != 0x0f || b[6] != 0x05) return false;
+    if (b[5 + gap] != 0x0f || b[6 + gap] != 0x05) return false;
+    if (gap && b[0] != 0xb8) return false;
     const unsigned char p1 = b[-1], p2 = b[-2], p3 = b[-3];
     // a prefix before it makes it another instruction (41 ba: mov to r10d)
     static constexpr unsigned char kPrefixes[] = {0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x2e, 0x36, 0x3e, 0x26, 0x64, 0x65};
@@ -193,13 +206,14 @@ struct Rewritten {
     if (!first || first->offset != 0) return false;
     const std::uint64_t delta = first->vaddr;
 
-    // the sites, as (file offset, address)
-    struct Site { std::uint64_t off, addr; };
+    // the sites, as (file offset, address), and the bytes between the moved
+    // instruction and its syscall
+    struct Site { std::uint64_t off, addr; std::size_t gap; };
     std::vector<Site> sites;
     for (const Phdr& p : ph) {
         if (p.type != kLoad || !(p.flags & 1)) continue;
         const unsigned char* d = image.data();
-        std::uint64_t at = p.offset + 8, end = p.offset + p.filesz, last = 0;
+        std::uint64_t at = p.offset + 11, end = p.offset + p.filesz, last = 0;
         while (at + 2 <= end) {
             const void* hit = std::memchr(d + at, 0x0f, end - at - 1);
             if (!hit) break;
@@ -207,9 +221,14 @@ struct Rewritten {
             at = j + 1;
             if (d[j + 1] != 0x05) continue;
             std::uint32_t nr = 0;
-            if (j - 5 < last || !static_site(d + j - 5, nr)) continue;
+            std::size_t gap = 0;
+            if (j - 5 < last) continue;
+            if (!static_site(d + j - 5, nr)) {
+                gap = clear_before(d + j);
+                if (!gap || j - 5 - gap < last || !static_site(d + j - 5 - gap, nr, gap)) continue;
+            }
             if (nr != ~0u && wants && !wants(nr)) continue;
-            sites.push_back({j - 5, p.vaddr + (j - 5 - p.offset)});
+            sites.push_back({j - 5 - gap, p.vaddr + (j - 5 - gap - p.offset), gap});
             last = j + 2;
         }
     }
@@ -232,10 +251,12 @@ struct Rewritten {
     const std::uint64_t entry = LX_IG_FIXED_BASE + LX_IG_ENTRY_OFF;
     for (std::size_t i = 0; i < sites.size(); ++i) {
         const std::size_t o = stubs_at + i * kStubLen;
-        const std::uint64_t s = v + o;                 // the stub's address
+        std::uint64_t s = v + o;                       // the stub's address
         const std::uint64_t site = sites[i].addr;
+        const std::uint64_t sys = site + 5 + sites[i].gap;
         unsigned char* c = t.data() + o;
-        std::memcpy(c, image.data() + sites[i].off, 5);                 // the moved instruction
+        std::memcpy(c, image.data() + sites[i].off, 5 + sites[i].gap);  // the moved instructions
+        // (offsets as with no gap: `c` and `s` move past it below)
         static constexpr unsigned char kBody[] = {
             0x8b, 0x0d, 0, 0, 0, 0,                                     //  5: mov state(%rip),%ecx
             0x8d, 0x49, 0xff,                                           // 11: lea -1(%rcx),%ecx
@@ -257,7 +278,9 @@ struct Rewritten {
             0xe9, 0, 0, 0, 0,                                           // 90: jmp after the syscall
             0xe9, 0, 0, 0, 0,                                           // 95: jmp to the syscall
         };
-        static_assert(5 + sizeof kBody == 100 && kStubLen >= 100);
+        static_assert(5 + sizeof kBody == 100 && kStubLen >= 100 + 3 /*the longest gap*/);
+        c += sites[i].gap;
+        s += sites[i].gap;
         std::memcpy(c + 5, kBody, sizeof kBody);
         const auto rel = [&](std::size_t field, std::size_t next, std::uint64_t target) {
             const std::int64_t d = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(s + next);
@@ -269,9 +292,9 @@ struct Rewritten {
         std::memcpy(c + 63, &flags, 4);
         std::memcpy(c + 69, &entry, 8);
         const bool ok = rel(7, 11, state) && rel(24, 28, state) && rel(29, 33, v + boot_at) &&
-                        rel(43, 47, state) && rel(53, 57, site + 5) && rel(91, 95, site + 7) &&
-                        rel(96, 100, site + 5);
-        if (!ok || !fits32(static_cast<std::int64_t>(s) - static_cast<std::int64_t>(site + 5))) return false;
+                        rel(43, 47, state) && rel(53, 57, sys) && rel(91, 95, sys + 2) &&
+                        rel(96, 100, sys);
+        if (!ok || !fits32(static_cast<std::int64_t>(v + o) - static_cast<std::int64_t>(site + 5))) return false;
     }
     // patch the sites
     for (std::size_t i = 0; i < sites.size(); ++i) {
@@ -325,7 +348,7 @@ public:
             boot_digest_ = 1469598103934665603ULL;
             for (const unsigned char c : boot) { boot_digest_ ^= c; boot_digest_ *= 1099511628211ULL; }
         }
-        const std::uint64_t key = key_of(st, loader) ^ wants_digest_ ^ (boot_digest_ << 1);
+        const std::uint64_t key = key_of(st, loader) ^ wants_digest_ ^ (boot_digest_ << 1) ^ (kRewriter << 56);
         if (auto it = known_.find(key); it != known_.end()) return it->second.failed ? nullptr : &it->second.copy;
         Entry& e = known_[key];
         char hex[24];

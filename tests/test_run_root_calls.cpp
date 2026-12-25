@@ -25,6 +25,7 @@ static const char* kSrc = R"(
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -95,6 +96,11 @@ static int mounts(void) {
   OK(32, syscall(457, &q, &m, sizeof m, 0) == 0);
   OK(32, !strcmp(m.c + 512 + m.u[27], "/m") && !strcmp(m.c + 512 + m.u[9], "tmpfs"));
   OK(32, m.w[3] == 0x01021994 && (m.w[8] & 8));
+  struct statfs sf;                              /* also where the host's /tmp is on a disk */
+  OK(32, statfs("/m", &sf) == 0 && sf.f_type == 0x01021994);
+  int fd = open("/m", O_RDONLY | O_DIRECTORY);
+  OK(32, fd >= 0 && fstatfs(fd, &sf) == 0 && sf.f_type == 0x01021994);
+  close(fd);
   ERR(33, syscall(457, &q, &m, 512, 0), EOVERFLOW);
   /* a bind of a bind is a mount of its own */
   mkdir("/n", 0755);

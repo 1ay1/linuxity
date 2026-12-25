@@ -126,6 +126,29 @@ int main() {
         CHECK(get<std::uint32_t>(rw.tail, p3.offset - 0x1000) == 0);
     }
     {
+        // the number, a register cleared, the call: both move to the stub
+        const std::vector<unsigned char> code = {
+            0x90, 0x90, 0x90, 0xb8, 0x01, 0x01, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05, 0xc3,          // 0x200: xor %edi,%edi
+            0x90, 0x90, 0x90, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x0f, 0x05, 0xc3,    // 0x20d: xor %r10d,%r10d
+            0x90, 0x90, 0x90, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x31, 0xf7, 0x0f, 0x05, 0xc3};         // xor %esi,%edi clears nothing
+        std::vector<unsigned char> img = elf_with(code);
+        const std::vector<unsigned char> before = img;
+        dso::Rewritten rw;
+        CHECK(dso::rewrite(img, boot, false, wants, rw) && rw.sites == 2);
+        const struct { std::size_t site, gap; } at[] = {{0x203, 2}, {0x210, 3}};
+        for (const auto& a : at) {
+            CHECK(img[a.site] == 0xe9);
+            const auto far = [](std::uint64_t from, std::int32_t rel) { return from + static_cast<std::uint64_t>(static_cast<std::int64_t>(rel)); };
+            const std::uint64_t stub = far(a.site + 5, get<std::int32_t>(img, a.site + 1));
+            const std::size_t o = stub - 0x1000, g = a.gap;
+            CHECK(std::memcmp(rw.tail.data() + o, before.data() + a.site, 5 + g) == 0);
+            CHECK(get<std::uint64_t>(rw.tail, o + g + 69) == LX_IG_FIXED_BASE + LX_IG_ENTRY_OFF);
+            CHECK(far(stub + g + 95, get<std::int32_t>(rw.tail, o + g + 91)) == a.site + 5 + g + 2);   // answered: past the call
+            CHECK(far(stub + g + 100, get<std::int32_t>(rw.tail, o + g + 96)) == a.site + 5 + g);      // not: the call itself
+            CHECK(std::memcmp(img.data() + a.site + 5, before.data() + a.site + 5, g + 2) == 0);
+        }
+    }
+    {
         // nothing to rewrite: the file is left as it is
         std::vector<unsigned char> img = elf_with({0x90, 0x90, 0x90, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05});
         const std::vector<unsigned char> before = img;

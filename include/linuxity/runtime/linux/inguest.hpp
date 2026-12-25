@@ -63,6 +63,7 @@ namespace lx::runtime::inguest {
         case S::access: case S::faccessat: case S::faccessat2:
         case S::getpid: case S::getuid: case S::geteuid: case S::getgid: case S::getegid:
         case S::set_tid_address: case S::getcwd: case S::ioctl: case S::pread64:
+        case S::prlimit64:
             return true;
         default:
             return false;
@@ -87,6 +88,7 @@ struct Region {
     // the proc page's held[] (see inguest_abi.h), once it has been written
     std::array<std::uint64_t, LX_IG_FDS / 64> held{};
     bool held_ok{false};
+    std::uint32_t limits{0};         // the proc page's own_limits
     ::pid_t parent_tg{0};            // the process it was copied from at fork
     int privileged{-1};              // last value written to the proc page
     std::uint32_t ev_seen{0};        // stats.ev[slot] when last drained

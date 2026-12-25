@@ -24,6 +24,7 @@ static const char* kSrc =
     "#include <errno.h>\n"
     "#include <fcntl.h>\n"
     "#include <sys/stat.h>\n"
+    "#include <sys/vfs.h>\n"
     "#include <unistd.h>\n"
     "int main(void){\n"
     "  int d = open(\"/etc\", O_DIRECTORY | O_PATH | O_CLOEXEC);\n"
@@ -41,6 +42,12 @@ static const char* kSrc =
     "  close(fd);\n"
     "  if (openat(d, \"hosts\", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644) >= 0) return 14;\n"
     "  if (errno != EEXIST) return errno == EACCES ? 15 : 16;\n"
+    // the managed file is on the image's filesystem, not a disk of its own (df)
+    "  struct statfs root, sf;\n"
+    "  if (statfs(\"/\", &root) || statfs(\"/etc/hosts\", &sf)) return 17;\n"
+    "  if (sf.f_type != root.f_type || sf.f_blocks != root.f_blocks) return 17;\n"
+    "  fd = open(\"/etc/hosts\", O_RDONLY);\n"
+    "  if (fd < 0 || fstatfs(fd, &sf) || sf.f_type != root.f_type || sf.f_blocks != root.f_blocks) return 18;\n"
     "  return 77;\n"
     "}\n";
 

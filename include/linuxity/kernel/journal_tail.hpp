@@ -27,6 +27,8 @@
 #include <string>
 #include <string_view>
 
+#include "linuxity/kernel/call_clock.hpp"
+
 namespace lx::kernel {
 
 class JournalTail {
@@ -39,7 +41,8 @@ public:
     // line (without its newline). Returns the lines read.
     template <class Reset, class Line>
     std::size_t follow(Reset&& reset, Line&& line) {
-        if (path_.empty()) return 0;
+        if (path_.empty() || CallClock::current(looked_)) return 0;
+        looked_ = CallClock::now();
         struct ::stat st{};
         if (::stat(path_.c_str(), &st) != 0) return 0;
         const auto size = static_cast<long long>(st.st_size);
@@ -67,7 +70,7 @@ public:
     // Read from the start (at load time).
     template <class Reset, class Line>
     std::size_t reload(Reset&& reset, Line&& line) {
-        pos_ = 0; ino_ = 0;
+        pos_ = 0; ino_ = 0; looked_ = 0;
         return follow(std::forward<Reset>(reset), std::forward<Line>(line));
     }
 
@@ -85,6 +88,7 @@ private:
     std::string path_;
     long long pos_{0};          // journal bytes already folded in
     std::uint64_t ino_{0};      // ...of this inode
+    std::uint64_t looked_{0};   // the call (CallClock) it was last looked at in
 };
 
 }  // namespace lx::kernel

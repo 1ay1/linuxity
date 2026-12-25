@@ -63,6 +63,7 @@ enum {
     NR_rt_sigprocmask = 14, NR_getpid = 39,
     NR_gettid = 186, NR_getuid = 102, NR_geteuid = 107, NR_getgid = 104, NR_getegid = 108,
     NR_set_tid_address = 218, NR_getcwd = 79, NR_ioctl = 16, NR_pread64 = 17,
+    NR_prlimit64 = 302,
 };
 struct kstat {
     uint64_t dev, ino, nlink;
@@ -90,6 +91,7 @@ enum {
     NR_rt_sigprocmask = 135, NR_getpid = 172,
     NR_gettid = 178, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177,
     NR_set_tid_address = 96, NR_getcwd = 17, NR_ioctl = 29, NR_pread64 = 67,
+    NR_prlimit64 = 261,
 };
 struct kstat {
     uint64_t dev, ino;
@@ -1786,6 +1788,15 @@ static long do_pread0(const struct env* e, uint64_t* f) {
     return sys(e, NR_pread64, fd, (long)ARG(f, 1), (long)ARG(f, 2), 0);
 }
 
+/* A process reading a limit of its own (every libc does, for the stack's, as
+   a program starts): the host's answer, unless the supervisor keeps one. */
+static long do_getlimit(const struct env* e, uint64_t* f) {
+    const uint32_t res = (uint32_t)ARG(f, 1);
+    const uint32_t own = load_acq(&e->p->own_limits);
+    if (!(own & LX_IG_LIMITS_KNOWN) || res >= 16 || ((own >> res) & 1)) return FALLBACK;
+    return sys(e, NR_prlimit64, 0, (long)res, 0, (long)ARG(f, 3));
+}
+
 /* A terminal request (isatty's TCGETS, or TCGETS2) on a regular file: not a
    terminal, as the supervisor answers it. */
 static long do_ioctl(const struct env* e, uint64_t* f) {
@@ -1853,6 +1864,8 @@ static long work(void* arg) {
         r = off & 2048 ? FALLBACK : do_ioctl(e, c->frame);
     else if (nr == NR_pread64)
         r = off & 4096 ? FALLBACK : do_pread0(e, c->frame);
+    else if (nr == NR_prlimit64)
+        r = off & 8192 ? FALLBACK : do_getlimit(e, c->frame);
     else
         r = FALLBACK;
     if (r != FALLBACK) __atomic_fetch_add(&e->s->hits, 1, __ATOMIC_RELAXED);
@@ -1868,6 +1881,7 @@ static int wanted(long nr, const uint64_t* f) {
         return cmd == F_DUPFD_ || cmd == F_DUPFD_CLOEXEC_;
     }
     if (nr == NR_pread64) return ARG(f, 3) == 0;   /* the others don't trap */
+    if (nr == NR_prlimit64) return (int)ARG(f, 0) == 0 && ARG(f, 2) == 0;
     if (nr == NR_ioctl) {
         /* only "is it a terminal", by the numbers the supervisor names */
         const struct lx_ig_table* t = (const struct lx_ig_table*)(lx_ig_base() + LX_IG_TABLE_OFF);

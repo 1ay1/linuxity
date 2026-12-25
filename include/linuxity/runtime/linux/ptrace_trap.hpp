@@ -734,6 +734,13 @@ public:
                 Task& t = tasks_[w];
                 // a stop the guest tracer asked for (PTRACE_SYSCALL)
                 if (gt_on_sys_stop(w, t)) continue;
+                // Under the filter, the exit of a call being served: nothing
+                // to tell apart, and finalize_exit reads what it needs.
+                if (seccomp_ && t.in_call && !watched_ && !is_strict(w)) {
+                    finalize_exit(w, t);
+                    resume_run(w, 0);
+                    continue;
+                }
                 Regs rr{};
                 (void)Regs::fetch(w, rr);
                 // Entry or exit? The kernel says, since 5.3. The old test
@@ -1017,6 +1024,7 @@ public:
 
     // Fill the arch-neutral TrapFrame from x86-64 registers at a syscall stop.
     static void fill_frame(TrapFrame& f, const Regs& rr) {
+        kernel::CallClock::tick();
         f.regs.nr     = rr.nr();
         f.regs.arg[0] = rr.arg(0); f.regs.arg[1] = rr.arg(1);
         f.regs.arg[2] = rr.arg(2); f.regs.arg[3] = rr.arg(3);
@@ -2414,14 +2422,6 @@ public:
         std::vector<std::uint64_t> p_extra;
         for (const auto& s : extra_args) p_extra.push_back(put(s));
 
-        if (!write_cstr(p_interp, interp_host)) return err<std::int64_t>(Errno::efault);
-        if (keep && !write_cstr(p_opt, kArgv0)) return err<std::int64_t>(Errno::efault);
-        for (std::size_t i = 0; i < nprefix; ++i)
-            if (!write_cstr(p_prefix[i], prefix[i])) return err<std::int64_t>(Errno::efault);
-        if (!write_cstr(p_prog, prog_guest)) return err<std::int64_t>(Errno::efault);
-        for (std::size_t i = 0; i < extra_args.size(); ++i)
-            if (!write_cstr(p_extra[i], extra_args[i])) return err<std::int64_t>(Errno::efault);
-
         std::uint64_t arr = (cursor + 15) & ~std::uint64_t{15};
         std::vector<std::uint64_t> ptrs;
         ptrs.push_back(p_interp);          // argv[0] = interpreter
@@ -2437,9 +2437,18 @@ public:
         for (std::size_t i = 1; i < orig.size(); ++i)
             ptrs.push_back(orig[i]);       // original argv[1..]
         ptrs.push_back(0);                 // NULL terminator
-        std::vector<std::byte> arrbytes(ptrs.size() * 8);
-        std::memcpy(arrbytes.data(), ptrs.data(), arrbytes.size());
-        if (!put_scratch(arr, arrbytes)) return err<std::int64_t>(Errno::efault);
+        // strings and array in one write
+        std::vector<std::byte> all(arr - base + ptrs.size() * 8);
+        const auto lay = [&](std::uint64_t at, const std::string& s) {
+            std::memcpy(all.data() + (at - base), s.c_str(), s.size() + 1);
+        };
+        lay(p_interp, interp_host);
+        if (keep) lay(p_opt, kArgv0);
+        for (std::size_t i = 0; i < nprefix; ++i) lay(p_prefix[i], prefix[i]);
+        lay(p_prog, prog_guest);
+        for (std::size_t i = 0; i < extra_args.size(); ++i) lay(p_extra[i], extra_args[i]);
+        std::memcpy(all.data() + (arr - base), ptrs.data(), ptrs.size() * 8);
+        if (!put_scratch(base, all)) return err<std::int64_t>(Errno::efault);
 
         set_arg(r, path_arg, p_interp);   // exec the interpreter
         set_arg(r, argv_reg, arr);        // with the rebuilt argv
@@ -2457,11 +2466,6 @@ public:
     // detail now lives in ptrace_regs.hpp.
     static std::uint64_t reg_arg(const Regs& r, int n) { return r.arg(n); }
 
-    [[nodiscard]] bool write_cstr(std::uint64_t at, const std::string& s) {
-        std::vector<std::byte> b(s.size() + 1);
-        std::memcpy(b.data(), s.c_str(), s.size() + 1);
-        return put_scratch(at, b);
-    }
     // Write to the task's stack below its stack pointer. A long argv reaches
     // past the pages the stack has so far; a ptrace write grows it, as the
     // guest's own store would, where process_vm_writev just says EFAULT.
@@ -3476,6 +3480,7 @@ private:
     // that stopped a moment ago are asked too (the busy ones are the likely
     // ones), and a sweep is owed, which finds the rest.
     ::pid_t wait_any(int& st, int flags) {
+        kernel::CallClock::tick();
         const bool named = by_name();
         if (const auto now = std::chrono::steady_clock::now();
             ready_.empty() && live_ > 1 && now - last_sweep_ >= sweep_every(named) && (!named || sweep_owed_))

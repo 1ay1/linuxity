@@ -286,6 +286,12 @@ int cmd_up(int argc, char** argv) {
         const int nul = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nul >= 0) ::dup2(nul, 0);
         if (log >= 0) { ::dup2(log, 1); ::dup2(log, 2); }
+        // Whatever else the terminal that started us had open is not the
+        // guest's: every process in the environment would inherit it.
+        const long most = ::sysconf(_SC_OPEN_MAX);
+        for (int fd = 3; fd < (most > 0 && most < 65536 ? static_cast<int>(most) : 65536); ++fd)
+            if (fd != ready[1] && fd != o.status_fd)
+                if (const int fl = ::fcntl(fd, F_GETFD); fl >= 0 && !(fl & FD_CLOEXEC)) (void)::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
         o.ready_fd = ready[1];
         setup_status(o);
         std::_Exit(lx::cli::host_run(o, argc, argv));

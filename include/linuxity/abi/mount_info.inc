@@ -143,6 +143,7 @@
 #if defined(__linux__)
             // a file the guest is given in place of the image's is on the image's filesystem
             for (const std::string& at : {m.at, m.fs == lines.front().fs ? std::string{"/"} : m.at}) {
+                if (m.fs == "tmpfs") break;   // whatever the host keeps it on
                 struct ::statfs sf{};
                 const auto pc = k_.files().classify(at);
                 if (pc.realm != kernel::Realm2::host_backed || ::statfs(pc.host_path.c_str(), &sf) != 0) continue;

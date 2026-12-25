@@ -176,6 +176,16 @@ public:
     // files whose owners that namespace has names for, so there the answer
     // is no.
     [[nodiscard]] bool caller_privileged() { return !me().ns[kernel::NsKind::user] && privileged(); }
+    // The resources whose limits are linuxity's to answer for a process, not
+    // the host's, one bit each (see do_prlimit).
+    [[nodiscard]] std::uint32_t own_limits_of(std::int32_t pid) {
+        const auto* p = k_.procs().find(pid);
+        if (!p) return 0xffffu;
+        std::uint32_t own = p->nproc_max ? 1u << 6 /*RLIMIT_NPROC*/ : 0u;
+        for (std::size_t i = 0; i < p->hard_over.size(); ++i)
+            if (p->hard_over[i] || p->soft_over[i]) own |= 1u << i;
+        return own;
+    }
     // What getuid/geteuid/getgid/getegid answer for the current caller. A
     // backend that answers those IN-GUEST (a published constant, no trap)
     // publishes exactly these, so the answer has one source: the per-process
@@ -3224,7 +3234,7 @@ private:
             if (decode(arch_, r.nr) != Sysno::openat2 && !wire::has(flags, wire::OpenFlag::creat) &&
                 !wire::is_tmpfile(arch_, flags) && host_says_absent(pc.host_path))
                 return eno(Errno::enoent);
-            pending_new_ = wire::has(flags, wire::OpenFlag::creat) && !guest_exists(abs);
+            pending_new_ = wire::has(flags, wire::OpenFlag::creat) && !before.exists;
             pending_setid_ = 0;
             if (pending_new_ || wire::is_tmpfile(arch_, flags)) {
                 const std::size_t next = static_cast<std::size_t>(path_arg) + 1;
@@ -3318,7 +3328,7 @@ private:
             }
             // A FIFO open without O_NONBLOCK waits for the other end, which
             // is another guest task the tracer must keep serving.
-            const bool may_block =
+            const bool may_block = !pending_new_ &&
                 !wire::has_for(arch_, flags, wire::OpenFlag::nonblock) &&
                 !wire::has_for(arch_, flags, wire::OpenFlag::path) && [&] {
                     struct ::stat st{};
@@ -4211,12 +4221,15 @@ private:
         std::string interp;        // PT_INTERP
         loader::Shebang shebang;   // "#!interp [arg]", as exec runs it
         std::string bang;          // the #! interpreter, as /proc/<pid>/exe follows it
+        std::uint64_t checked{0};  // the call (CallClock) it was last compared in
     };
     std::unordered_map<std::string, ExecFacts> exec_facts_;
     [[nodiscard]] const ExecFacts& exec_facts(const std::string& host) {
+        ExecFacts& f = exec_facts_[host];
+        if (kernel::CallClock::current(f.checked)) return f;
         struct ::stat st{};
         const bool have = ::stat(host.c_str(), &st) == 0;
-        ExecFacts& f = exec_facts_[host];
+        const std::uint64_t now = have ? kernel::CallClock::now() : 0;
 #if defined(__linux__) || defined(__APPLE__)
 #if defined(__APPLE__)
         const std::int64_t mns = st.st_mtimespec.tv_nsec, cns = st.st_ctimespec.tv_nsec;
@@ -4229,13 +4242,16 @@ private:
         if (have && f.size >= 0 && f.dev == static_cast<std::uint64_t>(st.st_dev) &&
             f.ino == static_cast<std::uint64_t>(st.st_ino) && f.size == static_cast<std::int64_t>(st.st_size) &&
             f.mtime == static_cast<std::int64_t>(st.st_mtime) && f.mtime_ns == mns &&
-            f.ctime == static_cast<std::int64_t>(st.st_ctime) && f.ctime_ns == cns)
+            f.ctime == static_cast<std::int64_t>(st.st_ctime) && f.ctime_ns == cns) {
+            f.checked = now;
             return f;
+        }
         if (exec_facts_.size() > 4096) {
             exec_facts_.clear();
             return exec_facts(host);
         }
         f = ExecFacts{};
+        f.checked = now;
         f.machine = loader::read_elf_machine(host);
         f.interp = loader::read_elf_interp(host);
         f.shebang = loader::read_shebang(host);
@@ -4265,6 +4281,7 @@ private:
     }
 
     [[nodiscard]] Outcome path_exec(const Regs& r, int path_arg) {
+        const kernel::FileNamespace::ReadPin pin{k_.files()};
         std::string abs;
         if (path_arg == 1 && empty_cstr_arg(r, 1) && wire::has_at(r.arg[4], wire::AtFlag::empty_path)) {
             // execveat(fd, "", ..., AT_EMPTY_PATH), which is fexecve(3): the
@@ -4574,10 +4591,14 @@ private:
         std::string abs = resolve_arg(r, 0, /*at=*/false);
         auto pc = k_.files().classify(abs);
         if (pc.realm == kernel::Realm2::host_backed) {
+            if (!k_.files().tmpfs_dir(k_.files().resolve_links(abs)).empty())
+                if (auto o = host_statfs(uaddr(r.arg[1]), pc.host_path, /*as_tmpfs=*/true)) return *std::move(o);
             return Redirect{PathArg{0, std::move(pc.host_path)}};   // host fills arg[1] with the real overlay-fs statfs
         }
-        if (pc.realm == kernel::Realm2::virtual_file)
+        if (pc.realm == kernel::Realm2::virtual_file) {
+            if (auto o = managed_file_statfs(uaddr(r.arg[1]), k_.files().resolve_links(abs))) return *std::move(o);
             return write_statfs(uaddr(r.arg[1]), abs);
+        }
         return eno(pc.error);
     }
 
@@ -4588,9 +4609,39 @@ private:
     [[nodiscard]] Outcome do_fstatfs(const Regs& r) {
         const std::string_view gp =
             k_.files().path_of_fd(static_cast<int>(r.arg[0]));
-        if (!gp.empty() && k_.files().under_virtual_mount(std::string{gp}))
+        if (!gp.empty() && k_.files().under_virtual_mount(std::string{gp})) {
+            if (auto o = managed_file_statfs(uaddr(r.arg[1]), gp)) return *std::move(o);
             return write_statfs(uaddr(r.arg[1]), gp);
+        }
+        // (the fd may have been closed and the number reused: ask what it is)
+        if (const auto dir = k_.files().tmpfs_dir(gp); !dir.empty())
+            if (const auto host = tracee_fd_target(static_cast<int>(r.arg[0])); host.starts_with(dir))
+                if (auto o = host_statfs(uaddr(r.arg[1]), host, /*as_tmpfs=*/true)) return *std::move(o);
         return fwd();
+    }
+    // A file linuxity writes in place of the image's (/etc/hosts) is on the
+    // image's filesystem, as the mount table says. Reported as a filesystem
+    // of its own it was a 4 GiB disk in df. Nothing for any other path.
+    [[nodiscard]] std::optional<Outcome> managed_file_statfs(UAddr buf, std::string_view path) {
+        if (wire::synthetic_fs_type(path, wire::FsMagic::ext4) != wire::FsMagic::ext4) return std::nullopt;
+        const auto root = k_.files().classify("/");
+        if (root.realm != kernel::Realm2::host_backed || root.host_path.empty()) return std::nullopt;
+        return host_statfs(buf, root.host_path, /*as_tmpfs=*/false);
+    }
+    // statfs of a host path. `as_tmpfs`: it is on a guest tmpfs, so that is
+    // its type even where the host keeps the directory on a disk. Nothing if
+    // the host can't say (the call itself then reports why).
+    [[nodiscard]] std::optional<Outcome> host_statfs(UAddr buf, const std::string& host, bool as_tmpfs) {
+#if defined(__linux__)
+        struct ::statfs sf{};
+        static_assert(sizeof sf == sizeof(wire::Statfs));
+        if (::statfs(host.c_str(), &sf) != 0) return std::nullopt;
+        if (as_tmpfs) sf.f_type = static_cast<decltype(sf.f_type)>(wire::FsMagic::tmpfs);
+        return mem_.copy_out(buf, std::as_bytes(std::span{&sf, 1})) ? val(0) : eno(Errno::efault);
+#else
+        (void)buf; (void)host; (void)as_tmpfs;
+        return std::nullopt;
+#endif
     }
 
     // socket(domain, type, protocol). Only one combination is answered here:

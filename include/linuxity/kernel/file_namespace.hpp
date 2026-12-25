@@ -661,6 +661,10 @@ public:
                                      bool for_write = false,
                                      bool follow = true,
                                      WriteIntent wi = WriteIntent::copy_leaf) const {
+        const bool pinned = pins_ > 0 && !for_write;
+        if (pinned)
+            for (const auto& p : pinned_)
+                if (p.follow == follow && p.wi == wi && p.abs == abs) return p.pc;
         if (follow_journals_) catch_up_whiteouts();
         PathClass pc = classify_impl(abs, for_write, follow, wi, 0);
         // a write through a read-only mount; device nodes are exempt, as in
@@ -680,8 +684,23 @@ public:
             wi != WriteIntent::remove)
             if (const std::string* b = links_.backing_of(pc.host_path))
                 pc.host_path = *b;
+        if (pinned) pinned_.push_back({std::string{abs}, follow, wi, pc});
         return pc;
     }
+
+    // While one of these lives, a path resolved for reading keeps its answer:
+    // for a handler that asks about the same name from several angles and
+    // changes nothing in between (an exec: may it run, what does it run as,
+    // which loader does it name).
+    class ReadPin {
+    public:
+        explicit ReadPin(const FileNamespace& f) : f_(f) { ++f_.pins_; }
+        ~ReadPin() { if (--f_.pins_ == 0) f_.pinned_.clear(); }
+        ReadPin(const ReadPin&) = delete;
+        ReadPin& operator=(const ReadPin&) = delete;
+    private:
+        const FileNamespace& f_;
+    };
 
     // classify() WITHOUT alias resolution: the host path of the NAME. For the
     // operations that act on a name rather than the file behind it -- rename
@@ -1323,6 +1342,12 @@ public:
         const Mount* m = deepest(abs);
         if (!m) return {};
         return {m->id, abs == m->prefix};
+    }
+    // The host directory behind the guest tmpfs `abs` is on, or "" if it is on
+    // none. That directory may be on a disk; to the guest it is a tmpfs.
+    [[nodiscard]] std::string_view tmpfs_dir(std::string_view abs) const {
+        const Mount* m = abs.starts_with('/') ? deepest(abs) : nullptr;
+        return m && !m->producer && m->fstype == "tmpfs" ? std::string_view{m->host_base} : std::string_view{};
     }
     // Every mount of a namespace, for its mount table: f(mount, the path the
     // current process knows it by).
@@ -2220,6 +2245,10 @@ private:
     // guest path -> what physical_if_symlink says of it
     mutable std::unordered_map<std::string, std::string> physlink_cache_;
     mutable std::uint64_t physlink_layout_{~0ull};
+    // see ReadPin
+    struct Pinned { std::string abs; bool follow; WriteIntent wi; PathClass pc; };
+    mutable std::vector<Pinned> pinned_;
+    mutable int pins_{0};
 public:
     // -- hooks for the in-guest handler -----------------------------------
     // Called with a guest directory whose whole path the parent walk found

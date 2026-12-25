@@ -226,6 +226,13 @@ case $got in pipe:*) ;; *) fail "a pipe on stdin is named '$got'" ;; esac
 i=0; n=0
 while [ $i -lt 30 ]; do [ "$(sh -c 'echo $$; exec sh -c "echo \$\$"' | uniq | wc -l)" = 1 ] && n=$((n + 1)); i=$((i + 1)); done
 [ $n = 30 ] || fail "a pid changed across exec ($n of 30 kept it)"
+# a limit reads back as it was set, by the shell and by what it starts
+got=$(ulimit -Sn 100; ulimit -Sn; sh -c 'ulimit -Sn; ulimit -Sn 90; ulimit -Sn'; ulimit -Sn)
+[ "$got" = "$(printf '100\n100\n90\n100')" ] || fail "open-file limits read '$got'"
+if [ "$(id -u)" = 0 ]; then   # root may raise a hard one, whatever the host allows
+    got=$(ulimit -Sc 0; ulimit -Hc 10; ulimit -Hc 20; ulimit -Hc; sh -c 'ulimit -Hc; exec sh -c "ulimit -Hc"')
+    [ "$got" = "$(printf '20\n20\n20')" ] || fail "a raised hard limit reads '$got'"
+fi
 [ $bad = 0 ] && echo ok
 EOF
 out=$("$L" --quiet --root "$R" --persist "$u" --bind "$d:/fpc" /bin/sh /fpc/t.sh 2>&1)

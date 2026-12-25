@@ -20,7 +20,7 @@ static const char* kSrc = R"lx(
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int o(const char* p, int fl) { int f = open(p, fl); if (f < 0) return -errno; close(f); return 0; }
+static int o(const char* p, int fl) { int f = open(p, fl, 0644); if (f < 0) return -errno; close(f); return 0; }
 static int a(const char* p, int m) { return access(p, m) ? -errno : 0; }
 static int s(const char* p) { struct stat st; return stat(p, &st) ? -errno : 0; }
 static int l(const char* p) { struct stat st; return lstat(p, &st) ? -errno : 0; }

@@ -175,6 +175,7 @@ struct lx_ig_ev {
 enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 3 };
 
 /* Per process, at base + LX_IG_PROC_OFF. */
+#define LX_IG_LIMITS_KNOWN 0x80000000u
 struct lx_ig_proc {
     uint32_t disabled;
     uint32_t slots;     /* stacks in use, one bit each */
@@ -203,7 +204,11 @@ struct lx_ig_proc {
        is nothing to the supervisor: closing or duplicating it changes
        nothing there, so the blob just does it. Written by the supervisor. */
     uint32_t held_ok;
-    uint32_t pad2;
+    /* Which resource limits of the owner the supervisor answers for (bit =
+       resource), with LX_IG_LIMITS_KNOWN once it has said; the rest are the
+       host kernel's own. Bits are only ever added in one memory: a vfork
+       child shares this page and has limits of its own. */
+    uint32_t own_limits;
     uint64_t held[LX_IG_FDS / 64];
     struct lx_ig_ev ev[LX_IG_EVENTS];
 };

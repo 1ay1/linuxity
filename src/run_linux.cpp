@@ -354,6 +354,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
             init.comm = "init";
             init.cmdline = "/sbin/init";
             init.exe = "/sbin/init";
+            init.state = 'S';   // it is linuxity itself, waiting for its children
         } else {
             init.comm = prog_path.substr(prog_path.find_last_of('/') + 1);
             init.cmdline.clear();

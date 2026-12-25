@@ -139,6 +139,10 @@ public:
         if ((sc == S2::seccomp && ar.arg[0] <= 1) || (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/))
             if (ig_filtered_.insert(tg).second) ig_bar_changed(tg);
         if (ig_regions_.empty()) return;
+        if (sc == S2::prlimit64 && ar.arg[2] != 0) {   // (its pid is the host's by now)
+            const auto who = static_cast<::pid_t>(static_cast<std::int32_t>(ar.arg[0]));
+            ig_note_limits(who > 0 ? host_tgid_of(who) : tg, sys);
+        }
         auto it = ig_regions_.find(tg);
         if (it == ig_regions_.end()) return;
         // The cwd counts from the first call we saw, not from when the region
@@ -569,6 +573,8 @@ private:
         return seen == token;
     }
     std::uint64_t ig_probe_seq_{0};
+    std::vector<lx_ig_ev> ig_evs_;               // ig_drain's copy of the ring
+    const inguest::Region* ig_draining_{nullptr};
     // A vfork child that shared `tg`'s memory has gone: `tg` owns its map again.
     void ig_unshare(::pid_t tg) {
         auto it = ig_regions_.find(tg);
@@ -591,17 +597,28 @@ private:
         if (!reg.base || !reg.owner) return;
         const std::int32_t gp = gpid_of(tg);
         if (!k.files().has_fd_table(gp)) return;
-        struct { std::uint32_t ok, pad; std::uint64_t bits[LX_IG_FDS / 64]; } page{};
+        struct { std::uint32_t ok, limits; std::uint64_t bits[LX_IG_FDS / 64]; } page{};
         page.ok = 1;
+        page.limits = reg.limits;
         // (a number past what the page holds is never plain to the blob)
         k.files().for_each_held_fd_in(gp, [&](int fd) {
             if (fd < 0 || fd >= static_cast<int>(LX_IG_FDS)) return;
             page.bits[static_cast<unsigned>(fd) / 64] |= std::uint64_t{1} << (static_cast<unsigned>(fd) % 64);
         });
-        static_assert(offsetof(lx_ig_proc, held) == offsetof(lx_ig_proc, held_ok) + 8);
+        static_assert(offsetof(lx_ig_proc, own_limits) == offsetof(lx_ig_proc, held_ok) + 4 &&
+                      offsetof(lx_ig_proc, held) == offsetof(lx_ig_proc, held_ok) + 8);
         if (!ig_put(tg, ig_proc_field(reg.base, offsetof(lx_ig_proc, held_ok)), page)) return;
         std::memcpy(reg.held.data(), page.bits, sizeof page.bits);
         reg.held_ok = true;
+    }
+    // Which of tg's limits are the dispatcher's to answer (own_limits).
+    template <class S>
+    void ig_note_limits(::pid_t tg, S& sys) {
+        const auto it = ig_regions_.find(tg);
+        if (it == ig_regions_.end() || !it->second.base) return;
+        const std::uint32_t now = it->second.limits | LX_IG_LIMITS_KNOWN | sys.own_limits_of(gpid_of(tg));
+        if (now != it->second.limits && ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, own_limits)), now))
+            it->second.limits = now;
     }
     void ig_fd_held(std::int32_t gpid, int fd, bool held) {
         if (ig_regions_.empty()) return;
@@ -616,7 +633,11 @@ private:
         std::uint64_t& word = reg.held[w];
         if (((word & bit) != 0) == held) return;
         word ^= bit;
-        if (!ig_put(tg, ig_proc_field(reg.base, offsetof(lx_ig_proc, held) + w * 8), word)) {
+        if (&reg == ig_draining_) return;   // written once, when the drain is over
+        ig_write_held(reg, tg, w);
+    }
+    void ig_write_held(inguest::Region& reg, ::pid_t tg, std::size_t w) {
+        if (!ig_put(tg, ig_proc_field(reg.base, offsetof(lx_ig_proc, held) + w * 8), reg.held[w])) {
             // can't say: the blob then asks about every fd
             reg.held_ok = false;
             (void)ig_put(tg, ig_proc_field(reg.base, offsetof(lx_ig_proc, held_ok)), std::uint32_t{0});
@@ -806,11 +827,27 @@ private:
     // the blob wrote before logging. So order and repeats don't matter.
     template <class K>
     void ig_drain(K& k, ::pid_t tg, inguest::Region& reg) {
-        std::uint32_t rd = 0, wr = 0;
         const std::uint64_t pb = reg.base + LX_IG_PROC_OFF;
-        if (!ig_get(tg, pb + offsetof(lx_ig_proc, ev_rd), rd) ||
-            !ig_get(tg, pb + offsetof(lx_ig_proc, ev_wr), wr))
-            return;
+        static_assert(offsetof(lx_ig_proc, ev_wr) == offsetof(lx_ig_proc, ev_rd) + 4);
+        std::array<std::uint32_t, 2> ends{};
+        if (!ig_get(tg, pb + offsetof(lx_ig_proc, ev_rd), ends)) return;
+        const auto [rd, wr] = ends;
+        // All of them in one read (two pieces where the ring wraps); one not
+        // finished yet is read again below.
+        const std::uint32_t n = std::min<std::uint32_t>(wr - rd, LX_IG_EVENTS);
+        const auto slot = [&](std::uint32_t i) {
+            return pb + offsetof(lx_ig_proc, ev) + static_cast<std::uint64_t>(i & (LX_IG_EVENTS - 1)) * sizeof(lx_ig_ev);
+        };
+        if (ig_evs_.size() < n) ig_evs_.resize(n);
+        if (n > 0) {
+            const std::uint32_t head = std::min<std::uint32_t>(n, LX_IG_EVENTS - (rd & (LX_IG_EVENTS - 1)));
+            ::iovec l{ig_evs_.data(), n * sizeof(lx_ig_ev)};
+            ::iovec r[2] = {{reinterpret_cast<void*>(slot(rd)), head * sizeof(lx_ig_ev)},
+                            {reinterpret_cast<void*>(slot(rd + head)), (n - head) * sizeof(lx_ig_ev)}};
+            if (::process_vm_readv(tg, &l, 1, r, head < n ? 2 : 1, 0) != static_cast<ssize_t>(l.iov_len)) return;
+        }
+        const auto held_before = reg.held;
+        ig_draining_ = &reg;
         const std::int32_t g = gpid_of(tg);
         auto& fs = k.files();
         // Replay in reservation order. A slot another thread hasn't finished
@@ -819,10 +856,9 @@ private:
         std::uint32_t i = rd;
         int spins = 0;
         while (i != wr) {
-            lx_ig_ev ev{};
-            const std::uint64_t at = pb + offsetof(lx_ig_proc, ev) +
-                                     static_cast<std::uint64_t>(i & (LX_IG_EVENTS - 1)) * sizeof(lx_ig_ev);
-            if (!ig_get(tg, at, ev)) break;
+            if (i - rd >= n) break;
+            lx_ig_ev& ev = ig_evs_[i - rd];
+            if (ev.seq != i + 1 && !ig_get(tg, slot(i), ev)) break;
             if (ev.seq != i + 1) {
                 if (++spins > 20000) break;   // leave it for the next trap
                 continue;
@@ -843,6 +879,10 @@ private:
                               (fs.dir_state_in(g, ev.fd) != 0) == lazy;
             if (!same) fs.apply_guest_fd(g, ev.fd, &p, lazy);
         }
+        ig_draining_ = nullptr;
+        // An fd opened and closed since the last look leaves held[] as it was.
+        for (std::size_t w = 0; reg.held_ok && w < reg.held.size(); ++w)
+            if (reg.held[w] != held_before[w]) ig_write_held(reg, tg, w);
         if (i != rd) (void)ig_put(tg, pb + offsetof(lx_ig_proc, ev_rd), i);
         if (i != wr) {
             // something unfinished: look again at the next trap
@@ -1107,6 +1147,8 @@ private:
         reg.ev_seen = ig_own_.ev_count(tg);
         ig_set_owner(cur_, base, tg);
         ig_note_privileged(reg, sys.caller_privileged());
+        reg.limits = 0;
+        ig_note_limits(tg, sys);
         // what the dispatcher already knows of this process's fds
         const std::int32_t gp = gpid_of(tg);
         k.files().for_each_fd_path_in(gp, [&](int fd, const std::string& p) {
