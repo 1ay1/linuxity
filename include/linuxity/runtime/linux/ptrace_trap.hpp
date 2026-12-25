@@ -35,13 +35,17 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/user.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <csignal>
+#include <poll.h>
 #include <cerrno>
 
 #include <optional>
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +100,14 @@ public:
         Regs guest_regs{};
         // run at the exit stop of a redirect that didn't wait for it
         std::function<void(std::int64_t)> on_exit{};
+        // run once the guest's call is over, whichever way it was served,
+        // with its result
+        std::function<void(std::int64_t)> on_done{};
+        // the number of a call the filter lets by, while it stands in for
+        // one it doesn't (see set_watching)
+        std::optional<std::uint64_t> stand_in{};
+        // this open is a rewritten loader's, left to us by the blob (dso_patch.hpp)
+        bool loader_open{false};
         // the call is being forwarded as the guest issued it (so the normal
         // exit translations apply even with an on_exit hook)
         bool forwarded{false};
@@ -109,6 +121,7 @@ public:
     };
 
     [[nodiscard]] Status start(UAddr, UAddr) {
+        short_slice(kTracerSliceNs, /*own=*/true);
         // No program: an instance. Sessions arrive later through spawn().
         if (path_.empty()) { instance_ = true; return ok(); }
         const ::pid_t pid = launch(path_, argv_, envp_, pre_exec_, {});
@@ -136,9 +149,35 @@ public:
         bootstrapping_.insert(pid);
         tgid_cache_[pid] = pid;
         const std::int32_t g = gpid_of(pid);
-        gppid_[g] = init_gpid();
+        set_parent(g, init_gpid());
         resume_run(pid, 0);
         return {pid, g};
+    }
+
+    // Every trapped call is two handovers, guest to tracer and back, and on a
+    // busy machine each waits for a CPU. A shorter slice (Linux 6.12; older
+    // ones ignore it) gets a task one sooner after it wakes, for the same
+    // share of CPU: under load a trapped call takes a third of the time, and
+    // a fork likewise. `own`: for this thread only, not what it forks.
+    static constexpr std::uint64_t kTracerSliceNs = 100'000, kGuestSliceNs = 1'000'000;
+    static void short_slice(std::uint64_t ns, bool own) noexcept {
+#if defined(SYS_sched_setattr) && defined(SYS_sched_getattr)
+        struct {
+            std::uint32_t size, policy;
+            std::uint64_t flags;
+            std::int32_t nice;
+            std::uint32_t priority;
+            std::uint64_t runtime, deadline, period;
+        } a{};
+        // only an ordinary task, and never one whose raised priority its
+        // children would lose with the slice
+        if (::syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) != 0 || a.policy != 0 || a.nice < 0) return;
+        a.size = sizeof a;
+        a.flags = own ? 1 /*SCHED_FLAG_RESET_ON_FORK*/ : 0;
+        a.runtime = ns;
+        a.deadline = a.period = 0;
+        (void)::syscall(SYS_sched_setattr, 0, &a, 0);
+#endif
     }
 
     // Fork a traced child that will execve(path), a HOST path. It comes back
@@ -149,6 +188,11 @@ public:
                    const std::function<void()>& setup) {
         // the in-guest handler's key must be in the filter the child installs
         if (inguest::wanted()) inguest::arm();
+        // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
+        std::string exec_path = path;
+#if defined(__x86_64__)
+        if (const std::string* copy = ig_copy_of(path, /*for_current=*/false)) exec_path = *copy;
+#endif
         // A tiny pipe lets the child report whether the seccomp trap filter
         // installed, so the parent knows to drive tasks with PTRACE_CONT (only
         // filtered syscalls stop) versus PTRACE_SYSCALL (every syscall stops).
@@ -161,6 +205,7 @@ public:
         }
         if (pid == 0) {
             if (seccomp_pipe[0] >= 0) ::close(seccomp_pipe[0]);
+            short_slice(kGuestSliceNs, /*own=*/false);
             // A fresh process starts with NOTHING blocked. The mask is
             // inherited across fork and survives execve, so whatever the
             // launching shell had set would otherwise become the guest's --
@@ -247,7 +292,7 @@ public:
             std::vector<char*> cenvp;
             for (const auto& e : envp) cenvp.push_back(const_cast<char*>(e.c_str()));
             cenvp.push_back(nullptr);
-            ::execve(path.c_str(), cargv.data(), cenvp.data());
+            ::execve(exec_path.c_str(), cargv.data(), cenvp.data());
             ::_exit(127);
         }
         int st = 0;
@@ -343,6 +388,16 @@ public:
                 w = wait_any(st, WNOHANG);
                 if (w == 0 || (w < 0 && errno == ECHILD)) {
                     if (flush_events_ && !proc_events_.empty()) flush_events_();
+                    // sleepers owed a stop (kick_late) are looked at now and
+                    // then, and so is everyone while a sweep is owed, so the
+                    // wait is no longer than that
+                    if (w == 0 && (!late_kicks_.empty() || sweep_owed_) && !stop_requested_ && idle_) {
+                        ::pollfd p{chld_fd(), POLLIN, 0};
+                        (void)::poll(&p, 1, late_kicks_.empty() ? 1 : static_cast<int>(late_kick_every().count() / 1000));
+                        if (!idle_(chld_fd(), false)) stop_requested_ = true;
+                        last_poll_ = std::chrono::steady_clock::now();
+                        continue;
+                    }
                     if (stop_requested_ || !idle_ || !idle_(chld_fd(), true)) {
                         kill_remaining();
                         exited_ = true;
@@ -396,6 +451,7 @@ public:
                     } else {
                         proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
                     }
+                    end_pid_ns_of(g);
                     reparent_orphans_of(g);
                 }
                 // NB: do NOT erase gpid_[w] here. The parent's wait4() has not
@@ -405,7 +461,11 @@ public:
                 // and $!/`wait N` would never match the pid the parent saw at
                 // fork. A dead child's identity must outlive it until reaped;
                 // guest pids are tiny ints, so retaining them is cheap.
-                tasks_.erase(w);
+                // Counted only if it ever was: a child killed before its first
+                // stop (a group kill racing its fork) was never in tasks_, and
+                // taking it off the count anyway ran the count down to nothing
+                // with the guest still running -- which ended the session.
+                const bool counted = tasks_.erase(w) != 0;
                 stopped_.erase(w);
                 stop_owed_.erase(w);
                 // a thread group's leader gone: its region (and pid) go too
@@ -413,7 +473,7 @@ public:
                 // the host may hand this tid to an unrelated new process
                 tgid_cache_.erase(w);
                 bootstrapping_.erase(w);
-                --live_;
+                if (counted) --live_;
                 if (on_exit_) on_exit_(w, exited_g, code);
                 // The ROOT task is the guest's init/session leader. When it
                 // exits the foreground session is over and control returns to
@@ -430,7 +490,7 @@ public:
                 // exit or the grace deadline passes. Releasing them
                 // untraced was a sandbox escape.
                 if (w == root_pid_) begin_drain();
-                if (live_ <= 0 && !instance_) { exited_ = true; return ok(false); }
+                if (tasks_.empty() && !instance_) { exited_ = true; return ok(false); }
                 continue;
             }
             if (!WIFSTOPPED(st)) continue;
@@ -480,7 +540,7 @@ public:
                     // CLONE_PARENT: the creator's sibling, not its child
                     if (sibling_clone_.erase(w))
                         if (const auto pp = gppid_.find(gppid); pp != gppid_.end()) gppid = pp->second;
-                    gppid_[gpid] = gppid;
+                    set_parent(gpid, gppid);
                     tgid_cache_[child] = child;
                     std::uint64_t nsf = 0;
                     if (auto it = pending_clone_ns_.find(w); it != pending_clone_ns_.end()) {
@@ -509,7 +569,7 @@ public:
                 continue;
             }
             if (event == PTRACE_EVENT_EXIT) {
-                robust_on_exit(w);
+                task_exits(w);
                 // a traced task about to exit: its tracer sees it first. If
                 // it didn't ask to, on to the exit: a stop still queued for
                 // it is void (PTRACE_KILL of a stopped task parked it again)
@@ -524,8 +584,12 @@ public:
                 // dispatched through path_exec.
                 if (w == root_pid_) booted_root_ = true;
                 bootstrapping_.erase(w);
-                proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0,
-                                        comm_of(w), cmdline_of(w)});
+                {
+                    std::string prog;
+                    std::string cmd = cmdline_of(w, &prog);
+                    std::string comm = comm_from(w, cmd, prog);
+                    proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
+                }
                 tasks_[w] = Task{};        // fresh image, back at-entry
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
@@ -540,6 +604,11 @@ public:
             if (event == PTRACE_EVENT_SECCOMP) {
                 Regs rr{};
                 (void)Regs::fetch(w, rr);
+                if (auto it = tasks_.find(w); it != tasks_.end() && it->second.stand_in) {
+                    rr.set_nr(*std::exchange(it->second.stand_in, {}));
+                    (void)rr.store(w);
+                    (void)rr.commit_nr(w);
+                }
                 // The ROOT's bootstrap execve targets path_, already a resolved
                 // HOST path; path_exec expects a GUEST path and would
                 // mis-resolve it. Run that one exec natively; every guest exec
@@ -583,6 +652,11 @@ public:
             if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
                 siginfo_t si{};
                 const bool have_si = ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0;
+                if (have_si && is_kick(sig, si)) {
+                    rerun_if_ignored(w, sig, /*kicked=*/true);
+                    resume_run(w, 0);
+                    continue;
+                }
                 // GETSIGINFO fails with EINVAL only at a group-stop: the
                 // signal was delivered and the task is now job-stopped.
                 // Leave it stopped until a SIGCONT; resuming here undid
@@ -681,6 +755,18 @@ public:
                     continue;
                 }
                 if (seccomp_ && op == 2 && is_strict(w)) { ::ptrace(PTRACE_SYSCALL, w, 0, 0); continue; }
+                if (seccomp_ && watched_ && !t.in_call && op > 0) {
+                    // not a stop of a call we are serving
+                    if (!watching_) { resume_run(w, 0); continue; }
+                    if (op == 1 && touches_files(abi::decode(kTraceeArch, rr.nr()))) {
+                        t.stand_in = rr.nr();
+                        rr.set_nr(encode(kTraceeArch, abi::Sysno::fanotify_init));
+                        (void)rr.store(w);
+                        (void)rr.commit_nr(w);
+                    }
+                    ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+                    continue;
+                }
                 bool is_entry = !seccomp_ &&
                     (op > 0 ? op == 1 /*ENTRY*/
                             : static_cast<long long>(rr.ret()) == -38 /*ENOSYS*/ && !t.in_call);
@@ -771,6 +857,7 @@ public:
                     }
                 }
             }
+            if (init_drops(w, sig)) { rerun_if_ignored(w, sig, false, true); resume_run(w, 0); continue; }
             rewrite_siginfo_pid(w);
             // a fault in the in-guest handler's guarded copy: make the call fall back
             if ((sig == SIGSEGV || sig == SIGBUS) && ig_fixup_fault(w)) { resume_run(w, 0); continue; }
@@ -784,7 +871,11 @@ public:
     // then it stops for us, and the kernel ends the wait it was in with EINTR.
     // Most waits restart by themselves; these return it to a program that on
     // its own would have slept on. Put it back in the call.
-    void rerun_if_ignored(::pid_t w, int sig) {
+    //
+    // `kicked`: the signal is a kick of ours, and the wait had only begun
+    // (see set_watching), so one with a timeout can start over too.
+    // `dropped`: the signal goes nowhere whatever /proc says of it.
+    void rerun_if_ignored(::pid_t w, int sig, bool kicked = false, bool dropped = false) {
 #if defined(__x86_64__)
         Regs rr{};
         if (!Regs::fetch(w, rr) || static_cast<std::int64_t>(rr.ret()) != -EINTR) return;
@@ -795,27 +886,33 @@ public:
         switch (sc) {
             case S::rt_sigtimedwait: case S::semop: break;
             case S::epoll_wait: case S::epoll_pwait:
-                if (static_cast<int>(rr.arg(3)) >= 0) return;
+                if (static_cast<int>(rr.arg(3)) >= 0 && !kicked) return;
                 break;
             case S::epoll_pwait2: case S::semtimedop:
-                if (rr.arg(3) != 0) return;
+                if (rr.arg(3) != 0 && !kicked) return;
                 break;
             case S::io_getevents:
-                if (rr.arg(4) != 0) return;
+                if (rr.arg(4) != 0 && !kicked) return;
+                break;
+            // these when the socket has a timeout
+            case S::recvfrom: case S::recvmsg: case S::accept: case S::accept4:
+                if (!kicked) return;
                 break;
             default: return;
         }
-        char path[40], line[256];
-        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(w));
-        std::FILE* f = host::fopen_cloexec(path, "r");
-        if (!f) return;
-        unsigned long long ign = 0, cgt = 0;
-        while (std::fgets(line, sizeof line, f))
-            if (std::sscanf(line, "SigIgn: %llx", &ign) != 1 && std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
-        std::fclose(f);
-        const unsigned long long bit = 1ull << (sig - 1);
-        const bool quiet = sig == SIGCHLD || sig == SIGWINCH || sig == SIGURG || sig == SIGCONT;
-        if (!(ign & bit) && !(quiet && !(cgt & bit))) return;
+        if (!kicked && !dropped) {
+            char path[40], line[256];
+            std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(w));
+            std::FILE* f = host::fopen_cloexec(path, "r");
+            if (!f) return;
+            unsigned long long ign = 0, cgt = 0;
+            while (std::fgets(line, sizeof line, f))
+                if (std::sscanf(line, "SigIgn: %llx", &ign) != 1 && std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
+            std::fclose(f);
+            const unsigned long long bit = 1ull << (sig - 1);
+            const bool quiet = sig == SIGCHLD || sig == SIGWINCH || sig == SIGURG || sig == SIGCONT;
+            if (!(ign & bit) && !(quiet && !(cgt & bit))) return;
+        }
         if (sc == S::rt_sigtimedwait) tasks_[w].wait_on = true;
         rr.rewind_to_syscall();
         (void)rr.store(w);
@@ -1133,18 +1230,165 @@ public:
     // seccomp filter is active (only filtered syscalls stop), PTRACE_SYSCALL
     // otherwise (every syscall entry/exit stops). `sig` is delivered on resume.
     void resume_run(::pid_t w, int sig) {
+        if (any_on_done_) run_on_done(w);
         // a guest-traced task with a stop queued waits for its tracer
         if (auto it = gtr_.find(w); it != gtr_.end()) {
             if (!it->second.q.empty()) { if (sig) it->second.carry_sig = sig; gt_park(w); return; }
             gt_plain_resume(w, sig);
             return;
         }
-        ::ptrace(seccomp_ && !strict_tgids_.count(host_tgid_of(w)) ? PTRACE_CONT : PTRACE_SYSCALL, w, 0, sig);
+        ::ptrace(seccomp_ && !watching_ && !strict_tgids_.count(host_tgid_of(w)) ? PTRACE_CONT : PTRACE_SYSCALL, w, 0, sig);
     }
     // SECCOMP_MODE_STRICT can't stack on our filter in the kernel, so we
     // enforce it: the task stops on every call and anything not allowed dies.
     [[nodiscard]] bool is_strict(::pid_t w) { return !strict_tgids_.empty() && strict_tgids_.count(host_tgid_of(w)); }
     std::unordered_set<::pid_t> strict_tgids_;
+
+public:
+    // Show the dispatcher the calls the filter lets by but that touch files
+    // (a fanotify group exists). Every task then stops at each call's entry,
+    // where such a call is given the number of one the filter traps; the trap
+    // that follows puts its own back and is served like any other. A task
+    // some guest debugger traces is left to that.
+    void set_watching(bool on) {
+        if (!seccomp_ || on == watching_) return;
+        watching_ = on;
+        watched_ = true;
+        late_kicks_.clear();
+        if (!on) return;            // each stops once more, then runs free
+        // Tasks that run free have to stop once to begin with. One in a wait
+        // with a timeout would have it cut short, and how much is left nobody
+        // can say; one asleep on a futex would be taken off its queue and put
+        // back on the word it named, which is no longer where a requeue left
+        // it, so its waker would never find it. Neither touches a file
+        // meanwhile, so it is let be until it has run again.
+        for (const auto& [tid, t] : tasks_) {
+            if (tid == cur_ || stopped_.count(tid)) continue;
+            if (const auto runs = wait_of(tid) != Wait::none ? times_run(tid) : 0) late_kicks_.push_back({tid, runs});
+            else kick(tid);
+        }
+    }
+    // For the current call (Task::on_done).
+    void set_on_done(std::function<void(std::int64_t)> f) { tasks_[cur_].on_done = std::move(f); any_on_done_ = true; }
+    // Called as a task exits, its files and memory still there.
+    void set_on_task_exit(std::function<void()> f) { on_task_exit_ = std::move(f); }
+private:
+    bool watching_{false}, watched_{false};   // now; ever
+    std::function<void()> on_task_exit_;
+    bool any_on_done_{false};
+    // The call is over and everything about it noted: the last moment before
+    // the task runs on.
+    void run_on_done(::pid_t w) {
+        const auto it = tasks_.find(w);
+        if (it == tasks_.end() || it->second.in_call || !it->second.on_done) return;
+        const auto fn = std::exchange(it->second.on_done, {});
+        Regs r{};
+        if (!Regs::fetch(w, r)) return;
+        const ::pid_t keep = std::exchange(cur_, w);
+        fn(static_cast<std::int64_t>(r.ret()));
+        cur_ = keep;
+    }
+    static constexpr int kKickMark = 0x4c58eb1f;
+    struct LateKick { ::pid_t tid; unsigned long long runs; };
+    std::vector<LateKick> late_kicks_;
+    std::chrono::steady_clock::time_point late_kicks_at_{};
+
+    void kick(::pid_t tid) {
+        siginfo_t si{};
+        si.si_code = SI_QUEUE;
+        si.si_value.sival_int = kKickMark;
+        (void)::syscall(SYS_rt_tgsigqueueinfo, host_tgid_of(tid), tid, SIGSTOP, &si);
+    }
+    void kick_late() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - late_kicks_at_ < late_kick_every()) return;
+        late_kicks_at_ = now;
+        std::erase_if(late_kicks_, [&](LateKick& k) {
+            if (!tasks_.count(k.tid)) return true;
+            const auto runs = times_run(k.tid);
+            if (runs == k.runs) return false;                  // asleep still
+            // Woken, and asleep on a futex again: that one is as much to be
+            // left alone as the first. A timed wait has only just begun.
+            if (runs && wait_of(k.tid) == Wait::futex) { k.runs = runs; return false; }
+            kick(k.tid);
+            return true;
+        });
+    }
+    // How often to look at the sleepers: every millisecond, and less often
+    // the more there are, so that looking stays a small part of one CPU.
+    [[nodiscard]] std::chrono::microseconds late_kick_every() const {
+        return std::chrono::microseconds{std::max<std::size_t>(1000, late_kicks_.size() * 50)};
+    }
+    [[nodiscard]] static std::string proc_line(::pid_t tid, const char* leaf) {
+        char path[40], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/%s", static_cast<int>(tid), leaf);
+        std::FILE* f = host::fopen_cloexec(path, "r");
+        if (!f) return {};
+        const bool got = std::fgets(line, sizeof line, f) != nullptr;
+        std::fclose(f);
+        return got ? line : "";
+    }
+    // How often it has been given a CPU; 0 if the host doesn't say.
+    [[nodiscard]] static unsigned long long times_run(::pid_t tid) {
+        unsigned long long n = 0;
+        return std::sscanf(proc_line(tid, "schedstat").c_str(), "%*u %*u %llu", &n) == 1 ? n : 0;
+    }
+    // Asleep in a call a stop would change? `timed`: the kernel ends it with
+    // EINTR, for all it would have gone on. `futex`: the kernel puts it back,
+    // but on the word the call named. (The rest are put back as they were,
+    // timeouts and all.)
+    enum class Wait { none, timed, futex };
+    [[nodiscard]] static Wait wait_of(::pid_t tid) {
+        unsigned long long nr = 0, a[6]{};
+        if (std::sscanf(proc_line(tid, "syscall").c_str(), "%llu %llx %llx %llx %llx %llx %llx", &nr, a, a + 1, a + 2,
+                        a + 3, a + 4, a + 5) != 7)
+            return Wait::none;
+        const auto timed = [](bool yes) { return yes ? Wait::timed : Wait::none; };
+        using S = abi::Sysno;
+        switch (abi::decode(kTraceeArch, nr)) {
+            case S::epoll_wait: case S::epoll_pwait: return timed(static_cast<int>(a[3]) >= 0);
+            case S::epoll_pwait2: case S::semtimedop: case S::rt_sigtimedwait: return timed(a[3] != 0 || a[2] != 0);
+            case S::io_getevents: return timed(a[4] != 0);
+            case S::recvfrom: case S::recvmsg: case S::recvmmsg: case S::accept: case S::accept4:
+            case S::connect: case S::sendto: case S::sendmsg: case S::sendmmsg: return Wait::timed;
+            case S::futex: {
+                const auto op = a[1] & 0x7f;   // WAIT, WAIT_BITSET, WAIT_REQUEUE_PI
+                return op == 0 || op == 9 || op == 11 ? Wait::futex : Wait::none;
+            }
+            case S::futex_wait: case S::futex_waitv: return Wait::futex;
+            default: return Wait::none;
+        }
+    }
+    // The SIGSTOP set_watching sends a task that runs free: only the stop is
+    // wanted, the signal is never delivered.
+    [[nodiscard]] static bool is_kick(int sig, const siginfo_t& si) noexcept {
+        return sig == SIGSTOP && si.si_code == SI_QUEUE && si.si_value.sival_int == kKickMark;
+    }
+    [[nodiscard]] static bool is_kick(::pid_t w, int sig) {
+        siginfo_t si{};
+        return sig == SIGSTOP && ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && is_kick(sig, si);
+    }
+    [[nodiscard]] static constexpr bool touches_files(abi::Sysno sc) noexcept {
+        using S = abi::Sysno;
+        switch (sc) {
+            case S::read: case S::readv: case S::pread64: case S::preadv: case S::preadv2:
+            case S::write: case S::writev: case S::pwrite64: case S::pwritev: case S::pwritev2:
+            case S::sendfile: case S::copy_file_range: case S::splice: case S::fallocate: case S::ftruncate:
+            case S::close_range:
+            case S::sendto:      // without an address: to a socket some bpf program filters?
+                return true;
+            default: return false;
+        }
+    }
+    void task_exits(::pid_t w) {
+        robust_on_exit(w);
+        if (!watching_ || !on_task_exit_) return;
+        const ::pid_t keep = std::exchange(cur_, w);
+        on_task_exit_();
+        cur_ = keep;
+    }
+
+public:
 
     // Resume after a fork/exec EVENT stop. If the task is still inside a
     // syscall WE are servicing (clone/fork/execve), it owes us its EXIT stop,
@@ -1368,6 +1612,20 @@ public:
         pid_to_local_ = std::move(to_local);
         pid_to_global_ = std::move(to_global);
     }
+    // Is guest process `g` the init of a pid namespace of its own?
+    void set_ns_init(std::function<bool(std::int32_t)> f) { ns_init_ = std::move(f); }
+    // A pid namespace ends with its init: whatever it leaves behind is killed
+    // (the kernel's zap_pid_ns_processes). At once, here: what is left may
+    // never make another call for anyone to notice by. They are its
+    // descendants, the orphans it adopted among them.
+    void end_pid_ns_of(std::int32_t g) {
+        if (host_pids_ || !ns_init_ || !ns_init_(g)) return;
+        std::vector<::pid_t> left;
+        // gpid_ keeps the dead too (see next()): only what is still ours
+        for (const auto& [tid, gp] : gpid_)
+            if (gp != g && tasks_.count(tid) && descends_from(gp, g)) left.push_back(tid);
+        for (const ::pid_t tid : left) (void)::kill(tid, SIGKILL);
+    }
     [[nodiscard]] std::int32_t local_pid(std::int32_t viewer, std::int32_t pid) const {
         return pid_to_local_ && pid > 0 ? pid_to_local_(viewer, pid) : pid;
     }
@@ -1376,6 +1634,21 @@ public:
     }
     // the guest pid a host pid had, even once it has exited; 0 if never ours
     [[nodiscard]] std::int32_t guest_pid_of_host(::pid_t host) const { return known_gpid_of(host); }
+    // Has guest process `g` a handler of its own for `signum`? The
+    // dispositions are the host process's, so the host's /proc says.
+    [[nodiscard]] bool signal_caught(std::int32_t g, std::int32_t signum) const {
+        const ::pid_t tid = host_tid_of(g);
+        if (tid <= 0 || signum < 1 || signum > 64) return false;
+        char path[40], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(tid));
+        std::FILE* f = host::fopen_cloexec(path, "r");
+        if (!f) return false;
+        unsigned long long cgt = 0;
+        while (std::fgets(line, sizeof line, f))
+            if (std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
+        std::fclose(f);
+        return (cgt >> (signum - 1)) & 1;
+    }
 
     // struct ucred {pid, uid, gid}. A peer in the guest tree is a guest
     // process, so it's root like every guest; one outside shows pid 0.
@@ -1439,7 +1712,7 @@ public:
         // it as fork-ret != child-getpid) and the two drive modes diverged
         // (run_seccomp, 15 vs 0). The exit stop is where that translation
         // happens, so skipping it is only safe per-syscall.
-        if (seccomp_ && !owes_exit_stop(t.regs.nr()) && !needs_out_fixup(t.regs) && !t.on_exit &&
+        if (seccomp_ && !owes_exit_stop(t.regs.nr()) && !needs_out_fixup(t.regs) && !t.on_exit && !t.on_done &&
             !gt_wants_exit(cur_) && !args_rewritten(t)) {
             sys_done(cur_);
             resume_run(cur_, 0);
@@ -1603,7 +1876,7 @@ public:
             }
             rets.push_back(prev);
             if (i + 1 < calls.size()) {
-                if (prev < 0 && prev >= -4095) break;   // a step failed
+                if (prev < 0 && prev >= -4095 && !finish_) break;   // a step failed
                 // back to the syscall instruction to run the next step; the
                 // pc is the kernel's (past the svc), the args are set below
                 Regs again = after;
@@ -1631,6 +1904,7 @@ public:
             if (auto st = wait_then_retry(retry_if_zero_ns); !st) return err<std::int64_t>(st.error());
             return ok(std::int64_t{0});
         }
+        if (finish_) prev = std::exchange(finish_, {})(rets);
         Regs out{};
         (void)Regs::fetch(cur_, out);
         Regs keep = entry;
@@ -1647,6 +1921,8 @@ public:
     // Run once by the next run_in_guest, with its result, before the task
     // resumes.
     void set_before_resume(std::function<void(std::int64_t)> f) { before_resume_ = std::move(f); }
+    // The same for GuestCalls::finish.
+    void set_finish(std::function<std::int64_t(const std::vector<std::int64_t>&)> f) { finish_ = std::move(f); }
     // Bytes the NEXT redirect hands the host through pointer arg `arg`
     // (openat2's open_how with resolve cleared). One-shot.
     void set_arg_blob(int arg, std::string bytes) { blob_arg_ = arg; blob_ = std::move(bytes); }
@@ -1671,17 +1947,18 @@ public:
     }
     // Virtualize::wait_call: `nr` in place of the task's own call, not waited
     // for here. A wakeup, a changed word or a signal runs the task's own again.
-    [[nodiscard]] Status call_then_retry(abi::Sysno nr, const std::array<std::uint64_t, 6>& a) {
+    // `any`: so does success, and a signal interrupts it (Virtualize::wait_any).
+    [[nodiscard]] Status call_then_retry(abi::Sysno nr, const std::array<std::uint64_t, 6>& a, bool any = false) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
         for (int k = 0; k < 6; ++k) r.set_arg(k, a[static_cast<std::size_t>(k)]);
         r.set_nr(encode(kTraceeArch, nr));
         if (!r.store(cur_) || !r.commit_nr(cur_)) return err(Errno::eio);
         t.action = Action::none;
-        t.on_exit = [w = cur_, own = t.guest_regs](std::int64_t ret) {
+        t.on_exit = [w = cur_, own = t.guest_regs, any](std::int64_t ret) {
             Regs back = own;
-            const bool restart = ret <= -512 && ret >= -516;   // ERESTART*
-            if (ret == 0 || ret == -EAGAIN || ret == -EINTR || restart) back.rewind_to_syscall();
+            const bool restart = !any && ret <= -512 && ret >= -516;   // ERESTART*
+            if ((any && ret > 0) || ret == 0 || ret == -EAGAIN || ret == -EINTR || restart) back.rewind_to_syscall();
             else back.set_ret(ret);
             (void)back.store(w);
         };
@@ -1784,13 +2061,21 @@ public:
     // stepping to their exit can't deadlock the tree — and we need the real fd
     // to bind virtual-directory streams and readlinkat paths.
     [[nodiscard]] Result<std::int64_t> redirect(int path_arg,
-                                                const std::string& host_path,
+                                                const std::string& host_path_in,
                                                 std::function<void(std::int64_t)>
                                                     post_exit = {},
                                                 int path_arg2 = -1,
                                                 const std::string& host_path2 = {}) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
+        // A rewritten loader's open: what it opens it maps, so a library
+        // goes in as its rewritten copy (dso_patch.hpp).
+        const std::string* use = &host_path_in;
+#if defined(__x86_64__)
+        if (std::exchange(t.loader_open, false))
+            if (const std::string* copy = ig_copy_of(host_path_in)) use = copy;
+#endif
+        const std::string& host_path = *use;
         // Park the translated path in the child's own stack, below the red
         // zone. The child is stopped at its syscall-ENTRY; on resume the
         // kernel copies this pathname from userspace via copy_from_user.
@@ -2058,15 +2343,27 @@ public:
     //   [ interp_host\0 ][ prog_guest\0 ][ ptr array: &interp,&prog,
     //     orig_argv[1], orig_argv[2], ..., NULL ]
     // The original argv[1..] pointers still address valid guest strings, so we
-    // reuse them; only argv[0] is replaced by prog_guest. path_arg is the
-    // execve path register (0 for execve, 1 for execveat); argv follows it.
+    // reuse them; argv[0] is replaced by prog_guest, which is what the loader
+    // opens. path_arg is the execve path register (0 for execve, 1 for
+    // execveat); argv follows it.
+    //
+    // `keep_argv0`: the loader takes `--argv0 NAME`, so the caller's argv[0]
+    // goes along and is what the program sees:
+    //   [ &interp, "--argv0", orig_argv[0], &prog, orig_argv[1], ..., NULL ]
     [[nodiscard]] Result<std::int64_t> exec_through_interp(
-            int path_arg, const std::string& interp_host,
+            int path_arg, const std::string& interp_host_in,
             const std::string& prog_guest,
             const std::vector<std::string>& prefix = {},
-            const std::vector<std::string>& extra_args = {}) {
+            const std::vector<std::string>& extra_args = {},
+            bool keep_argv0 = false) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
+        // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
+        const std::string* loader = &interp_host_in;
+#if defined(__x86_64__)
+        if (const std::string* copy = ig_copy_of(interp_host_in)) loader = copy;
+#endif
+        const std::string& interp_host = *loader;
         int argv_reg = path_arg + 1;
         std::uint64_t argv_ptr = reg_arg(r, argv_reg);
 
@@ -2090,11 +2387,14 @@ public:
         // Lay strings then the pointer array into a scratch block below rsp.
         // Layout: interp_host, each prefix token, prog_guest, then the array
         // [ &interp, &prefix..., &prog, orig_argv[1..], NULL ].
+        // an empty argv has no argv[0] to keep (the kernel makes one up: "")
+        const bool keep = keep_argv0 && !orig.empty();
+        static const std::string kArgv0{kArgv0Opt};
         std::size_t nprefix = prefix.size();
-        std::size_t narg = 2 + nprefix +
+        std::size_t narg = 2 + nprefix + (keep ? 2 : 0) +
                            (orig.empty() ? 0 : orig.size() - 1) + extra_args.size();
         std::size_t arr_bytes = (narg + 1) * 8;
-        std::size_t strbytes = interp_host.size() + 1 + prog_guest.size() + 1;
+        std::size_t strbytes = interp_host.size() + 1 + prog_guest.size() + 1 + kArgv0.size() + 1;
         for (const auto& s : prefix) strbytes += s.size() + 1;
         for (const auto& s : extra_args) strbytes += s.size() + 1;
         std::size_t block = strbytes + arr_bytes + 64;
@@ -2107,6 +2407,7 @@ public:
             return at;
         };
         std::uint64_t p_interp = put(interp_host);
+        const std::uint64_t p_opt = keep ? put(kArgv0) : 0;
         std::vector<std::uint64_t> p_prefix;
         for (const auto& s : prefix) p_prefix.push_back(put(s));
         std::uint64_t p_prog = put(prog_guest);
@@ -2114,6 +2415,7 @@ public:
         for (const auto& s : extra_args) p_extra.push_back(put(s));
 
         if (!write_cstr(p_interp, interp_host)) return err<std::int64_t>(Errno::efault);
+        if (keep && !write_cstr(p_opt, kArgv0)) return err<std::int64_t>(Errno::efault);
         for (std::size_t i = 0; i < nprefix; ++i)
             if (!write_cstr(p_prefix[i], prefix[i])) return err<std::int64_t>(Errno::efault);
         if (!write_cstr(p_prog, prog_guest)) return err<std::int64_t>(Errno::efault);
@@ -2123,6 +2425,10 @@ public:
         std::uint64_t arr = (cursor + 15) & ~std::uint64_t{15};
         std::vector<std::uint64_t> ptrs;
         ptrs.push_back(p_interp);          // argv[0] = interpreter
+        if (keep) {                        // the name the program is to see
+            ptrs.push_back(p_opt);
+            ptrs.push_back(orig[0]);
+        }
         for (auto p : p_prefix) ptrs.push_back(p);  // shebang arg / sh host path
         ptrs.push_back(p_prog);            // the program (guest path)
         // --overwrite "*" goes before the guest's own arguments: yay ends its
@@ -2188,10 +2494,17 @@ public:
     // `ps -o comm` columns and pgrep's exact-match semantics identical to a
     // real kernel.
     std::string comm_of(::pid_t tid) const {
-        const std::string cmd = cmdline_of(tid);
+        std::string prog;
+        const std::string cmd = cmdline_of(tid, &prog);
+        return comm_from(tid, cmd, prog);
+    }
+    // The same, from a command line already read (cmdline_of's two results).
+    std::string comm_from(::pid_t tid, const std::string& cmd, const std::string& prog) const {
         if (!cmd.empty()) {
-            // argv[0] of the de-translated command line, basename only.
-            const std::string argv0 = cmd.substr(0, cmd.find('\0'));
+            // The file it runs, basename only: the program the loader was
+            // given where the caller chose another argv[0] ("-bash" is
+            // bash), else argv[0] of the de-translated command line.
+            const std::string argv0 = !prog.empty() ? prog : cmd.substr(0, cmd.find('\0'));
             const auto slash = argv0.find_last_of('/');
             std::string base = slash == std::string::npos ? argv0
                                                           : argv0.substr(slash + 1);
@@ -2222,7 +2535,10 @@ public:
     // launch artifact, not part of the guest's command — and (2) de-translate
     // the overlay/root prefix off every remaining token so /proc shows the
     // GUEST path (/bin/htop) instead of /tmp/arch/root.x86_64/bin/htop.
-    std::string cmdline_of(::pid_t tid) const {
+    static constexpr std::string_view kArgv0Opt = "--argv0";
+    // `prog`: the program's path when the launch names it apart from argv[0]
+    // (`ld.so --argv0 NAME /bin/prog ...`), for comm.
+    std::string cmdline_of(::pid_t tid, std::string* prog = nullptr) const {
         std::string path = "/proc/" + std::to_string(tid) + "/cmdline";
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return {};
@@ -2268,6 +2584,16 @@ public:
                    base == "linker64" || base == "linker";
         };
         std::size_t start = (args.size() > 1 && is_interp(args[0])) ? 1 : 0;
+        // ...and `--argv0 NAME /bin/prog`: NAME is argv[0], the path is ours
+        if (start == 1 && args.size() > 3 && args[1] == kArgv0Opt) {
+            if (prog) *prog = detranslate(args[3]);
+            std::string out = args[2];
+            for (std::size_t i = 4; i < args.size(); ++i) {
+                out.push_back('\0');
+                out += detranslate(args[i]);
+            }
+            return out;
+        }
         // NUL-joined, which is ProcInfo::cmdline's documented contract and
         // the exact /proc/<pid>/cmdline wire format. This used to join with
         // SPACES, contradicting the field's own comment -- so a guest got
@@ -2417,7 +2743,7 @@ public:
     // translate -- they are rootfs paths like /tmp/linuxity-tmp-N/usr/bin/sh
     // and must be mapped back into the guest's namespace before the guest
     // sees them, or the file leaks where its rootfs really lives.
-    [[nodiscard]] std::optional<std::string> host_maps() const {
+    [[nodiscard]] std::optional<std::string> host_maps() {
         const std::string p = "/proc/" + std::to_string(cur_) + "/maps";
         std::FILE* f = std::fopen(p.c_str(), "re");
         if (!f) return std::nullopt;
@@ -2426,6 +2752,9 @@ public:
         while (std::size_t n = std::fread(buf, 1, sizeof buf, f))
             out.append(buf, n);
         std::fclose(f);
+#if defined(__x86_64__)
+        ig_guest_maps(out);
+#endif
         return out;
     }
 
@@ -2484,13 +2813,13 @@ public:
             // The host knows the parent; take it from there.
             const ::pid_t hp = status_field(host_tgid, "PPid:");
             if (const std::int32_t gp = hp > 0 ? known_gpid_of(hp) : 0; gp > 0) {
-                gppid_[pid] = gp;
+                set_parent(pid, gp);
                 ppid = gp;
             }
         } else if (host_pids_) {
             // init's parent is linuxity itself, which the guest can see
             ppid = static_cast<std::int32_t>(::getpid());
-            gppid_[pid] = ppid;
+            set_parent(pid, ppid);
         }
         return TaskIds{pid, tid, ppid};
     }
@@ -3134,31 +3463,234 @@ private:
     // So once a millisecond, collect ALL that are waiting and serve those in
     // turn. In between, the kernel's order costs nothing extra (strict turns
     // for every stop cost a busy guest 10-25% of its calls).
+    //
+    // With many tasks the walk itself is the cost: every tracee until one has
+    // a stop to report, and all of them before the call sleeps, 15 to 60 ns
+    // each. With 1500 processes asleep a fork and exit took over twice as
+    // long as with none. But a stop raises SIGCHLD with its task's id, and
+    // asking for one task is one look (from Linux 5.13). So from kByNameFrom
+    // tasks on, the signal says whom to ask.
+    //
+    // SIGCHLD doesn't queue: a stop while one is pending says nothing. Such a
+    // stop came before that signal was taken, so at each one taken the tasks
+    // that stopped a moment ago are asked too (the busy ones are the likely
+    // ones), and a sweep is owed, which finds the rest.
     ::pid_t wait_any(int& st, int flags) {
-        constexpr std::chrono::microseconds kSweepEvery{1000};
+        const bool named = by_name();
         if (const auto now = std::chrono::steady_clock::now();
-            ready_.empty() && live_ > 1 && now - last_sweep_ >= kSweepEvery) {
-            last_sweep_ = now;
-            int s = 0;
-            // ends: a stopped task reports nothing new until it is served
-            for (::pid_t w; (w = ::waitpid(-1, &s, __WALL | WNOHANG)) > 0;) {
-                const auto it = std::ranges::find(ready_, w, &ReadyStop::tid);
-                if (it != ready_.end()) it->status = s;
-                else ready_.push_back({w, s});
+            ready_.empty() && live_ > 1 && now - last_sweep_ >= sweep_every(named) && (!named || sweep_owed_))
+            sweep(now);
+        if (!late_kicks_.empty()) kick_late();
+        if (ready_.empty() && !late_kicks_.empty() && !(flags & WNOHANG)) {
+            // A look now and then for as long as they sleep, and a stop of
+            // any task in between is served at once: SIGCHLD, blocked for the
+            // while so that it pends, ends the wait.
+            ::sigset_t chld, old;
+            ::sigemptyset(&chld);
+            ::sigaddset(&chld, SIGCHLD);
+            ::pthread_sigmask(SIG_BLOCK, &chld, &old);
+            ::pid_t w = 0;
+            for (; !late_kicks_.empty(); kick_late()) {
+                if (w = ::waitpid(-1, &st, __WALL | WNOHANG); w != 0) break;
+                const auto us = late_kick_every().count();
+                const ::timespec ts{static_cast<::time_t>(us / 1'000'000), static_cast<long>(us % 1'000'000 * 1000)};
+                if (::sigtimedwait(&chld, nullptr, &ts) == SIGCHLD) sweep_owed_ = ask_recent_ = true;
+            }
+            ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
+            if (w != 0) {
+                if (named && w > 0) note_recent(w);
+                return w;
             }
         }
-        if (ready_.empty()) return ::waitpid(-1, &st, __WALL | flags);
+        if (ready_.empty() && !named) {
+            named_.clear();
+            ask_recent_ = false;
+            streak_ = 0;
+            const ::pid_t w = ::waitpid(-1, &st, __WALL | flags);
+            if (w <= 0) sweep_owed_ = false;   // that was a look at them all
+            return w;
+        }
+        if (named) streak_ = std::min(streak_ + 1, kProbeFrom);
+        if (ready_.empty()) {
+            const ::pid_t w = wait_named(st, flags);
+            if (w > 0) note_recent(w);
+            if (w != kInReady) return w;
+        }
         const ReadyStop r = ready_.front();
         ready_.pop_front();
         st = r.status;
         // Something new to say already? Then it was killed while it waited its
         // turn, or an exec in another thread took over its tid: the stop we
-        // hold is of a task that is gone.
-        if (int s = 0; WIFSTOPPED(st) && ::waitpid(r.tid, &s, __WALL | WNOHANG) == r.tid) st = s;
+        // hold is of a task that is gone. (One collected this instant has
+        // waited no longer than any stop does between its report and us.)
+        if (int s = 0; WIFSTOPPED(st) && std::chrono::steady_clock::now() - r.at > kFreshFor &&
+                       ::waitpid(r.tid, &s, __WALL | WNOHANG) == r.tid)
+            st = s;
+        if (named) note_recent(r.tid);
         return r.tid;
     }
-    struct ReadyStop { ::pid_t tid; int status; };
+    struct ReadyStop { ::pid_t tid; int status; std::chrono::steady_clock::time_point at{}; };
+    static constexpr std::chrono::microseconds kFreshFor{20};
     std::deque<ReadyStop> ready_;
+
+    // Every task with a stop to report, into ready_.
+    void sweep(std::chrono::steady_clock::time_point now) {
+        last_sweep_ = now;
+        sweep_owed_ = false;
+        int s = 0;
+        ::pid_t w;
+        // ends: a stopped task reports nothing new until it is served
+        while ((w = ::waitpid(-1, &s, __WALL | WNOHANG)) > 0) {
+            const auto it = std::ranges::find(ready_, w, &ReadyStop::tid);
+            if (it != ready_.end()) it->status = s;
+            else ready_.push_back({w, s, now});
+        }
+        childless_ = w < 0 && errno == ECHILD && ready_.empty();
+    }
+    // By name the sweep is what finds a stop whose signal was lost, so it
+    // comes as often as a twenty-fifth of the supervisor's time pays for (a
+    // tenth cost a busy guest that much of its calls); otherwise it is only
+    // there to give everyone a turn.
+    [[nodiscard]] std::chrono::microseconds sweep_every(bool named) const {
+        return std::chrono::microseconds{named ? std::max(250, live_ * 3 / 2) : 1000};
+    }
+    // Below this the walk is cheaper than being told: by name costs a
+    // sigtimedwait and a look at the recent few for each stop, some 1.5 us,
+    // and the two meet at around 500 tasks.
+    static constexpr int kByNameFrom = 512;
+    static constexpr std::size_t kRecent = 16;
+    static constexpr std::chrono::microseconds kRecentFor{1000};
+    static constexpr ::pid_t kInReady = -2;
+    [[nodiscard]] static int by_name_from() {
+        static const int from = [] {
+            // LINUXITY_TEST_BY_NAME_FROM: the task count it starts at (tests only)
+            if (const char* e = std::getenv("LINUXITY_TEST_BY_NAME_FROM")) return std::atoi(e);
+            ::utsname u{};
+            int major = 0, minor = 0;
+            if (::uname(&u) != 0 || std::sscanf(u.release, "%d.%d", &major, &minor) != 2) return INT_MAX;
+            // before 5.13 asking for one task walks them all as well
+            return major > 5 || (major == 5 && minor >= 13) ? kByNameFrom : INT_MAX;
+        }();
+        return from;
+    }
+    [[nodiscard]] bool by_name() {
+        if (live_ < by_name_from() || draining_) return false;
+        if (!chld_held_) {
+            // A stop raises SIGCHLD unless it is ignored outright (an
+            // inherited SIG_IGN, SA_NOCLDSTOP), and only a blocked one stays
+            // to be read. The stops so far raised none we can count on.
+            struct ::sigaction sa{};
+            if (::sigaction(SIGCHLD, nullptr, &sa) == 0 &&
+                (sa.sa_handler == SIG_IGN || (sa.sa_flags & SA_NOCLDSTOP))) {
+                sa = {};
+                sa.sa_handler = SIG_DFL;
+                (void)::sigaction(SIGCHLD, &sa, nullptr);
+            }
+            ::sigset_t chld;
+            ::sigemptyset(&chld);
+            ::sigaddset(&chld, SIGCHLD);
+            (void)::pthread_sigmask(SIG_BLOCK, &chld, nullptr);
+            chld_held_ = true;
+            sweep_owed_ = true;
+        }
+        return true;
+    }
+    // The next stop, found by name: its tid, kInReady when ready_ has it,
+    // 0 for none yet (WNOHANG), -1 with nothing left to wait for.
+    ::pid_t wait_named(int& st, int flags) {
+        ::sigset_t chld;
+        ::sigemptyset(&chld);
+        ::sigaddset(&chld, SIGCHLD);
+        for (;;) {
+            auto now = std::chrono::steady_clock::now();
+            // For a while now no stop had to be waited for: then one is
+            // there already, as a rule, and if the kernel's walk reaches it
+            // soon that one call is all it takes (a guest of busy threads
+            // made a seventh fewer calls asking for each by name). A walk
+            // that finds none, or one only late, ends the run.
+            if (streak_ >= kProbeFrom) {
+                const ::pid_t w = ::waitpid(-1, &st, __WALL | WNOHANG);
+                const auto then = std::chrono::steady_clock::now();
+                if (w > 0) {
+                    sweep_owed_ = true;   // the walk's order leaves the far ones out
+                    if (then - now > kProbeWithin) streak_ = 0;
+                    return w;
+                }
+                streak_ = 0;
+                if (w < 0 && errno == ECHILD) return -1;
+                if (w == 0) {   // that was a look at them all
+                    last_sweep_ = now = then;
+                    sweep_owed_ = false;
+                }
+            }
+            if (std::exchange(ask_recent_, false)) {
+                int s = 0;
+                std::erase_if(recent_, [&](const Recent& r) {
+                    if (now - r.at > kRecentFor) return true;
+                    const ::pid_t w = ::waitpid(r.tid, &s, __WALL | WNOHANG);
+                    if (w == r.tid) ready_.push_back({r.tid, s, now});
+                    std::erase(named_, r.tid);
+                    return w < 0;   // gone
+                });
+            }
+            while (!named_.empty()) {
+                const ::pid_t p = named_.back();
+                named_.pop_back();
+                if (const ::pid_t w = ::waitpid(p, &st, __WALL | WNOHANG); w > 0) return w;
+            }
+            if (!ready_.empty()) return kInReady;
+            const auto every = sweep_every(true);
+            if (sweep_owed_ && now - last_sweep_ >= every) {
+                sweep(now);
+                if (!ready_.empty()) return kInReady;
+                if (childless_) {
+                    errno = ECHILD;
+                    return -1;
+                }
+            }
+            // until told; or, with a sweep owed, until that is due
+            ::timespec ts{0, 0};
+            const ::timespec* until = &ts;
+            if (!(flags & WNOHANG)) {
+                if (!sweep_owed_) until = nullptr;
+                else if (const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             last_sweep_ + every - now).count(); left > 0)
+                    ts = {static_cast<::time_t>(left / 1'000'000'000), static_cast<long>(left % 1'000'000'000)};
+            }
+            siginfo_t si{};
+            const int got = ::sigtimedwait(&chld, &si, until);
+            // had to wait for it?
+            if (got != SIGCHLD || std::chrono::steady_clock::now() - now > kProbeWithin) streak_ = 0;
+            if (got == SIGCHLD) {
+                sweep_owed_ = ask_recent_ = true;
+                if (si.si_pid > 0) named_.push_back(si.si_pid);
+                continue;
+            }
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0 && errno != EAGAIN) return ::waitpid(-1, &st, __WALL | flags);
+            if (flags & WNOHANG) return 0;
+        }
+    }
+    void note_recent(::pid_t tid) {
+        const auto now = std::chrono::steady_clock::now();
+        for (Recent& r : recent_)
+            if (r.tid == tid) {
+                r.at = now;
+                return;
+            }
+        if (recent_.size() < kRecent) recent_.push_back({tid, now});
+        else *std::ranges::min_element(recent_, {}, &Recent::at) = {tid, now};
+    }
+    struct Recent { ::pid_t tid; std::chrono::steady_clock::time_point at; };
+    std::vector<Recent> recent_;      // tasks whose stop was just served
+    std::vector<::pid_t> named_;      // tasks a SIGCHLD named, not asked yet
+    bool chld_held_{false};           // SIGCHLD is blocked, so it pends
+    bool sweep_owed_{false};          // a SIGCHLD was taken since the last sweep
+    bool ask_recent_{false};          // ... and recent_ wasn't asked since
+    bool childless_{false};
+    int streak_{0};                   // stops in a row that were there when asked for
+    static constexpr int kProbeFrom = 32;
+    static constexpr std::chrono::microseconds kProbeWithin{2};
     // First stops of tasks whose creator's clone event isn't in yet.
     std::vector<ReadyStop> newborn_;
     std::unordered_set<::pid_t> orphans_;   // newborns nobody will announce: take them as they are
@@ -3454,9 +3986,9 @@ private:
             if (!WIFSTOPPED(st)) return false;
             if (WSTOPSIG(st) == (SIGTRAP | 0x80)) return true;   // the entry stop
             if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_SECCOMP) return true;
-            if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_EXIT) robust_on_exit(w);
+            if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_EXIT) task_exits(w);
             // a signal arrived first: hold it for after the chain
-            if (WSTOPSIG(st) != SIGTRAP && (st >> 16) == 0)
+            if (WSTOPSIG(st) != SIGTRAP && (st >> 16) == 0 && !is_kick(w, WSTOPSIG(st)))
                 if (auto it = tasks_.find(w); it != tasks_.end()) it->second.pending_sig = WSTOPSIG(st);
         }
     }
@@ -3486,21 +4018,23 @@ private:
                     } else {
                         proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
                     }
+                    end_pid_ns_of(g);
                     reparent_orphans_of(g);
                 }
                 // Retained past exit — see the note in next(): the parent's
                 // wait4 still needs to translate this reaped pid.
-                tasks_.erase(w);
+                const bool counted = tasks_.erase(w) != 0;   // see next()
                 stopped_.erase(w);
                 stop_owed_.erase(w);
                 tgid_cache_.erase(w);
-                if (--live_ <= 0) exited_ = true;
+                if (counted) --live_;
+                if (tasks_.empty()) exited_ = true;
                 return false;
             }
             if (!WIFSTOPPED(st)) return false;
             int event = st >> 16;
             if (event == PTRACE_EVENT_EXIT) {   // killed during the call
-                robust_on_exit(w);
+                task_exits(w);
                 ::ptrace(PTRACE_CONT, w, 0, 0);
                 continue;
             }
@@ -3516,7 +4050,7 @@ private:
                                        tgid_of(child) == host_tgid_of(w);
                 if (np && !is_thread) {
                     const std::int32_t gppid = gpid_of(host_tgid_of(w));
-                    gppid_[gpid_of(child)] = gppid;
+                    set_parent(gpid_of(child), gppid);
                     tgid_cache_[child] = child;
                     proc_events_.push_back({ProcEvent::spawn, gpid_of(child),
                                             gppid, {}, {}});
@@ -3534,8 +4068,12 @@ private:
                 // exec replaced the image; there is no ordinary syscall-exit.
                 // This is the exec we were redirecting: record the new image
                 // so the process monitor sees the program it became.
-                proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0,
-                                        comm_of(w), cmdline_of(w)});
+                {
+                    std::string prog;
+                    std::string cmd = cmdline_of(w, &prog);
+                    std::string comm = comm_from(w, cmd, prog);
+                    proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
+                }
                 tasks_[w] = Task{};
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
@@ -3560,7 +4098,7 @@ private:
                 ::ptrace(PTRACE_SYSCALL, w, 0, 0);
                 continue;
             }
-            if (sig != SIGTRAP && sig != (SIGTRAP | 0x80)) {
+            if (sig != SIGTRAP && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig)) {
                 rewrite_siginfo_pid(w);
                 trace_fault(w, sig);
                 held_sig = sig;
@@ -3584,8 +4122,9 @@ private:
         siginfo_t si{};
         if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return;
         // SI_USER=0, SI_QUEUE=-1, SI_TKILL=-6: the three the sender fills.
+        // SI_MESGQ=-3 is mq_notify's, and names who sent the message.
         if (si.si_code != SI_USER && si.si_code != SI_QUEUE &&
-            si.si_code != -6)
+            si.si_code != -6 && si.si_code != SI_MESGQ)
             return;
         if (si.si_pid <= 0 && si.si_code != SI_QUEUE) return;
         // a kill(2) we had to queue: the tracer may set SI_USER, so it does
@@ -3602,7 +4141,9 @@ private:
         // to scanning for a task whose tgid matches.
         const std::int32_t g = known_gpid_of(si.si_pid);
         if (g <= 0 || g == si.si_pid) return;
-        si.si_pid = g;
+        // as the receiver's pid namespace numbers it (0 from outside)
+        si.si_pid = local_pid(known_gpid_of(host_tgid_of(w)), g);
+        if (si.si_code == SI_MESGQ && guest_ids_of_) si.si_uid = guest_ids_of_(g).first;
         ::ptrace(PTRACE_SETSIGINFO, w, 0, &si);
     }
 
@@ -3613,6 +4154,35 @@ private:
         si.si_code = mark == kKillMark ? SI_USER : -6 /*SI_TKILL*/;
         si.si_value.sival_int = 0;
         return true;
+    }
+    // The init of a pid namespace is spared what it has no handler for: the
+    // kernel drops such a signal as it would deliver it (SIGNAL_UNKILLABLE),
+    // and here the host's kernel doesn't know this process is an init. A
+    // fault of its own still ends it; SIGKILL never stops here at all.
+    //
+    // The guest's first process is the init of everything in it, and is
+    // spared what another guest process sends (an orphan's signal to its
+    // parent, which is init by then, must not end the guest). What comes from
+    // outside still ends it: the terminal's Ctrl-C, linuxity's own.
+    [[nodiscard]] bool init_drops(::pid_t w, int sig) {
+        if (sig <= 0 || sig > 64 || sig == SIGSTOP || sig == SIGKILL || host_pids_) return false;
+        const ::pid_t tg = host_tgid_of(w);
+        const bool first = tg == root_pid_;
+        const std::int32_t g = known_gpid_of(tg);
+        if (!first && (g <= 1 || !pid_to_local_ || local_pid(g, g) != 1)) return false;
+        siginfo_t si{};
+        if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return false;
+        if (first) {
+            const int mark = si.si_value.sival_int;
+            const bool ours = si.si_code == SI_QUEUE && (mark == kKillMark || mark == kTkillMark);
+            const bool guests = (si.si_code == SI_USER || si.si_code == SI_QUEUE || si.si_code == -6 /*SI_TKILL*/) &&
+                                si.si_pid > 0 && tasks_.count(si.si_pid);
+            if (!ours && !guests) return false;
+        } else if (si.si_code > 0 && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP ||
+                                      sig == SIGSYS)) {
+            return false;
+        }
+        return !signal_caught(g, sig);
     }
     static constexpr int kKillMark = 0x4c58eb1d, kTkillMark = 0x4c58eb1e;
 public:
@@ -3657,8 +4227,10 @@ private:
     // so read where each child went and say the same in guest pids. Only
     // a parent outside the tree means init, which is pid 1 here.
     void reparent_orphans_of(std::int32_t dead) {
-        for (auto& [child, parent] : gppid_) {
-            if (parent != dead || child == dead) continue;
+        const auto node = children_.extract(dead);
+        if (node.empty()) return;
+        for (const std::int32_t child : node.mapped()) {
+            if (const auto it = gppid_.find(child); it == gppid_.end() || it->second != dead || child == dead) continue;
             const ::pid_t host = host_tid_of(child);
             if (host <= 0) continue;
             const ::pid_t hp = status_field(host, "PPid:");
@@ -3667,9 +4239,16 @@ private:
             // with host pids the new parent is the host's answer as is
             if (host_pids_) np = static_cast<std::int32_t>(hp);
             else if (np <= 0 || np == dead) np = 1;
-            parent = np;
+            set_parent(child, np);
             proc_events_.push_back({ProcEvent::reparent, child, np, {}, {}});
         }
+    }
+    void set_parent(std::int32_t child, std::int32_t parent) {
+        if (const auto [it, fresh] = gppid_.try_emplace(child, parent); !fresh) {
+            if (it->second == parent) return;
+            it->second = parent;
+        }
+        children_[parent].push_back(child);
     }
 
     // One numeric field ("Tgid:", "PPid:") of /proc/<tid>/status, or 0.
@@ -3709,11 +4288,14 @@ private:
     std::unordered_set<::pid_t> announced_, exited_early_;
     std::unordered_map<::pid_t, std::int32_t> gpid_;   // host tid -> guest pid
     std::unordered_map<std::int32_t, ::pid_t> host_of_gpid_; // guest pid -> host tid
-    std::unordered_map<std::int32_t, std::int32_t> gppid_; // guest pid -> ppid
+    std::unordered_map<std::int32_t, std::int32_t> gppid_; // guest pid -> ppid (set_parent)
+    // guest pid -> the children it was ever given; gppid_ says which still are
+    std::unordered_map<std::int32_t, std::vector<std::int32_t>> children_;
     // host tid -> host tgid. A task's tgid is fixed for its lifetime, and
     // tgid_of() reads /proc, so this is looked up once per task rather than
     // once per syscall.
     std::unordered_map<::pid_t, ::pid_t> tgid_cache_;
+    std::function<bool(std::int32_t)> ns_init_;
     std::int32_t next_gpid_{2};                        // pid 1 = root/init
     ::pid_t cur_{-1};
     ::pid_t root_pid_{-1};
@@ -3743,7 +4325,11 @@ private:
     void drain_chld_fd() {
         if (chld_fd_ < 0) return;
         ::signalfd_siginfo si[8];
-        while (::read(chld_fd_, si, sizeof si) > 0) {}
+        for (ssize_t n; (n = ::read(chld_fd_, si, sizeof si)) > 0;) {
+            sweep_owed_ = ask_recent_ = true;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(n) / sizeof si[0]; ++i)
+                if (si[i].ssi_pid) named_.push_back(static_cast<::pid_t>(si[i].ssi_pid));
+        }
     }
 public:
     // Instance mode. `idle(chld_fd, may_block)` serves the supervisor's own
@@ -3775,6 +4361,7 @@ private:
     std::chrono::steady_clock::time_point drain_deadline_{};
     bool host_pids_{false};        // --host-pids: guest pids are host pids
     std::function<void(std::int64_t)> before_resume_{};
+    std::function<std::int64_t(const std::vector<std::int64_t>&)> finish_;
     int blob_arg_{-1};             // set_arg_blob: pending for the next redirect
     std::string blob_{};
     std::set<::pid_t> pending_real_netns_;   // clones making a real netns

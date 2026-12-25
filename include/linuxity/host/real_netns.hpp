@@ -34,6 +34,32 @@ inline constexpr std::uint64_t kCloneNewnet = 0x40000000, kCloneNewuser = 0x1000
 #endif
 }
 
+inline constexpr std::uint64_t kCloneNewtime = 0x80;
+
+// The same for a time namespace: clocks are the kernel's own (the vDSO reads
+// them with no call at all), so the guest's is a real one or none.
+[[nodiscard]] inline std::uint64_t real_timens_flags() noexcept {
+#if defined(__linux__)
+    return ::getuid() == 0 ? kCloneNewtime : (kCloneNewuser | kCloneNewtime);
+#else
+    return 0;
+#endif
+}
+[[nodiscard]] inline bool host_can_timens() {
+#if defined(__linux__)
+    static const bool yes = [] {
+        const pid_t pid = ::fork();
+        if (pid < 0) return false;
+        if (pid == 0) ::_exit(::unshare(static_cast<int>(real_timens_flags())) == 0 ? 0 : 1);
+        int st = 0;
+        return ::waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    }();
+    return yes;
+#else
+    return false;
+#endif
+}
+
 // Can a task of ours make one? Asked once, by trying it in a child.
 [[nodiscard]] inline bool host_can_netns() {
 #if defined(__linux__)

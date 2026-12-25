@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 1u
+#define LX_IG_VERSION 2u
 
 /* Offsets from the region base (= the blob's first byte). */
 #define LX_IG_CODE_MAX    0x8000ULL    /* r-x */
@@ -40,9 +40,34 @@
 #define LX_IG_VDIR_OFF    0x80000ULL   /* rw: dirs this process verified itself */
 #define LX_IG_VDIRS       1024u
 #define LX_IG_TABLE_OFF   0x91000ULL   /* r--, MAP_SHARED */
-#define LX_IG_TABLE_SIZE  0x120000ULL
+#define LX_IG_TABLE_SIZE  0x140000ULL
 #define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED, one page */
 #define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + 0x1000ULL)
+/* The table file: the table, the stats page, then the blob's code, so a
+   process can map all three itself. */
+#define LX_IG_BLOB_FILE_OFF (LX_IG_TABLE_SIZE + 0x1000ULL)
+
+/* A library linuxity rewrote ahead of time (runtime/linux/dso_patch.hpp)
+   has its syscall sites already jumping to stubs of its own, and those map
+   the region themselves at the process's first call: always here, so every
+   such library in the process finds the same one without asking. High in
+   the part of the address space every sanitizer leaves to the program, far
+   below where mmap hands out addresses. x86-64 only. */
+#if defined(__x86_64__)
+#define LX_IG_FIXED_BASE  0x7e9000000000ULL
+#endif
+/* What a rewritten library's stub calls: a jump at this offset of the blob,
+   which stays put from one build to the next. ecx carries the site's flags. */
+#define LX_IG_ENTRY_OFF   0x40ULL
+#define LX_IG_SITE_LOADER 1u    /* the site is in the dynamic loader: what it
+                                   opens, it maps, so it gets the rewritten copy */
+/* ioctl(-1, LX_IG_ATTACH_CMD, base): "I mapped a region at base, fill in its
+   process page". Answered by the supervisor; the host kernel says EBADF. */
+#define LX_IG_ATTACH_CMD  0x6c780001u
+#define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
+/* Bump when a stub's contract with the blob changes: rewritten copies made
+   for another value are not used. */
+#define LX_IG_STUB_ABI    2u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -59,6 +84,8 @@
 #define LX_IG_CWD_SLOTS  256u    /* processes whose cwd the blob knows */
 #define LX_IG_CWD_MAX    256u    /* longer cwds: relative paths fall back */
 #define LX_IG_EVENTS     64u     /* fd events a process can hold unapplied */
+#define LX_IG_SUBSTS     512u    /* files with a rewritten copy (or known to need none) */
+#define LX_IG_SUBST_PATH 160u
 
 /* The handler's "run the real syscall" answer. */
 #define LX_IG_FALLBACK   (-0x7fffffffffffffffLL - 1)
@@ -99,6 +126,19 @@ struct lx_ig_cwd {
     char path[LX_IG_CWD_MAX];
 };
 
+/* A host file the dynamic loader may open, and the rewritten copy to hand it
+   instead (len 0: it needs none). Matched on the whole identity, so a file
+   that changed is simply not found. */
+struct lx_ig_subst {
+    uint32_t seq;     /* seqlock; 0: never used */
+    uint16_t len;
+    uint16_t pad;
+    uint64_t dev, ino;
+    int64_t  size, mtime, mtime_ns;
+    uint64_t cdev, cino;   /* the copy's own */
+    char path[LX_IG_SUBST_PATH];
+};
+
 struct lx_ig_table {
     uint64_t magic;
     uint32_t version;
@@ -108,6 +148,8 @@ struct lx_ig_table {
     uint32_t n_mounts;
     uint32_t off_ops;  /* debug: ops the blob must leave to the trap (bit per op) */
     uint64_t key[2];   /* goes in the blob's syscalls' args 4 and 5 */
+    uint32_t tty_req[2]; /* the ioctl requests that ask "is this a terminal"
+                            (abi/wire/fcntl.hpp names them; 0: none) */
     /* every exc hash sets bit (h & mask) and (h >> 32 & mask): a path no
        exception can match is ruled out without touching exc[] */
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
@@ -115,6 +157,7 @@ struct lx_ig_table {
     struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
+    struct lx_ig_subst subst[LX_IG_SUBSTS];
 };
 
 /* An fd the blob changed, for the supervisor to replay into its table in
@@ -142,8 +185,26 @@ struct lx_ig_proc {
     uint32_t privileged;/* the owner may open anything it can read (root) */
     uint32_t ev_rd;     /* events the supervisor has applied */
     uint32_t ev_wr;     /* events reserved (blob) */
-    uint32_t pad;
+    uint32_t loader_open; /* the blob left a loader's open of a file it has no
+                             copy on record for to the supervisor, which decides */
     uint64_t probe;     /* the supervisor writes here to tell a shared mm */
+    uint64_t ready;     /* LX_IG_READY once everything is mapped */
+    uint64_t boot_key[2];   /* for a self-mapped region: the key, and the */
+    char     boot_table[200]; /* table file to map */
+    /* What getpid and the four get*id calls answer for the owner, while
+       ids_ok: kept by the supervisor, which is the only one that changes
+       them (each change is a trapped call of this process). */
+    uint32_t ids_ok;
+    int32_t  pid;
+    uint32_t uid, euid, gid, egid;
+    /* While held_ok: bit fd of held[] is set when the supervisor's own
+       table has anything for fd number `fd` of the owner (a path, a
+       listing, ...). A number with its bit clear and no entry in the fd map
+       is nothing to the supervisor: closing or duplicating it changes
+       nothing there, so the blob just does it. Written by the supervisor. */
+    uint32_t held_ok;
+    uint32_t pad2;
+    uint64_t held[LX_IG_FDS / 64];
     struct lx_ig_ev ev[LX_IG_EVENTS];
 };
 
@@ -152,7 +213,10 @@ struct lx_ig_proc {
    dev/ino against the real fd, so an fd changed behind both (an fd received
    over a socket) never reads as the wrong file.
    Private memory: fork copies it with the fd table, exec drops both. */
-enum { LX_IG_FD_NONE = 0, LX_IG_FD_HOST = 1 };
+/* NAMED: an fd the supervisor has only a name on record for (a terminal, a
+   pipe it inherited, a virtual file): the blob can close and duplicate it,
+   keeping the record in step, and answers nothing else about it. */
+enum { LX_IG_FD_NONE = 0, LX_IG_FD_HOST = 1, LX_IG_FD_NAMED = 2 };
 /* flags */
 #define LX_IG_FD_DIR     1u   /* a directory */
 #define LX_IG_FD_NATIVE  2u   /* its listing is the host fd's own */
@@ -161,6 +225,8 @@ enum { LX_IG_FD_NONE = 0, LX_IG_FD_HOST = 1 };
 #define LX_IG_FD_CLOSED 16u   /* closed in the guest: drop it from the table */
 #define LX_IG_FD_UNION  32u   /* the blob serves its merged listing (ref = slot + 1) */
 #define LX_IG_FD_UPPER  64u   /* opened in the upper layer (else the lower, or a bind mount) */
+#define LX_IG_FD_COPY  128u   /* the fd is linuxity's rewritten copy of the file at
+                                 path (dev/ino are the copy's): its stat is the file's */
 struct lx_ig_fd {
     uint32_t seq;       /* seqlock */
     uint8_t  kind;      /* HOST: a host file or dir at path. NONE: something
@@ -208,7 +274,9 @@ struct lx_ig_header {
     uint32_t guard_start;  /* [guard_start, guard_end): faults resume at fault_ret */
     uint32_t guard_end;
     uint32_t fault_ret;
-    uint32_t pad;
+    uint32_t boot;         /* [boot, boot_end): the start-up code a rewritten */
+    uint32_t boot_end;     /* library carries; self-contained */
+    uint32_t boot_probe;   /* its one read that may fault (see ig_fixup_fault) */
 };
 
 /* static_cast under C++ so the header stays clean with -Wold-style-cast. */

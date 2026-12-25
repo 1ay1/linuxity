@@ -41,6 +41,13 @@ static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x1000 <= LX_IG_S
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
 static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_VDIR_OFF, "union slots overlap the dir cache");
 static_assert(LX_IG_VDIR_OFF + LX_IG_VDIRS * sizeof(lx_ig_dir) <= LX_IG_TABLE_OFF, "dir cache overlaps the table");
+// the numbers src/inguest/entry_x86_64.S's start-up code is written with
+static_assert(LX_IG_REGION_SIZE == 0x1d2000 && LX_IG_TABLE_OFF == 0x91000 && LX_IG_TABLE_SIZE == 0x140000 &&
+              LX_IG_STATS_OFF == 0x1d1000 && LX_IG_BLOB_FILE_OFF == 0x141000 && LX_IG_CODE_MAX == 0x8000 &&
+              LX_IG_PROC_OFF == 0x8000 && LX_IG_PROC_OFF + LX_IG_PROC_SIZE == 0xd000 &&
+              LX_IG_FDMAP_OFF == 0x10000 && LX_IG_STACKS_OFF == 0x51000, "start-up code: region layout");
+static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
+              offsetof(lx_ig_proc, boot_table) == 0x40, "start-up code: process page");
 
 // The 128-bit key the in-guest handler's own syscalls carry (see seccomp_filter.hpp).
 // Made once, before the first guest is forked, so the filter and the table
@@ -85,15 +92,20 @@ public:
     ~Table() { close(); }
 
     // Create the backing file in `dir`. False leaves the in-guest handler off.
-    bool open(const std::string& dir) {
+    // `code` (the blob) goes in after the table, for a process that maps its
+    // region itself.
+    bool open(const std::string& dir, const unsigned char* code = nullptr, std::size_t code_len = 0) {
 #if defined(__linux__)
         path_ = dir + "/linuxity-fp-" + std::to_string(::getpid()) + "-" +
                 std::to_string(key().k[0] & 0xffffffu);
         const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd < 0) { path_.clear(); return false; }
-        if (::ftruncate(fd, static_cast<off_t>(kFileSize)) != 0) {
+        if (::ftruncate(fd, static_cast<off_t>(kFileSize + LX_IG_CODE_MAX)) != 0) {
             ::close(fd); ::unlink(path_.c_str()); path_.clear(); return false;
         }
+        has_code_ = code && code_len && code_len <= LX_IG_CODE_MAX &&
+                    ::pwrite(fd, code, code_len, static_cast<off_t>(LX_IG_BLOB_FILE_OFF)) ==
+                        static_cast<ssize_t>(code_len);
         void* p = ::mmap(nullptr, kFileSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
         if (p == MAP_FAILED) { ::unlink(path_.c_str()); path_.clear(); return false; }
@@ -120,6 +132,44 @@ public:
 
     [[nodiscard]] bool ok() const noexcept { return t_ != nullptr; }
     [[nodiscard]] const std::string& path() const noexcept { return path_; }
+    // the file holds the blob too: a process can map its region by itself
+    [[nodiscard]] bool has_code() const noexcept { return has_code_; }
+    [[nodiscard]] const std::uint64_t* key_words() const noexcept { return t_->key; }
+    // The two "get the terminal's settings" requests (isatty's question).
+    void set_tty_requests(std::uint32_t a, std::uint32_t b) {
+        if (!t_) return;
+        store(&t_->tty_req[0], a);
+        store(&t_->tty_req[1], b);
+    }
+
+    // Host file (dev, ino, size, mtime) has the rewritten copy `copy` (empty:
+    // it needs none), which is file (cdev, cino). False when there is no
+    // room: the loader then gets the file as it is.
+    bool add_subst(std::uint64_t dev, std::uint64_t ino, std::int64_t size, std::int64_t mtime,
+                   std::int64_t mtime_ns, std::string_view copy, std::uint64_t cdev, std::uint64_t cino) {
+        if (!t_ || copy.size() >= LX_IG_SUBST_PATH) return false;
+        const std::uint32_t i = static_cast<std::uint32_t>(ino * 0x9e3779b97f4a7c15ULL >> 40) & (LX_IG_SUBSTS - 1);
+        lx_ig_subst* slot = nullptr;
+        for (std::uint32_t k = 0; k < 8 && !slot; ++k) {
+            lx_ig_subst& s = t_->subst[(i + k) & (LX_IG_SUBSTS - 1)];
+            if (s.seq == 0 || (s.dev == dev && s.ino == ino)) slot = &s;
+        }
+        // a full run: the oldest habit loses its place (its file's opens
+        // go back to the supervisor, which puts it in again)
+        if (!slot) slot = &t_->subst[(i + subst_evict_++ % 8) & (LX_IG_SUBSTS - 1)];
+        lx_ig_subst& s = *slot;
+        const std::uint32_t q = s.seq ? s.seq : 2u;
+        store(&s.seq, q + 1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        s.dev = dev; s.ino = ino; s.size = size; s.mtime = mtime; s.mtime_ns = mtime_ns;
+        s.cdev = cdev; s.cino = cino;
+        s.len = static_cast<std::uint16_t>(copy.size());
+        std::memcpy(s.path, copy.data(), copy.size());
+        s.path[copy.size()] = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        store(&s.seq, q + 2);
+        return true;
+    }
     // the table, then one page of counters the guests write
     static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + 0x1000;
     [[nodiscard]] std::uint64_t hits() const {
@@ -248,6 +298,8 @@ public:
 private:
     lx_ig_table* t_{nullptr};
     bool dead_{false};
+    bool has_code_{false};
+    std::uint32_t subst_evict_{0};
     lx_ig_stats* stats_{nullptr};
     std::string path_;
     std::size_t exc_count_{0};

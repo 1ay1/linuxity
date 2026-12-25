@@ -192,8 +192,7 @@ int main() {
         auto vf = f.produce("/proc/version");
         assert(vf.has_value());
         std::string s = bytes_to_string(vf->bytes);
-        assert(s.find("6.6.0-linuxity") != std::string::npos);
-        assert(s.find("linuxity") != std::string::npos);
+        assert(s.find("-linuxity") != std::string::npos);
     }
     {
         // /proc/self resolves to /proc/<pid> and reports Pid 1, Uid 0.

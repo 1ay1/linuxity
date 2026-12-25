@@ -17,7 +17,7 @@ endif()
 set(LX_PORTABLE_TESTS
     core authority vfs interp file_namespace sysfs_proctree
     resources address_space sysno conformance outcome wire fd_slots
-    conform_law conform_hosts conform_coverage resolver landlock fsnotify host_posix shared_rules)
+    conform_law conform_hosts conform_coverage resolver landlock fsnotify host_posix shared_rules mount_table keys bpf)
 
 # The syscall-cost benchmark. NOT a ctest: it measures, it does not assert,
 # and a timing threshold in CI is a flake generator. Build it and run it by
@@ -64,7 +64,7 @@ set(LX_LIVE_TESTS
     run_open_procfs run_mutate run_dev run_socket run_daemon run_shebang
     run_tty_jobcontrol run_ttyname run_termios2 run_trap_insn run_pid_namespace run_seccomp run_meta run_bind
     run_foreign_exec run_untranslated run_empty_path run_rewinddir run_fd_reuse run_proc_self run_proc_link run_path_escape
-    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_chroot run_sysv_perms run_thread_tid run_kernel_tids run_fairness)
+    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_chroot run_sysv_perms run_thread_tid run_kernel_tids run_fanotify run_root_calls run_bpf run_fairness run_wait_by_name run_pidns run_ns_rules run_closed_dirs)
 
 # ---- differential conformance -------------------------------------------
 #
@@ -141,7 +141,7 @@ endif()
 
 # Linux-only UNIT tests: they include <linux/*.h> (seccomp, audit) but run no
 # guest, so they belong with the fast tests rather than LX_LIVE_TESTS.
-set(LX_LINUX_UNIT_TESTS seccomp_arch nl80211)
+set(LX_LINUX_UNIT_TESTS seccomp_arch nl80211 dso_patch)
 
 set(LX_TESTS ${LX_PORTABLE_TESTS})
 if(NOT WIN32)
@@ -221,7 +221,9 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     # the in-guest handler must answer exactly like the trap, and see
     # changes made mid-run. Both need a distro rootfs with a shell; point
     # LINUXITY_TEST_ROOT at one, or they skip.
-    foreach(t diff change stress union)
+    # names: what a dynamic program is told about itself (argv[0], comm, exe)
+    # rewritten: rewritten libraries, followed links and ids don't show
+    foreach(t diff change stress union names rewritten)
         add_test(NAME inguest_${t}
                  COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; u=$(mktemp -d); bash ${CMAKE_CURRENT_SOURCE_DIR}/inguest/${t}.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\" $u; r=$?; rm -rf $u; exit $r")
         set_tests_properties(inguest_${t} PROPERTIES SKIP_RETURN_CODE 77)

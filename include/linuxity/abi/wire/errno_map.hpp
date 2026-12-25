@@ -211,6 +211,9 @@ namespace lx::abi::wire {
 #ifdef ENOTRECOVERABLE
         case ENOTRECOVERABLE: return Errno::enotrecoverable;
 #endif
+#ifdef ENOTBLK
+        case ENOTBLK: return Errno::enotblk;
+#endif
         default:           return Errno::eio;
     }
 }

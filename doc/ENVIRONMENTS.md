@@ -95,7 +95,7 @@ screen should be built from.
 | `rootfs` | string | - | Host directory holding the distro tree. Never written to. |
 | `upper` | string | - | Host directory that receives every write (default: `<env>/upper`). |
 | `system.hostname` | string | `linuxity` | Hostname the guest sees (`uname -n`, `/etc/hostname`). Applies live. |
-| `system.kernel-release` | string | `6.6.0-linuxity` | Kernel release the guest sees (`uname -r`). |
+| `system.kernel-release` | string | - | Kernel release the guest sees (`uname -r`). Empty: the host's version, but at least `6.6` and at most `6.18`. |
 | `system.host-hardware` | boolean | `true` | Show the real CPU, memory, thermal and battery data instead of a synthetic machine. |
 | `system.host-pids` | boolean | `false` | Share the host's pid space, like `docker --pid=host`. |
 | `system.timezone` | string | - | Timezone name, e.g. `Europe/Berlin` (sets `TZ`). |

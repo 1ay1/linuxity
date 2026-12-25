@@ -154,14 +154,22 @@ public:
                 return from_ns(u->parent, e.outside + (id - e.inside), gid);
         return std::nullopt;
     }
-    // The text of /proc/<pid>/uid_map (or gid_map) for a process in `ns`.
-    [[nodiscard]] std::string map_text(std::uint64_t ns, bool gid) const {
+    // The text of /proc/<pid>/uid_map (or gid_map) for a process in `ns`,
+    // read from user namespace `reader`: the outside ids are the reader's
+    // names for them, or the parent's when it reads its own.
+    [[nodiscard]] std::string map_text(std::uint64_t ns, bool gid, std::uint64_t reader) const {
         const UserNs* u = user_ns(ns);
         if (!u) return "         0          0 4294967295\n";
         std::string s;
         char line[64];
         for (const auto& e : gid ? u->gid_map : u->uid_map) {
-            std::snprintf(line, sizeof line, "%10u %10u %10u\n", e.inside, e.outside, e.count);
+            std::uint32_t out = e.outside;
+            if (reader != ns && reader != u->parent) {
+                const auto init = from_ns(u->parent, e.outside, gid);
+                const std::uint32_t seen = init ? to_ns(reader, *init, gid) : kOverflowId;
+                out = seen == kOverflowId ? 0xffffffffu : seen;
+            }
+            std::snprintf(line, sizeof line, "%10u %10u %10u\n", e.inside, out, e.count);
             s += line;
         }
         return s;
@@ -183,6 +191,8 @@ public:
 
     // -- network: a new namespace starts with only a downed loopback ---------
     [[nodiscard]] bool net_isolated(const NsSet& s) const { return !is_initial(s, NsKind::net); }
+    // ...and a time namespace is the host's own, or the one for its children is
+    [[nodiscard]] bool time_isolated(const NsSet& s) const { return !is_initial(s, NsKind::time) || s.time_for_children != 0; }
 
 private:
     std::array<std::uint64_t, kNsKinds> initial_{};

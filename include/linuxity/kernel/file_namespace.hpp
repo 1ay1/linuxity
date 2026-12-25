@@ -41,10 +41,12 @@
 #include "linuxity/kernel/fork_state.hpp"
 #include "linuxity/kernel/journal_tail.hpp"
 #include "linuxity/kernel/fsnotify.hpp"
+#include "linuxity/kernel/mount_table.hpp"
 
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
@@ -194,8 +196,12 @@ public:
             if (is_root_ && wl > 1024 && wl > whiteouts_.size() * 4) rewrite_whiteouts();
             if (is_root_) repair_pacman_db(upper);
         }
-        mounts_.push_back(Mount{std::move(prefix), std::move(host_base),
-                                std::move(upper), {}});
+        Mount m;
+        m.prefix = std::move(prefix);
+        m.host_base = std::move(host_base);
+        m.upper = std::move(upper);
+        if (m.prefix == "/tmp" || m.prefix == "/dev/shm") m.fstype = m.source = "tmpfs";
+        mt_.add_boot(std::move(m));
         ++layout_version_;
     }
     // A fork child (a guest process started by another guest process) must
@@ -258,7 +264,13 @@ public:
     // Mount a virtual producer at an absolute guest prefix ("/proc", "/sys").
     void mount_virtual(std::string prefix, Producer prod) {
         if (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
-        mounts_.push_back(Mount{std::move(prefix), {}, {}, std::move(prod)});
+        Mount m;
+        m.prefix = std::move(prefix);
+        m.producer = std::move(prod);
+        m.fstype = m.prefix == "/proc" ? "proc" : m.prefix == "/sys" ? "sysfs"
+                 : m.prefix == "/dev" ? "devtmpfs" : m.prefix == "/dev/pts" ? "devpts" : "";
+        m.source = m.fstype;
+        mt_.add_boot(std::move(m));
         ++layout_version_;
     }
 
@@ -268,14 +280,8 @@ public:
     // crosses a mount boundary. Callers that need the mount, not the file,
     // ask here.
     [[nodiscard]] bool under_virtual_mount(std::string_view abs) const {
-        for (const auto& m : mounts_) {
-            if (!m.producer) continue;
-            if (abs.size() >= m.prefix.size() &&
-                abs.compare(0, m.prefix.size(), m.prefix) == 0 &&
-                (abs.size() == m.prefix.size() || abs[m.prefix.size()] == '/'))
-                return true;
-        }
-        return false;
+        const Mount* m = deepest(abs);
+        return m && m->producer;
     }
 
     [[nodiscard]] std::string_view cwd() const noexcept { return cwd_of(cur_pid_); }
@@ -391,11 +397,16 @@ public:
         const Mount* m = deepest(abs);
         return m && m->producer && !m->origin.empty() ? producer_path(*m, abs) : abs;
     }
+    // The same with or without a chroot: a proc mounted anywhere else.
+    [[nodiscard]] std::string produced_name(std::string abs) const {
+        const Mount* m = deepest(abs);
+        return m && m->producer && !m->origin.empty() ? producer_path(*m, abs) : abs;
+    }
     [[nodiscard]] std::string into_root(std::string_view abs) const {
         if (cur_root_.empty() || under(abs, cur_root_)) return std::string{abs};
         const Mount* best = nullptr;
-        for (const Mount& m : mounts_)
-            if (visible(m) && m.producer && !m.origin.empty() && under(m.prefix, cur_root_) &&
+        for (const Mount& m : mt_.list())
+            if (m.reach && m.producer && !m.origin.empty() && under(m.prefix, cur_root_) &&
                 under(abs, m.origin) && (!best || m.origin.size() > best->origin.size()))
                 best = &m;
         if (!best) return std::string{abs};
@@ -485,6 +496,8 @@ public:
         roots_.erase(pid);
         fd_tables_.erase(pid);
         if (pid == seeded_pid_) seeded_pid_ = 0;
+        sweep_mnt_ns();
+        sweep_detached();
     }
     [[nodiscard]] bool cwd_known(std::int32_t pid) const noexcept { return cwds_.count(pid) != 0; }
     [[nodiscard]] std::string_view cwd_of(std::int32_t pid) const noexcept {
@@ -536,7 +549,9 @@ public:
             if (c != "..") { cur += '/'; cur += c; continue; }
             if (cur.empty()) continue;   // "/.." is "/"
             at_up(cur);
-            if (cur.empty() || cur == cur_root_) continue;
+            if (cur.empty() || cur == cur_root_ ||
+                (MountTable<Producer>::detached_path(cur) && cur == MountTable<Producer>::detached_root(cur)))
+                continue;
             cur.resize(cur.rfind('/'));
         }
         return cur.empty() ? std::string{"/"} : cur;
@@ -582,6 +597,33 @@ public:
         return {};
 #else
         if (depth > 40) return {};   // ELOOP: let the host report it
+        // a mount point is no symlink, and asking /proc for itself lists every process
+        if (const Mount* m = deepest(abs); m && m->producer && m->prefix == abs) return {};
+        // Asked again and again for the same few names (an exec asks five
+        // times for the program, each a readlink per layer). Kept for the
+        // span dirlink_cache_ is: until the guest writes anything, the
+        // mounts change, or processes stop seeing one tree.
+        const bool keep = depth == 0 && cur_root_.empty() && roots_.empty() && !has_private_mounts();
+        if (keep) {
+            if (physlink_layout_ != layout_version_) {
+                physlink_cache_.clear();
+                physlink_layout_ = layout_version_;
+            }
+            if (const auto it = physlink_cache_.find(abs); it != physlink_cache_.end()) return it->second;
+        }
+        std::string out = physical_uncached(abs, depth);
+        if (keep) {
+            if (physlink_cache_.size() > 16384) physlink_cache_.clear();
+            physlink_cache_.emplace(abs, out);
+        }
+        return out;
+#endif
+    }
+    [[nodiscard]] std::string physical_uncached(const std::string& abs, int depth) const {
+#if defined(_WIN32)
+        (void)abs; (void)depth;
+        return {};
+#else
         const PathClass lc = classify(abs, false, /*follow=*/false);
         if (lc.realm != Realm2::host_backed || lc.host_path.empty()) return {};
         char tgt[PATH_MAX];
@@ -740,7 +782,7 @@ public:
             // is where a dir could be replaced by a link). Without the
             // cache this was a readlink per path component on every
             // stat and open.
-            if (for_write) { dirlink_cache_.clear(); ++dirs_version_; }
+            if (for_write) { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
             std::size_t end = 0;
             bool clean = true;
             bool parent_in_upper = !m->upper.empty() && rel.find('/') == std::string_view::npos;
@@ -1004,11 +1046,23 @@ public:
     // Records the guest path bound to a real (forwarded) fd, so readlinkat,
     // getdents, and fd-relative openat can recover the path. The fd number is
     // the REAL host fd the child holds (redirect/inject both yield real fds).
-    void bind_fd(int fd, std::string abs) { fds().paths[fd] = std::move(abs); }
-    void unbind_fd(int fd) { auto& t = fds(); t.paths.erase(fd); t.dirs.erase(fd); t.ll_layers.erase(fd); }
+    void bind_fd(int fd, std::string abs) { auto& t = fds(); t.paths[fd] = std::move(abs); t.quiet.erase(fd); fd_changed(cur_pid_, t, fd); }
+    void unbind_fd(int fd) {
+        auto& t = fds();
+        t.paths.erase(fd); t.dirs.erase(fd); t.ll_layers.erase(fd); t.quiet.erase(fd);
+        fd_changed(cur_pid_, t, fd);
+    }
+    // An fd whose use makes no fanotify events (one an event handed out).
+    void set_fd_quiet(int fd) { auto& t = fds(); t.quiet.insert(fd); fd_changed(cur_pid_, t, fd); }
+    [[nodiscard]] bool fd_quiet(int fd) const { return fds().quiet.count(fd) != 0; }
     // How many landlock layers the caller had when it opened `fd` (0 if it
     // had none, or we never saw the open). The file keeps those rights.
-    void set_fd_ll_layers(int fd, std::uint32_t n) { if (n) fds().ll_layers[fd] = n; }
+    void set_fd_ll_layers(int fd, std::uint32_t n) {
+        if (!n) return;
+        auto& t = fds();
+        t.ll_layers[fd] = n;
+        fd_changed(cur_pid_, t, fd);
+    }
     [[nodiscard]] std::uint32_t fd_ll_layers(int fd) const {
         const auto& t = fds();
         auto it = t.ll_layers.find(fd);
@@ -1032,6 +1086,8 @@ public:
             t.ll_layers[to] = it->second;
         else
             t.ll_layers.erase(to);
+        if (t.quiet.count(from)) t.quiet.insert(to); else t.quiet.erase(to);
+        fd_changed(cur_pid_, t, to);
     }
     [[nodiscard]] std::string_view path_of_fd(int fd) const {
         const auto& t = fds();
@@ -1110,9 +1166,11 @@ public:
         t.paths.erase(fd);
         t.dirs.erase(fd);
         t.ll_layers.erase(fd);
-        if (!path) return;
-        t.paths[fd] = *path;
-        if (lazy_dir) t.dirs[fd] = DirStream{{}, 0, *path, 0};
+        if (path) {
+            t.paths[fd] = *path;
+            if (lazy_dir) t.dirs[fd] = DirStream{{}, 0, *path, 0};
+        }
+        fd_changed(pid, t, fd);
     }
     // Every fd with a recorded path in process `pid` (no change of the
     // current pid, which has side effects: a first sight seeds the cwd).
@@ -1121,6 +1179,28 @@ public:
         if (t == fd_tables_.end()) return;
         for (const auto& [fd, p] : t->second.paths) f(fd, p);
     }
+    // Every fd number process `pid`'s table holds anything for: a path, a
+    // listing, landlock layers, the quiet mark. For any other number a close
+    // or a dup changes nothing here.
+    template <class F> void for_each_held_fd_in(std::int32_t pid, F&& f) const {
+        auto t = fd_tables_.find(pid);
+        if (t == fd_tables_.end()) return;
+        for (const auto& [fd, p] : t->second.paths) f(fd);
+        for (const auto& [fd, d] : t->second.dirs) f(fd);
+        for (const auto& [fd, n] : t->second.ll_layers) f(fd);
+        for (const int fd : t->second.quiet) f(fd);
+    }
+    [[nodiscard]] bool has_fd_table(std::int32_t pid) const { return fd_tables_.count(pid) != 0; }
+    // Is a path all the table has for fd `fd` of process `pid`: no listing,
+    // no landlock layers, no quiet mark? (Then a dup of it is its path again.)
+    [[nodiscard]] bool fd_only_named_in(std::int32_t pid, int fd) const {
+        auto t = fd_tables_.find(pid);
+        if (t == fd_tables_.end()) return false;
+        const FdTable& f = t->second;
+        return f.paths.count(fd) && !f.dirs.count(fd) && !f.ll_layers.count(fd) && !f.quiet.count(fd);
+    }
+    // Told (pid, fd, holds anything now) whenever that may have changed.
+    void set_on_fd_change(std::function<void(std::int32_t, int, bool)> f) { on_fd_change_ = std::move(f); }
 
     // -- Per-process state that a fork must carry to the child --------------
     // A backend that forks by spawning a FRESH process (macOS: see
@@ -1202,25 +1282,35 @@ public:
         std::unordered_map<int, std::string> paths;
         std::unordered_map<int, DirStream> dirs;
         std::unordered_map<int, std::uint32_t> ll_layers;   // see fd_ll_layers
+        std::unordered_set<int> quiet;                      // see set_fd_quiet
         // A fork copies the fd table but each copy has its OWN file offset
         // for a virtual directory stream, so the child starts fresh streams.
         [[nodiscard]] FdTable copy_for_fork() const {
             FdTable t;
             t.paths = paths;
             t.ll_layers = ll_layers;
+            t.quiet = quiet;
             for (const auto& [fd, d] : dirs)
                 t.dirs[fd] = DirStream{d.entries, d.pos, d.lazy, d.byte_off};
             return t;
         }
     };
     [[nodiscard]] FdTable& fds() const { return fd_tables_[cur_pid_]; }
+    void fd_changed(std::int32_t pid, const FdTable& t, int fd) const {
+        if (on_fd_change_)
+            on_fd_change_(pid, fd, t.paths.count(fd) || t.dirs.count(fd) || t.ll_layers.count(fd) || t.quiet.count(fd));
+    }
 
     void bind_dir(int fd, std::vector<VirtualDirent> entries) {
-        fds().dirs[fd] = DirStream{std::move(entries), 0, {}, 0};
+        auto& t = fds();
+        t.dirs[fd] = DirStream{std::move(entries), 0, {}, 0};
+        fd_changed(cur_pid_, t, fd);
     }
     // Bind an overlaid host directory whose union is computed on demand.
     void bind_lazy_dir(int fd, std::string abs) {
-        fds().dirs[fd] = DirStream{{}, 0, std::move(abs), 0};
+        auto& t = fds();
+        t.dirs[fd] = DirStream{{}, 0, std::move(abs), 0};
+        fd_changed(cur_pid_, t, fd);
     }
     [[nodiscard]] bool is_virtual_dir_fd(int fd) const {
         return fds().dirs.count(fd) != 0;
@@ -1232,19 +1322,13 @@ public:
     [[nodiscard]] MountOf mount_of(std::string_view abs) const {
         const Mount* m = deepest(abs);
         if (!m) return {};
-        const auto idx = static_cast<std::uint64_t>(m - mounts_.data());
-        return {idx + 21, abs == m->prefix};
+        return {m->id, abs == m->prefix};
     }
-    // The mounts the guest made that the current process sees, as it names
-    // them, with the ids mount_of gives.
-    template <class F> void for_each_guest_mount(F&& f) const {
-        for (std::size_t i = 0; i < mounts_.size(); ++i) {
-            const Mount& m = mounts_[i];
-            if (!m.guest || !visible(m)) continue;
-            const auto at = as_seen(m.prefix);
-            if (!at) continue;
-            f(i + 21, *at, m.host_base.find("linuxity-tmpfs-") != std::string::npos, m.ro, m.origin);
-        }
+    // Every mount of a namespace, for its mount table: f(mount, the path the
+    // current process knows it by).
+    template <class F> void for_each_mount(std::uint64_t ns, F&& f) const {
+        for (const Mount& m : mt_.of(ns))
+            if (const auto at = as_seen(m.prefix)) f(m, *at);
     }
     // Every host directory that backs guest path `abs`: an overlay's upper
     // and lower, a bind's one dir. Empty for our virtual trees. A sandbox
@@ -1298,8 +1382,8 @@ public:
             if (host.substr(0, base.size()) != base) return false;
             return host.size() == base.size() || host[base.size()] == '/';
         };
-        for (const Mount& m : mounts_) {
-            if (!visible(m)) continue;
+        for (const Mount& m : mt_.list()) {
+            if (!m.reach) continue;
             if (under(m.upper) && m.upper.size() > best_len) {
                 best = &m; best_len = m.upper.size(); via_upper = true;
             }
@@ -1318,152 +1402,148 @@ public:
     // was never mounted is EINVAL, and that is how a program tests whether
     // it holds a mount -- answering 0 to everything told it yes always.
     [[nodiscard]] bool is_mount_point(std::string_view abs) const {
-        const std::string n = normalize(abs);
-        for (const Mount& m : mounts_)
-            if (m.prefix == n && visible(m)) return true;
-        return false;
+        return mt_.at(normalize(abs)) != nullptr;
     }
 
-    // -- mounts the guest makes, private to its mount namespace -------------
-    [[nodiscard]] bool is_guest_mount(std::string_view prefix, std::uint64_t ns) const {
-        const std::string n = normalize(prefix);
-        for (const Mount& m : mounts_)
-            if (m.guest && m.mnt_ns == ns && m.prefix == n) return true;
-        return false;
+    // -- mounts the guest makes (kernel/mount_table.hpp) ---------------------
+    using Table = MountTable<Producer>;
+    using Tree = typename Table::List;
+    [[nodiscard]] const Table& mount_table() const noexcept { return mt_; }
+    // Every fd whose name we know, of every process: f(pid, fd, path).
+    template <class F> void for_each_fd(F&& f) const {
+        for (const auto& [pid, t] : fd_tables_) for (const auto& [fd, p] : t.paths) f(pid, fd, p);
+    }
+    // Whoever has a file or directory at or under `at` in use: f(pid, fd),
+    // fd -1 for a current directory.
+    template <class F> void for_each_use(std::string_view at, F&& f) const {
+        for (const auto& [pid, c] : cwds_) if (under(c, at)) f(pid, -1);
+        for (const auto& [pid, t] : fd_tables_)
+            for (const auto& [fd, p] : t.paths) if (under(p, at)) f(pid, fd);
     }
     // The current call's mount namespace (0 = the initial one).
-    void set_current_mnt_ns(std::uint64_t ns) const noexcept {
-        cur_mnt_ns_ = ns;
-        cur_pivoted_ = ns != 0 && pivoted_.count(ns) != 0;
-    }
-    [[nodiscard]] std::uint64_t current_mnt_ns() const noexcept { return cur_mnt_ns_; }
-    // A new mount namespace starts as a copy of its parent's guest mounts.
+    void set_current_mnt_ns(std::uint64_t ns) const { mt_.select(ns); }
+    [[nodiscard]] std::uint64_t current_mnt_ns() const noexcept { return mt_.selected(); }
+    // A new mount namespace starts as a copy of its parent's; the ones no
+    // process is in any more go.
     void clone_mnt_ns(std::uint64_t parent, std::uint64_t child) {
-        mnt_parent_[child] = parent;
-        if (pivoted_.count(parent)) pivoted_.insert(child);
-        std::vector<Mount> copies;
-        for (const auto& m : mounts_)
-            if (m.guest && m.mnt_ns == parent) {
-                Mount c = m;
-                c.mnt_ns = child;
-                copies.push_back(std::move(c));
-            }
-        for (auto& c : copies) mounts_.push_back(std::move(c));
+        sweep_mnt_ns();
+        mt_.clone_ns(parent, child);
         ++layout_version_;
     }
-    // Mount a real host directory at a guest path, seen only in mount
-    // namespace `ns` (a tmpfs is a fresh scratch dir; a bind is its source).
-    void mount_guest(std::string prefix, std::string host_dir, std::uint64_t ns, bool ro = false) {
-        prefix = normalize(prefix);
-        Mount m{std::move(prefix), std::move(host_dir), {}, {}, ns, true};
-        m.ro = ro;
-        mounts_.push_back(std::move(m));
-        ++layout_version_;
+    // Says whether some process is in a mount namespace.
+    void set_mnt_ns_probe(std::function<bool(std::uint64_t)> f) { mnt_ns_probe_ = std::move(f); }
+    void sweep_mnt_ns() {
+        if (mt_.only_initial() || !mnt_ns_probe_) return;
+        const auto in_use = [&](std::uint64_t ns) {
+            if (mnt_ns_probe_(ns)) return true;
+            const std::string name = "mnt:[" + std::to_string(ns) + "]";   // an fd keeps it too
+            for (const auto& [pid, t] : fd_tables_)
+                for (const auto& [fd, p] : t.paths) if (p == name) return true;
+            return false;
+        };
+        if (mt_.sweep_ns(in_use)) ++layout_version_;
     }
-    // Bind guest path `src` at `target` in `ns` by copying the mount that
-    // holds it (a virtual tree like /proc, or an overlay) instead of naming
-    // one host dir. `rec` brings the mounts under `src` along.
-    bool bind_guest(std::string_view src, std::string target, std::uint64_t ns, bool rec) {
-        src = trim_root(src);
-        target = normalize(target);
-        const Mount* m = deepest(src);
-        if (!m) return false;
-        std::vector<Mount> add;
-        add.push_back(sub_mount(*m, src, target, ns));
-        if (rec)
-            for (const Mount& c : mounts_)
-                if (&c != m && visible(c) && strictly_under(c.prefix, src))
-                    add.push_back(sub_mount(c, c.prefix, join_guest(target, c.prefix.substr(src.size())), ns));
-        for (auto& a : add) mounts_.push_back(std::move(a));
-        ++layout_version_;
-        return true;
+    // A filesystem of its own: a scratch dir (tmpfs), which goes with the last
+    // mount of it, or a copy of the one linuxity serves at `origin` (proc).
+    [[nodiscard]] Tree new_scratch(std::string host_dir, std::string fstype, std::string source) {
+        Mount m;
+        m.prefix = "/";
+        m.host_base = host_dir;
+        m.fstype = std::move(fstype);
+        m.source = std::move(source);
+#if defined(__linux__)
+        m.scratch = std::shared_ptr<void>(nullptr, [dir = std::move(host_dir), owner = ::getpid()](void*) {
+            std::error_code ec;
+            if (::getpid() == owner) std::filesystem::remove_all(dir, ec);
+        });
+#endif
+        return mt_.fresh(std::move(m));
     }
-    // A fresh instance of one of our filesystems (mount -t proc at
-    // `target`): a copy of the initial namespace's mount at `origin`.
-    bool mount_like(std::string_view origin, std::string target, std::uint64_t ns) {
+    // ...or one a producer of its own serves, which knows its root as `origin`
+    [[nodiscard]] Tree new_produced(Producer p, std::string origin, std::string fstype, std::string source) {
+        Mount m;
+        m.prefix = "/";
+        m.producer = std::move(p);
+        m.origin = std::move(origin);
+        m.fstype = std::move(fstype);
+        m.source = std::move(source);
+        return mt_.fresh(std::move(m));
+    }
+    [[nodiscard]] Tree new_like(std::string_view origin, std::string fstype, std::string source) {
         const Mount* best = nullptr;
-        for (const Mount& m : mounts_)
-            if (m.mnt_ns == 0 && m.producer && under(origin, m.prefix) &&
-                (!best || m.prefix.size() >= best->prefix.size()))
+        for (const Mount& m : mt_.initial())
+            if (m.producer && !m.guest && under(origin, m.prefix) && (!best || m.prefix.size() >= best->prefix.size()))
                 best = &m;
-        if (!best) return false;
-        Mount c = sub_mount(*best, origin, normalize(target), ns);
-        mounts_.push_back(std::move(c));
-        ++layout_version_;
-        return true;
+        if (!best) return {};
+        Mount c = Table::sub_mount(*best, origin, "/");
+        c.fstype = std::move(fstype);
+        c.source = std::move(source);
+        c.shared = c.master = 0;
+        c.unbindable = false;
+        c.attrs = 0;
+        return mt_.fresh(std::move(c));
     }
-    // Remove the newest guest mount at `prefix` in `ns`. `detach` takes the
-    // mounts stacked on it too; without it those make the unmount EBUSY.
-    Errno umount_guest(std::string_view prefix, std::uint64_t ns, bool detach = true) {
-        const std::string n = normalize(prefix);
-        for (std::size_t i = mounts_.size(); i-- > 0;) {
-            if (!(mounts_[i].guest && mounts_[i].prefix == n && mounts_[i].mnt_ns == ns)) continue;
-            std::vector<std::size_t> kids;
-            for (std::size_t j = i + 1; j < mounts_.size(); ++j)
-                if (mounts_[j].mnt_ns == ns && under(mounts_[j].prefix, n)) kids.push_back(j);
-            if (!kids.empty() && !detach) return Errno::ebusy;
-            for (auto k = kids.rbegin(); k != kids.rend(); ++k)
-                mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(*k));
-            mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(i));
-            ++layout_version_;
-            return Errno::ok;
-        }
-        return Errno::einval;
+    [[nodiscard]] Tree copy_tree(std::string_view src, bool rec) {
+        return mt_.clone_tree(trim_root(src), rec, "/");
     }
-    // MS_MOVE: the guest mount at `src` and those under it move to `target`.
-    bool move_guest(std::string_view src, std::string target, std::uint64_t ns) {
-        const std::string s = normalize(src);
-        target = normalize(target);
-        bool found = false;
-        for (const auto& m : mounts_) found |= m.mnt_ns == ns && m.prefix == s;
-        if (!found) return false;
-        for (auto& m : mounts_)
-            if (m.mnt_ns == ns && under(m.prefix, s)) {
-                if (m.producer && m.origin.empty()) m.origin = m.prefix;
-                m.prefix = join_guest(target, s == "/" ? std::string_view{m.prefix}
-                                                        : std::string_view{m.prefix}.substr(s.size()));
-            }
-        ++layout_version_;
-        return true;
+    Errno attach_tree(Tree t, std::string_view target, bool beneath = false) {
+        return changed(mt_.attach(std::move(t), normalize(target), beneath));
     }
-    // Set or clear read-only on the newest mount at `prefix` in `ns`, or on
-    // every mount at and under it with `rec`. False if it isn't a mount.
-    bool set_mount_ro(std::string_view prefix, std::uint64_t ns, bool ro, bool rec) {
-        const std::string n = normalize(prefix);
-        Mount* top = nullptr;
-        for (auto& m : mounts_)
-            if (m.mnt_ns == ns && m.prefix == n) top = &m;
-        if (!top) return false;
-        top->ro = ro;
-        if (rec)
-            for (auto& m : mounts_)
-                if (m.mnt_ns == ns && under(m.prefix, n)) m.ro = ro;
+    // MS_MOVE, move_mount(2). Whoever has a detached tree open keeps it by
+    // its new name.
+    Errno move_mount(std::string_view src, std::string_view target, bool beneath = false) {
+        const std::string from = normalize(src), to = normalize(target);
+        const Errno e = changed(mt_.move(from, to, beneath));
+        if (e == Errno::ok && Table::detached_path(from)) moved(from, to);
+        return e;
+    }
+    // `detach` takes the mounts stacked on it too; without it they are EBUSY.
+    Errno umount_guest(std::string_view at, bool detach = true) {
+        return changed(mt_.unmount(normalize(at), detach));
+    }
+    Errno set_mount_attrs(std::string_view at, std::uint32_t set, std::uint32_t clear, bool rec) {
+        return changed(mt_.change(normalize(at), rec, [&](Mount& m) { m.attrs = (m.attrs & ~clear) | set; }));
+    }
+    Errno set_propagation(std::string_view at, Propagation to, bool rec) {
+        return changed(mt_.set_propagation(normalize(at), to, rec));
+    }
+    Errno join_mount_group(std::string_view from, std::string_view to) {
+        return changed(mt_.join_group(normalize(from), normalize(to)));
+    }
+    // Keep a tree unmounted for as long as some fd is bound to the path
+    // this returns.
+    [[nodiscard]] std::string keep_detached(Tree t) {
+        sweep_detached();
+        (void)changed(Errno::ok);
+        return mt_.keep_detached(std::move(t));
+    }
+    void sweep_detached() {
+        if (!mt_.any_detached()) return;
+        std::set<std::string, std::less<>> held;
+        const auto note = [&](const std::string& p) {
+            if (Table::detached_path(p)) held.emplace(Table::detached_root(p));
+        };
+        for (const auto& [pid, t] : fd_tables_) for (const auto& [fd, p] : t.paths) note(p);
+        for (const auto& [pid, c] : cwds_) note(c);
+        mt_.sweep_detached([&](std::string_view r) { return held.count(r) != 0; });
         ++layout_version_;
-        return true;
     }
     // Is the mount holding `abs` read-only?
-    [[nodiscard]] bool read_only(std::string_view abs) const {
+    [[nodiscard]] bool read_only(std::string_view abs) const { return (mount_attrs(abs) & mnt_attr::kRdonly) != 0; }
+    [[nodiscard]] std::uint32_t mount_attrs(std::string_view abs) const {
         const Mount* m = deepest(abs);
-        return m && m->ro;
+        return m ? m->attrs : 0;
     }
 
-    // pivot_root in mount namespace `ns`: the mounts under `new_root` move
-    // up to "/", everything else goes under `put_old`. After the first
-    // pivot the namespace no longer sees the shared mounts, only its copies.
-    // `pids` are the tasks whose cwd and fd paths get renamed to match.
-    Errno pivot_root(std::uint64_t ns, std::string new_root, std::string put_old,
-                     const std::vector<std::int32_t>& pids) {
-        if (ns == 0) return Errno::eperm;
+    // pivot_root: the mounts under `new_root` move up to "/", everything
+    // else goes under `put_old`. `pids` are the tasks whose cwd and fd paths
+    // get renamed to match.
+    Errno pivot_root(std::string new_root, std::string put_old, const std::vector<std::int32_t>& pids) {
         new_root = normalize(new_root);
         put_old = normalize(put_old);
-        if (new_root == "/") return Errno::ebusy;
         // inside a chroot it is that root that is swapped, not the tree's
         const std::string in = cur_root_;
-        if (deepest(new_root) == deepest(in.empty() ? "/" : in)) return Errno::ebusy;
-        if (!is_mount_point(new_root)) return Errno::einval;
-        if (!under(put_old, new_root)) return Errno::einval;
-        const std::string old_at = put_old.size() == new_root.size()
-            ? std::string{"/"} : put_old.substr(new_root.size());
+        const std::string old_at = strictly_below(put_old, new_root) ? put_old.substr(new_root.size()) : std::string{"/"};
         auto renamed = [&](const std::string& p) {
             if (under(p, new_root))
                 return p.size() == new_root.size() ? std::string{"/"} : p.substr(new_root.size());
@@ -1471,40 +1551,15 @@ public:
                 return join_guest(old_at, p.size() == in.size() ? std::string{"/"} : p.substr(in.size()));
             return join_guest(old_at, p);
         };
-        std::vector<Mount> keep, old;
-        for (Mount& m : mounts_) {
-            if (!visible(m)) { keep.push_back(std::move(m)); continue; }
-            if (m.mnt_ns == ns && m.producer && m.origin.empty()) m.origin = m.prefix;
-            if (m.mnt_ns == ns && under(m.prefix, new_root)) {
-                m.prefix = renamed(m.prefix);
-                keep.push_back(std::move(m));
-            } else if (m.mnt_ns == ns) {
-                m.prefix = renamed(m.prefix);
-                old.push_back(std::move(m));
-            } else {
-                // a shared mount: this namespace gets its own copy
-                Mount c = m;
-                if (c.producer && c.origin.empty()) c.origin = c.prefix;
-                c.prefix = renamed(c.prefix);
-                c.mnt_ns = ns;
-                c.guest = true;
-                old.push_back(std::move(c));
-                keep.push_back(std::move(m));
-            }
-        }
-        // the old root lands last, so at put_old == new_root it sits on top
-        for (auto& m : old) keep.push_back(std::move(m));
-        mounts_ = std::move(keep);
-        pivoted_.insert(ns);
-        ++layout_version_;
-        set_current_mnt_ns(cur_mnt_ns_);
+        if (const Errno e = changed(mt_.pivot(new_root, put_old, in.empty() ? "/" : in, renamed)); e != Errno::ok)
+            return e;
         for (const std::int32_t pid : pids) {
             if (auto it = cwds_.find(pid); it != cwds_.end()) it->second = renamed(it->second);
             if (auto it = roots_.find(pid); it != roots_.end())
                 if (it->second = it->second == in ? "/" : renamed(it->second); it->second == "/") roots_.erase(it);
             if (auto it = fd_tables_.find(pid); it != fd_tables_.end()) {
                 for (auto& [fd, p] : it->second.paths)
-                    if (!p.empty() && p.front() == '/') p = renamed(p);
+                    if (!p.empty() && p.front() == '/' && !Table::detached_path(p)) p = renamed(p);
                 for (auto& [fd, d] : it->second.dirs)
                     if (!d.lazy.empty()) d.lazy = renamed(d.lazy);
             }
@@ -1538,7 +1593,7 @@ public:
             if (abs.substr(0, base.size()) != base) return false;
             return abs[base.size()] == '/';
         };
-        for (const Mount& m : mounts_)
+        for (const Mount& m : mt_.list())
             if (under(m.host_base) || under(m.upper)) return true;
         return false;
     }
@@ -1564,53 +1619,42 @@ private:
     bool          fifos_emulated_{false};
     std::uint64_t instance_id_{0};
 
-    struct Mount {
-        std::string prefix;      // absolute guest prefix
-        std::string host_base;   // real (lower) dir; empty for virtual mounts
-        std::string upper;       // writable overlay upper dir; empty = no COW
-        Producer    producer;    // set for virtual mounts
-        std::uint64_t mnt_ns{0}; // the mount namespace that sees it; 0 = everyone
-        bool        guest{false}; // mounted by the guest (umount may remove it)
-        bool        ro{false};    // writes through it are EROFS
-        // the path the producer knows `prefix` as, when the mount was moved
-        // or bound somewhere else; empty = prefix
-        std::string origin{};
-    };
+    using Mount = MountEntry<Producer>;
+    Errno changed(Errno e) {
+        if (e != Errno::ok) return e;
+        ++layout_version_;
+        if (!meta_.has_key()) meta_.set_key([this](const std::string& p) { return record_key(p); });
+        return e;
+    }
+    // The name a file's recorded mode and owner are kept under. One reached
+    // through a mount the guest made is named as linuxity's own mounts name
+    // it (a bind of the rootfs), or by its scratch dir (a tmpfs).
+    [[nodiscard]] std::string record_key(const std::string& abs) const {
+        const Mount* m = deepest(abs);
+        if (!m || !m->guest || m->producer) return abs;
+        const std::string host = Table::join(m->host_base, Table::below(abs, m->prefix));
+        const Mount* own = nullptr;
+        for (const Mount& b : mt_.initial())
+            if (!b.guest && !b.producer && under(host, b.host_base) &&
+                (!own || b.host_base.size() > own->host_base.size()))
+                own = &b;
+        return own ? Table::join(own->prefix, Table::below(host, own->host_base))
+                   : std::string{MetaStore::kScratch} + host;
+    }
     // What the producer of `m` calls guest path `abs`.
     [[nodiscard]] static std::string producer_path(const Mount& m, std::string_view abs) {
-        if (m.origin.empty()) return std::string{abs};
-        std::string_view rel = abs;
-        rel.remove_prefix(m.prefix == "/" ? 0 : std::min(rel.size(), m.prefix.size()));
-        if (rel.empty() || rel == "/") return m.origin;
-        return m.origin == "/" ? std::string{rel} : m.origin + std::string{rel};
+        return MountTable<Producer>::producer_path(m, abs);
     }
     [[nodiscard]] Result<VirtualFile> run_producer(const Mount& m, std::string_view abs) const {
         if (m.origin.empty()) return m.producer(abs);
         return m.producer(producer_path(m, abs));
     }
-    // `m` seen from guest path `src` (at or under its prefix), mounted at `at`.
-    [[nodiscard]] static Mount sub_mount(const Mount& m, std::string_view src, std::string at,
-                                         std::uint64_t ns) {
-        Mount c = m;
-        std::string rel{src.substr(m.prefix == "/" ? 0 : std::min(src.size(), m.prefix.size()))};
-        if (rel == "/") rel.clear();
-        if (m.producer) {
-            c.origin = producer_path(m, src);
-        } else if (!rel.empty()) {
-            c.host_base = join_host(m.host_base, rel.substr(1));
-            if (!c.upper.empty()) c.upper = join_host(m.upper, rel.substr(1));
-        }
-        c.prefix = std::move(at);
-        c.mnt_ns = ns;
-        c.guest = true;
-        return c;
-    }
     [[nodiscard]] static bool under(std::string_view p, std::string_view dir) {
         if (dir == "/") return true;
         return p.starts_with(dir) && (p.size() == dir.size() || p[dir.size()] == '/');
     }
-    [[nodiscard]] static bool strictly_under(std::string_view p, std::string_view dir) {
-        return p.size() > dir.size() && under(p, dir);
+    [[nodiscard]] static bool strictly_below(std::string_view p, std::string_view dir) {
+        return MountTable<Producer>::strictly_under(p, dir);
     }
     [[nodiscard]] static std::string join_guest(std::string_view dir, std::string_view p) {
         if (dir == "/") return std::string{p.empty() ? "/" : p};
@@ -1621,18 +1665,6 @@ private:
         while (p.size() > 1 && p.back() == '/') p.remove_suffix(1);
         return p;
     }
-    // A mount namespace as a copy of its parent's guest mounts: a fork of
-    // the table, so later mounts on either side stay private.
-    std::map<std::uint64_t, std::uint64_t> mnt_parent_;
-    mutable std::uint64_t cur_mnt_ns_{0};
-    // namespaces that pivot_root'ed away from the shared mounts
-    std::set<std::uint64_t> pivoted_;
-    mutable bool cur_pivoted_{false};
-    [[nodiscard]] bool visible(const Mount& m) const {
-        if (m.mnt_ns == 0) return !cur_pivoted_;
-        return m.mnt_ns == cur_mnt_ns_;
-    }
-
     static std::string join_host(std::string_view base, std::string_view rel) {
         std::string p{base};
         if (!rel.empty()) {
@@ -2177,25 +2209,17 @@ private:
         }
     }
 
-    [[nodiscard]] const Mount* deepest(std::string_view abs) const {
-        const Mount* best = nullptr;
-        std::size_t best_len = 0;
-        for (const auto& m : mounts_) {
-            if (!visible(m)) continue;
-            const std::string& pre = m.prefix;
-            bool match = pre == "/" ? true
-                : (abs.starts_with(pre) &&
-                   (abs.size() == pre.size() || abs[pre.size()] == '/'));
-            if (match && pre.size() >= best_len) { best = &m; best_len = pre.size(); }
-        }
-        return best;
-    }
+    [[nodiscard]] const Mount* deepest(std::string_view abs) const { return mt_.deepest(abs); }
 
-    std::vector<Mount> mounts_;
+    mutable MountTable<Producer> mt_;
+    std::function<bool(std::uint64_t)> mnt_ns_probe_;
     // directory -> symlink answers for classify_impl's parent walk (keyed by
     // guest path + the mount's dirs); cleared on any write
     struct DirProbe { Probe first; std::string second; bool third; };
     mutable std::unordered_map<std::string, DirProbe> dirlink_cache_;
+    // guest path -> what physical_if_symlink says of it
+    mutable std::unordered_map<std::string, std::string> physlink_cache_;
+    mutable std::uint64_t physlink_layout_{~0ull};
 public:
     // -- hooks for the in-guest handler -----------------------------------
     // Called with a guest directory whose whole path the parent walk found
@@ -2211,7 +2235,7 @@ public:
             return !base.empty() && host.starts_with(base) &&
                    (host.size() == base.size() || host[base.size()] == '/');
         };
-        for (const auto& m : mounts_)
+        for (const auto& m : mt_.list())
             if (!m.upper.empty() && (under(m.host_base) || under(m.upper))) return true;
         return false;
     }
@@ -2220,7 +2244,7 @@ public:
     // private /tmp, or a tmpfs the guest mounted? The guest's users are the
     // only ones there, so its modes and owners are theirs to be judged by.
     [[nodiscard]] bool in_scratch(std::string_view host) const {
-        for (const auto& m : mounts_) {
+        for (const auto& m : mt_.list()) {
             const std::string_view b{m.host_base};
             if (b.substr(b.rfind('/') + 1).starts_with("linuxity-tmp") && under(host, b)) return true;
         }
@@ -2244,21 +2268,16 @@ public:
     template <class F> void for_each_whiteout(F&& f) const { for (const auto& w : whiteouts_) f(w); }
     // The mounts every namespace sees: prefix, lower, upper, virtual.
     template <class F> void for_each_shared_mount(F&& f) const {
-        if (!pivoted_.empty()) return;
-        for (std::size_t i = 0; i < mounts_.size(); ++i) {
-            const Mount& m = mounts_[i];
-            if (m.mnt_ns != 0) continue;
-            f(m.prefix, m.host_base, m.upper, static_cast<bool>(m.producer), m.ro,
-              !m.origin.empty(), static_cast<std::uint64_t>(i));
-        }
+        for (const Mount& m : mt_.initial())
+            if (m.reach)
+                f(m.prefix, m.host_base, m.upper, static_cast<bool>(m.producer), m.ro() || m.guest, !m.origin.empty(), m.id);
     }
-    // Does any mount namespace other than the initial one have mounts?
-    [[nodiscard]] bool has_private_mounts() const {
-        for (const Mount& m : mounts_) if (m.mnt_ns != 0) return true;
-        return !pivoted_.empty();
-    }
+    // Are there mounts the in-guest handler can't describe: another
+    // namespace's, or a tree only an fd knows?
+    [[nodiscard]] bool has_private_mounts() const { return !mt_.only_initial() || mt_.any_detached(); }
 private:
     std::function<void(std::string_view, bool)> on_clean_dir_;
+    std::function<void(std::int32_t, int, bool)> on_fd_change_;
     mutable std::uint64_t layout_version_{0};
     mutable std::uint64_t dirs_version_{0};
     std::vector<std::string>* whiteout_log_{nullptr};

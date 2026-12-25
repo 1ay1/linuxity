@@ -29,6 +29,9 @@
 
 #include "linuxity/conform/arch.hpp"
 #include "linuxity/host/stdio.hpp"
+#if defined(__linux__)
+#include <sys/utsname.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <unistd.h>
@@ -61,7 +64,7 @@ public:
     std::uint64_t swap_total{0};
 
     // -- Identity ----------------------------------------------------------
-    std::string   release{"6.6.0-linuxity"};   // uname -r, /proc/version
+    std::string   release{default_release()};  // uname -r, /proc/version
     std::string   nodename{"linuxity"};        // hostname
     // uname -m. The guest runs natively, so this IS the host's ISA -- a
     // literal here told an aarch64 guest it was on x86_64, which breaks any
@@ -164,6 +167,21 @@ public:
 #endif
         return swap_total;
     }
+    // The kernel to say we are. Most calls run on the host's, so it is that
+    // version, but not past 6.18, the newest whose calls linuxity all has,
+    // and at least 6.6: what an older host lacks, programs ask for and find
+    // missing.
+    [[nodiscard]] static std::string default_release() {
+        int minor = 6;
+#if defined(__linux__)
+        struct ::utsname u{};
+        int a = 0, b = 0;
+        if (::uname(&u) == 0 && std::sscanf(u.release, "%d.%d", &a, &b) == 2)
+            minor = a > 6 ? 18 : a == 6 ? std::clamp(b, 6, 18) : 6;
+#endif
+        return "6." + std::to_string(minor) + ".0-linuxity";
+    }
+
     // One field of the host's /proc/meminfo, in kB, read live.
     [[nodiscard]] static std::optional<std::uint64_t> host_meminfo_kb(std::string_view key) {
         std::FILE* f = host::fopen_cloexec("/proc/meminfo", "r");

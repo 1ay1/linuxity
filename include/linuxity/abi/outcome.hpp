@@ -61,9 +61,10 @@ struct Scrub {
     Layout      layout;
     UAddr       buf;
     std::string guest_path;  // normalized guest path; key into shadow metadata
+    bool        unique_mount{false};   // statx asked for the mount's unique id
 
-    Scrub(Layout l, UAddr b, std::string gp)
-        : layout{l}, buf{b}, guest_path{std::move(gp)} {}
+    Scrub(Layout l, UAddr b, std::string gp, bool um = false)
+        : layout{l}, buf{b}, guest_path{std::move(gp)}, unique_mount{um} {}
 };
 
 // A path argument to rewrite: which arg register holds the `char*`, and the
@@ -131,6 +132,9 @@ struct Virtualize {
     // a fault) its result is the answer.
     struct WaitCall { Sysno nr; std::array<std::uint64_t, 6> a; };
     std::optional<WaitCall> wait_call{};
+    // ...for a call whose success means "look again" (a read of an eventfd),
+    // and which a signal interrupts as it would the guest's own
+    bool wait_any{false};
 
     constexpr explicit Virtualize(std::int64_t v) noexcept : ret{v} {}
     [[nodiscard]] static constexpr Virtualize retry_after(std::int64_t ns) noexcept {
@@ -231,6 +235,8 @@ struct Inject {
     // A virtual directory's backing: the host's /proc, /sys or /dev, whose
     // real entries never show (getdents is ours). Empty = a temp dir.
     std::string            dir_host{};
+    // Whatever is written to it is refused (EPERM): a uid_map set once.
+    bool                   refuse_writes{false};
     std::optional<ArgBlob> blob{};
 
     Inject(int pa, std::vector<std::byte> c, bool dir = false, bool keep = false,
@@ -279,6 +285,10 @@ struct ExecInterp {
     std::vector<std::string> prefix{};
     // argv tokens APPENDED after the program's own arguments.
     std::vector<std::string> extra_args{};
+    // The loader takes `--argv0 NAME`: the program then sees the argv[0] its
+    // caller gave (a login shell's "-bash", `sh -c`'s $0) and not the path it
+    // was found by.
+    bool keep_argv0{false};
 
     ExecInterp(int pa, std::string ih, std::string pg)
         : path_arg{pa}, interp_host{std::move(ih)}, prog_guest{std::move(pg)} {}
@@ -366,6 +376,9 @@ struct GuestCalls {
     std::function<void(std::int64_t)> done{};
     // called while the task is still stopped, before it runs on
     std::function<void(std::int64_t)> before_resume{};
+    // called while the task is still stopped, with every step's result; what
+    // it returns is the call's. With it a failing step doesn't end the chain.
+    std::function<std::int64_t(const std::vector<std::int64_t>&)> finish{};
 };
 
 // EXITED - the guest asked to terminate. Carries the status, nothing else.

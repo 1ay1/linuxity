@@ -75,6 +75,20 @@ static const struct Step kSteps[] = {
     {"mount",          "mount with a bogus filesystem type is ENODEV"},
     {"mount",          "mount of a missing source is ENOENT"},
     {"umount2",        "umount2 the tmpfs"},
+    {"fsopen",          "fsopen, fsconfig, fsmount and move_mount put a tmpfs in place"},
+    {"fsconfig",        "fsconfig refuses an option tmpfs has not"},
+    {"statmount",       "statx, fdinfo and mountinfo agree on its mount id"},
+    {"open_tree",       "a clone of it shows its files before it is mounted"},
+    {"move_mount",      "another tmpfs goes beneath it and stays hidden"},
+    {"umount2",         "unmounting the top one shows the one beneath"},
+    {"mount_setattr",   "mount_setattr makes a mount read-only"},
+    {"mount_setattr",   "and writable again"},
+    {"umount2",         "a mount with a file open is EBUSY"},
+    {"mount",           "a mount on a shared mount shows in its bind"},
+    {"mount",           "a slave bind receives a mount"},
+    {"mount",           "and does not send its own back"},
+    {"umount2",         "an unmount is passed on too"},
+    {"mount",           "an unbindable mount cannot be bound"},
     {"fsopen",         "fsopen works, or is cleanly ENOSYS"},
     {"fsopen",         "fsopen of a bogus type is refused"},
     {"fsconfig",       "fsconfig is refused the same way"},
@@ -107,6 +121,118 @@ static long do_fork(void) {
     return LX_SYS5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
 #endif
 }
+
+#define NEW_API_STEPS 14
+#if defined(SYS_fsopen) && defined(SYS_move_mount) && defined(SYS_open_tree) && defined(SYS_mount_setattr)
+#define A DIR "/a"
+#define B DIR "/b"
+
+static int there(const char* p) { return LX_SYS3(SYS_faccessat, AT_FDCWD, p, 0) == 0; }
+static int touch(const char* p) {
+    const long fd = LX_SYS4(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) LX_SYS1(SYS_close, fd);
+    return fd >= 0;
+}
+static int tmpfs_on(const char* p) { return LX_SYS5(SYS_mount, "none", p, "tmpfs", 0, 0) == 0; }
+static int flag(const char* p, unsigned long f) { return LX_SYS5(SYS_mount, 0, p, 0, f, 0) == 0; }
+
+// A detached tmpfs made with the fd API; -1 if any step of it failed.
+static long new_tmpfs(void) {
+    const long fs = LX_SYS2(SYS_fsopen, "tmpfs", 1);
+    if (LX_SYS5(SYS_fsconfig, fs, 1 /*SET_STRING*/, "size", "1m", 0) != 0) return -1;
+    if (LX_SYS5(SYS_fsconfig, fs, 6 /*CMD_CREATE*/, 0, 0, 0) != 0) return -1;
+    const long m = LX_SYS3(SYS_fsmount, fs, 1, 0);
+    LX_SYS1(SYS_close, fs);
+    return m;
+}
+static long slurp(const char* p, char* buf, long n) {
+    const long fd = LX_SYS4(SYS_openat, AT_FDCWD, p, O_RDONLY, 0);
+    long got = 0, r;
+    while (fd >= 0 && got < n - 1 && (r = LX_SYS3(SYS_read, fd, buf + got, n - 1 - got)) > 0) got += r;
+    if (fd >= 0) LX_SYS1(SYS_close, fd);
+    buf[got] = 0;
+    return got;
+}
+// The mount id mountinfo, fdinfo and statx give for A.
+static int ids_agree(void) {
+    static char mi[65536], fi[512];
+    static unsigned long long stx[32];
+    char path[64];
+    unsigned long long a = 0, b = 0;
+    slurp("/proc/self/mountinfo", mi, sizeof mi);
+    for (char* l = mi; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : l) {
+        char at[512];
+        unsigned long long id;
+        if (sscanf(l, "%llu %*d %*s %*s %511s", &id, at) == 2 && strcmp(at, A) == 0) a = id;
+    }
+    const long fd = LX_SYS4(SYS_openat, AT_FDCWD, A "/f", O_RDONLY, 0);
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%ld", fd);
+    slurp(path, fi, sizeof fi);
+    if (strstr(fi, "mnt_id:")) sscanf(strstr(fi, "mnt_id:"), "mnt_id: %llu", &b);
+    LX_SYS1(SYS_close, fd);
+    if (LX_SYS5(SYS_statx, AT_FDCWD, A "/f", 0, 0x1000 /*MNT_ID*/, stx) != 0) return 0;
+    return a && a == b && a == stx[18];
+}
+
+static int new_api(char* out, int i) {
+    #define REPORT(v) (out[i++] = (char)('0' + ((v) ? 1 : 0)))
+    static unsigned long long attr[4];
+    LX_SYS3(SYS_mkdirat, AT_FDCWD, A, 0755);
+    LX_SYS3(SYS_mkdirat, AT_FDCWD, B, 0755);
+    // on a shared parent nothing can be moved about
+    flag("/", MS_REC | MS_PRIVATE);
+
+    long m = new_tmpfs();
+    REPORT(LX_SYS5(SYS_move_mount, m, "", AT_FDCWD, A, 4 /*F_EMPTY_PATH*/) == 0 && touch(A "/f"));
+    LX_SYS1(SYS_close, m);
+    {
+        const long fs = LX_SYS2(SYS_fsopen, "tmpfs", 0);
+        REPORT(LX_SYS5(SYS_fsconfig, fs, 1, "nosuchoption", "1", 0) == -22);
+        LX_SYS1(SYS_close, fs);
+    }
+    REPORT(ids_agree());
+    m = LX_SYS3(SYS_open_tree, AT_FDCWD, A, 1 /*CLONE*/);
+    REPORT(LX_SYS3(SYS_faccessat, m, "f", 0) == 0 && LX_SYS3(SYS_faccessat, m, "g", 0) == -2);
+    LX_SYS1(SYS_close, m);
+    m = new_tmpfs();
+    REPORT(LX_SYS5(SYS_move_mount, m, "", AT_FDCWD, A, 0x204 /*BENEATH*/) == 0 && there(A "/f"));
+    LX_SYS1(SYS_close, m);
+    REPORT(LX_SYS2(SYS_umount2, A, 0) == 0 && !there(A "/f") && touch(A "/under"));
+
+    attr[0] = 1; attr[1] = 0;           // set RDONLY
+    REPORT(LX_SYS5(SYS_mount_setattr, AT_FDCWD, A, 0, attr, 32) == 0 && !touch(A "/x"));
+    attr[0] = 0; attr[1] = 1;
+    REPORT(LX_SYS5(SYS_mount_setattr, AT_FDCWD, A, 0, attr, 32) == 0 && touch(A "/x"));
+
+    const long held = LX_SYS4(SYS_openat, AT_FDCWD, A "/x", O_RDONLY, 0);
+    REPORT(LX_SYS2(SYS_umount2, A, 0) == -16);
+    LX_SYS1(SYS_close, held);
+
+    flag(A, 0x100000 /*SHARED*/);
+    LX_SYS3(SYS_mkdirat, AT_FDCWD, A "/d", 0755);
+    LX_SYS3(SYS_mkdirat, AT_FDCWD, A "/e", 0755);
+    LX_SYS5(SYS_mount, A, B, 0, MS_BIND, 0);
+    tmpfs_on(A "/d");
+    touch(A "/d/f");
+    REPORT(there(B "/d/f"));
+    LX_SYS2(SYS_umount2, A "/d", 0);
+    flag(B, 0x80000 /*SLAVE*/);
+    tmpfs_on(A "/d");
+    touch(A "/d/g");
+    REPORT(there(B "/d/g"));
+    tmpfs_on(B "/e");
+    touch(B "/e/h");
+    REPORT(there(B "/e/h") && !there(A "/e/h"));
+    LX_SYS2(SYS_umount2, A "/d", 0);
+    REPORT(!there(B "/d/g"));
+    LX_SYS2(SYS_umount2, B, MNT_DETACH);
+    flag(A, 0x20000 /*UNBINDABLE*/);
+    REPORT(LX_SYS5(SYS_mount, A, B, 0, MS_BIND, 0) == -22);
+    LX_SYS2(SYS_umount2, A, MNT_DETACH);
+    #undef REPORT
+    return i;
+}
+#endif
 
 // The child reports one bit per step through a pipe, so the parent -- which
 // is NOT in the namespace -- does the emitting and the trace stays single-
@@ -183,12 +309,13 @@ static void run_in_namespace(int wfd) {
     REPORT(LX_SYS5(SYS_mount, DIR "/absent", SUB, 0, MS_BIND, 0) < 0);
     REPORT(LX_SYS2(SYS_umount2, SUB, 0) == 0);
 
-    // The new mount API. linuxity answers ENOSYS for the whole family on
-    // purpose: fsopen/fsmount/move_mount describe and mutate the HOST mount
-    // namespace, which cannot be made coherent with the synthesized one it
-    // surfaces through /proc/self/mountinfo. util-linux and systemd fall
-    // back to classic mount(2), which IS served -- so what matters is that
-    // the refusal is clean and consistent, not that the call works.
+#if defined(SYS_fsopen) && defined(SYS_move_mount) && defined(SYS_open_tree) && defined(SYS_mount_setattr)
+    i = new_api(out, i);
+#else
+    i += NEW_API_STEPS;
+#endif
+
+    // The new mount API's refusals.
 #ifdef SYS_fsopen
     {
         const long f = LX_SYS2(SYS_fsopen, "tmpfs", 0);
@@ -202,14 +329,8 @@ static void run_in_namespace(int wfd) {
     i += 2;
 #endif
 
-    // The rest of the family must be refused the SAME way -- one consistent
-    // answer, not a scatter of errnos. A caller probing for the new API gets
-    // a single verdict and falls back once; a mixture would have it retry
-    // each call and conclude something different each time.
-    //
-    // Each is passed arguments that are invalid anyway, so on a host that
-    // DOES implement them the kernel also refuses -- what is compared is
-    // that both sides say no.
+    // The rest are passed arguments that are invalid, so the kernel refuses
+    // them -- what is compared is that both sides say no.
 #ifdef SYS_fsconfig
     REPORT(LX_SYS5(SYS_fsconfig, -1, 0, 0, 0, 0) < 0);
 #else

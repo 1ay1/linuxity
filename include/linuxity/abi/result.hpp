@@ -48,6 +48,7 @@ enum class Errno : std::int32_t {
     eisconn = 106, enotconn = 107, eshutdown = 108, ehostdown = 112,
     ehostunreach = 113, ealready = 114, einprogress = 115, estale = 116,
     edquot = 122, ecanceled = 125, eownerdead = 130, enotrecoverable = 131,
+    enotblk = 15,
 };
 
 [[nodiscard]] constexpr std::string_view name(Errno e) noexcept {

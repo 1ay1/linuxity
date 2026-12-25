@@ -17,6 +17,7 @@
 
 #include "linuxity/abi/types.hpp"
 #include "linuxity/kernel/fork_state.hpp"
+#include "linuxity/kernel/keys.hpp"
 #include "linuxity/kernel/landlock.hpp"
 #include "linuxity/kernel/namespaces.hpp"
 #include "linuxity/kernel/sysv_ipc.hpp"
@@ -85,6 +86,8 @@ struct Creds {
     std::array<std::uint64_t, 16> host_cur{}, host_max{};
     // RLIMIT_NPROC as the guest set it, + 1 (0 = never)
     std::uint64_t nproc_cur{0}, nproc_max{0};
+    // Creds::session_keyring, reqkey_keyring: see kernel/keys.hpp
+    std::int32_t session_keyring{0}, reqkey_keyring{0};
     // SECCOMP_MODE_STRICT. The host enforces it on calls that run natively;
     // linuxity must on the ones it answers itself. Kept across fork and exec.
     bool seccomp_strict{false};
@@ -141,6 +144,8 @@ struct ProcInfo : Creds {
     bool clone_ns_applied{false};
     // it has called execve since its fork: its parent can't setpgid it now
     bool execed{false};
+    // the pid namespace it has been made the reaper of, as its init (0 = none)
+    std::uint64_t reaper_of{0};
     // owner ids of a set-user/group-ID file the pending execve runs
     std::uint32_t exec_setuid{0xffffffffu}, exec_setgid{0xffffffffu};
     // the namespaces it is in (copied at fork, changed by unshare/setns)
@@ -239,6 +244,7 @@ public:
         if (std::find(t.begin(), t.end(), tid) == t.end()) t.push_back(tid);
     }
     void drop_thread(std::int32_t tid) {
+        if (procs_.count(tid)) return;   // a process, so nobody's thread
         // a non-main thread's number goes with it; a process keeps its own
         // until it's waited for (see retire_ns_pid)
         if (thread_group_of(tid)) drop_ns_pid(tid);
@@ -253,6 +259,7 @@ public:
     void retire_ns_pid(std::int32_t) {}
     // the process a non-main thread belongs to, or 0
     [[nodiscard]] std::int32_t thread_group_of(std::int32_t tid) const {
+        if (procs_.count(tid)) return 0;
         for (const auto& [pid, p] : procs_)
             if (std::find(p.threads.begin(), p.threads.end(), tid) != p.threads.end())
                 return pid;
@@ -592,7 +599,7 @@ public:
         }
         return out;
     }
-    [[nodiscard]] std::size_t count() const { return pids().size(); }
+    [[nodiscard]] std::size_t count() const { return live_ ? pids().size() : procs_.size(); }
 
     // Every LIVE process in group `pgid`. kill(0)/kill(-pgid) and the
     // backends' group signalling used the process TREE as a stand-in for a
@@ -727,6 +734,32 @@ public:
                 p.local_of.erase(it);
             }
     }
+    // What a time namespace adds to the monotonic and boot clocks, seconds.
+    void set_time_offsets(std::uint64_t ns, std::int64_t mono, std::int64_t boot) { time_off_[ns] = {mono, boot}; }
+    [[nodiscard]] bool time_offsets_known(std::uint64_t ns) const { return time_off_.count(ns) != 0; }
+    [[nodiscard]] std::int64_t boot_offset(std::uint64_t ns) const {
+        const auto it = time_off_.find(ns);
+        return it == time_off_.end() ? 0 : it->second.second;
+    }
+    // Limits root has set by their /proc/sys path (the ones linuxity keeps).
+    void set_sysctl(std::string path, std::string value) { sysctls_[std::move(path)] = std::move(value); }
+    [[nodiscard]] const std::string* sysctl(std::string_view path) const {
+        const auto it = sysctls_.find(path);
+        return it == sysctls_.end() ? nullptr : &it->second;
+    }
+    // The processes that go when `pid` does: the rest of the pid namespace
+    // it is the init of.
+    [[nodiscard]] std::vector<std::int32_t> pid_ns_ended_by(std::int32_t pid) const {
+        std::vector<std::int32_t> out;
+        const auto ns = pid_ns(ns_of(pid));
+        const auto it = ns ? pidns_.find(ns) : pidns_.end();
+        if (it == pidns_.end()) return out;
+        const auto l = it->second.local_of.find(pid);
+        if (l == it->second.local_of.end() || l->second != 1) return out;
+        for (const auto& [g, n] : it->second.local_of)
+            if (g != pid && find(g)) out.push_back(g);
+        return out;
+    }
 
     // The guest process making the current call, so views that depend on
     // who looks (procfs under a pid namespace) can ask. 0 = nobody.
@@ -745,13 +778,40 @@ public:
         auto it = procs_.find(pid);
         return it != procs_.end() && ns_.net_isolated(it->second.ns);
     }
+    // Is `pid` in a user namespace the host made for it (with a network or
+    // a time namespace)? From there it can't look into linuxity's own /proc.
+    [[nodiscard]] bool host_isolated(std::int32_t pid) const {
+        auto it = procs_.find(pid);
+        return it != procs_.end() && (ns_.net_isolated(it->second.ns) || ns_.time_isolated(it->second.ns));
+    }
     // System V IPC objects, one set per IPC namespace (kernel/sysv_ipc.hpp)
     [[nodiscard]] SysvIpc& ipc() { return ipc_; }
     [[nodiscard]] const SysvIpc& ipc() const { return ipc_; }
+
+    // The guest's keyrings, and who asks one: process `p`, by its thread `tid`.
+    [[nodiscard]] Keyrings& keys() const {
+        keys_.set_roots(
+            [this](std::int32_t pid, std::int32_t tid) {
+                const ProcInfo* p = find(pid);
+                return p && (pid == tid || std::ranges::count(p->threads, tid) != 0);
+            },
+            [this](const std::function<void(Keyrings::Serial)>& f) {
+                for (const auto& [pid, p] : procs_) if (p.session_keyring) f(p.session_keyring);
+            });
+        return keys_;
+    }
+    [[nodiscard]] Keyrings::Caller key_caller(ProcInfo& p, std::int32_t tid) const {
+        key_groups_ = groups_of(p.pid);
+        return {p.pid, tid, p.uids[0], p.uids[3], p.gids[3], &key_groups_, (p.cap_eff >> 21 & 1) != 0,
+                &p.session_keyring, &p.reqkey_keyring};
+    }
     // A pid's namespaces (the initial ones for an unknown pid).
     [[nodiscard]] NsSet ns_of(std::int32_t pid) const {
         auto it = procs_.find(pid);
         return it == procs_.end() ? NsSet{} : it->second.ns;
+    }
+    [[nodiscard]] bool ns_in_use(NsKind kind, std::uint64_t id) const {
+        return std::ranges::any_of(procs_, [&](const auto& p) { return p.second.ns[kind] == id; });
     }
     // CLONE_NEW* flags a pending clone asked for, keyed by the parent;
     // applied to the child when it appears.
@@ -782,7 +842,12 @@ public:
             }
             if (kind == NsKind::time) { p.ns.time_for_children = id; continue; }
             if (kind == NsKind::uts) ns_.copy_uts(old == ns_.initial(kind) ? 0 : old, id);
-            if (kind == NsKind::user) ns_.new_user_ns(id, old == ns_.initial(kind) ? 0 : old, p.uids[1]);
+            if (kind == NsKind::user) {
+                ns_.new_user_ns(id, old == ns_.initial(kind) ? 0 : old, p.uids[1]);
+                // its first process holds every capability in it, whatever
+                // it had dropped before (a clone's child as much as unshare's caller)
+                p.cap_eff = p.cap_prm = p.cap_bnd = ProcInfo::kAllCaps;
+            }
             if (kind == NsKind::mnt && on_new_mnt_ns_) on_new_mnt_ns_(p.ns.id[k], id);
             p.ns.id[k] = id;
         }
@@ -820,28 +885,40 @@ private:
     std::optional<NsSet> inherited_ns_;      // ...and its namespaces
     Namespaces ns_;
     SysvIpc ipc_;
+    mutable Keyrings keys_;         // reading /proc/keys drops the dead ones
+    mutable std::vector<std::uint32_t> key_groups_;
     std::map<std::uint64_t, PidNs> pidns_;
+    std::map<std::string, std::string, std::less<>> sysctls_;
+    std::map<std::uint64_t, std::pair<std::int64_t, std::int64_t>> time_off_;
     std::int32_t reader_{0};
     std::map<std::int32_t, std::uint64_t> clone_ns_;
     std::function<void(std::uint64_t, std::uint64_t)> on_new_mnt_ns_;
 public:
     // Called with (parent, child) when a mount namespace is made, so the
     // file namespace can copy its mounts.
-    // A mount the guest made, for its mount table; an empty fs is the root's
-    // (a bind).
-    struct MadeMount { std::uint64_t id; std::string at, fs; bool ro; };
-    void set_made_mounts(std::function<std::vector<MadeMount>()> f) { made_mounts_ = std::move(f); }
-    // The id of the mount at exactly this path, 0 if there is none.
-    void set_mount_ids(std::function<int(const std::string&)> f) { mount_ids_ = std::move(f); }
-    [[nodiscard]] int mount_id(const std::string& at) const { return mount_ids_ ? mount_ids_(at) : 0; }
-    // "major:minor" of the host directory mounted there, as stat shows it.
-    void set_mount_devs(std::function<std::string(const std::string&)> f) { mount_devs_ = std::move(f); }
-    [[nodiscard]] std::string mount_dev(const std::string& at) const { return mount_devs_ ? mount_devs_(at) : std::string{}; }
-    [[nodiscard]] std::vector<MadeMount> made_mounts() const { return made_mounts_ ? made_mounts_() : std::vector<MadeMount>{}; }
+    // One line of a process's mount table (/proc/<pid>/mountinfo).
+    struct MountRow {
+        std::uint64_t id{0}, parent{0};
+        std::string at;           // as the reader names it
+        std::string fs, source;   // empty = those of the host's fs behind `host`
+        std::string host;         // the host directory; empty for a virtual tree
+        std::string root{"/"};    // which part of the filesystem is mounted
+        std::string dev;          // "major:minor" of `host`
+        std::string opts;         // rw,nosuid,...
+        std::string group;        // "shared:1 master:2 "
+        bool ours{false};         // linuxity's own, not a guest's mount
+    };
+    // The table of process `pid`'s mount namespace.
+    void set_mount_rows(std::function<std::vector<MountRow>(std::int32_t)> f) { mount_rows_ = std::move(f); }
+    [[nodiscard]] std::vector<MountRow> mount_rows(std::int32_t pid) const {
+        return mount_rows_ ? mount_rows_(pid) : std::vector<MountRow>{};
+    }
+    // The id of the mount fd `fd` of `pid` is on, 0 if it isn't a file we know.
+    void set_fd_mounts(std::function<std::uint64_t(std::int32_t, int)> f) { fd_mounts_ = std::move(f); }
+    [[nodiscard]] std::uint64_t fd_mount(std::int32_t pid, int fd) const { return fd_mounts_ ? fd_mounts_(pid, fd) : 0; }
 private:
-    std::function<std::vector<MadeMount>()> made_mounts_;
-    std::function<int(const std::string&)> mount_ids_;
-    std::function<std::string(const std::string&)> mount_devs_;
+    std::function<std::vector<MountRow>(std::int32_t)> mount_rows_;
+    std::function<std::uint64_t(std::int32_t, int)> fd_mounts_;
 public:
     void set_on_new_mnt_ns(std::function<void(std::uint64_t, std::uint64_t)> f) {
         on_new_mnt_ns_ = std::move(f);

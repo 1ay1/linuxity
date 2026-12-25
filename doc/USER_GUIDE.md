@@ -313,7 +313,7 @@ service {
 | setting | default | |
 |---|---|---|
 | `system.hostname` | env name | hostname (`uname -n`, `/etc/hostname`, `/etc/hosts`). live |
-| `system.kernel-release` | `6.6.0-linuxity` | what `uname -r` says |
+| `system.kernel-release` | host's, `6.6` to `6.18` | what `uname -r` says |
 | `system.timezone` | image's | e.g. `Europe/Berlin` |
 | `system.locale` | best available | e.g. `en_US.UTF-8` |
 | `system.host-hardware` | `true` | show the real CPU, memory, sensors, battery |

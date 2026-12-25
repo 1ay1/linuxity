@@ -198,6 +198,7 @@ inline void exec_happened(kernel::ProcessTable& procs, std::int32_t pid) {
     on_exec(*p, p->exec_setuid, p->exec_setgid);
     p->exec_setuid = p->exec_setgid = kKeep;
     procs.ipc().process_gone_maps(pid);
+    procs.keys().exec(pid);
 }
 
 // A process starting as a login user (pid 1 of a run, or a session spawned

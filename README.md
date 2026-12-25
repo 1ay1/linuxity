@@ -25,30 +25,42 @@ ISA boundary — it is not the core.
 
 "Native CPU speed" is about instructions, and it is exactly true — a pure
 userspace loop measures the same under linuxity as without it. Syscalls are
-the other story, and they are not free. Measured on one x86-64 host with
-`tests/bench_syscall.c`:
+the other story. Each goes one of three ways (the ratios are against the
+same call on the kernel itself, same rootfs, one x86-64 host):
 
-| | native | under linuxity | |
-|---|---|---|---|
-| userspace loop | 2 ns | 2 ns | **1×** — instructions run bare |
-| `write` (untrapped) | 75 ns | 83 ns | **1.1×** — seccomp lets it through |
-| `getpid` (virtualized) | 80 ns | 4.7 µs | **59×** — one ptrace stop |
-| `openat` (path rewritten) | 557 ns | 16.8 µs | **30×** |
-| `ls -lR` on 78k syscalls | 0.10 s | 0.90 s | **9×** |
+| | | cost |
+|---|---|---|
+| untouched | `read`, `write`, `mmap`, `futex`, sockets, `pipe` | **1×** — a seccomp filter lets it through |
+| answered in the guest | `getpid`, `stat`, `access`, `fstat`, `getcwd` | **2-3×** — a handler in the process itself, no context switch |
+| | `open`+`close` of an existing file, `getdents` | **3-8×** — the same, a few host calls each |
+| trapped | creating, removing, renaming, `exec`, `fork`, `chdir` | **20-40×** — a ptrace stop, 5-30 µs |
 
-The cost is the **trap**, not the work: a `getpid` that does nothing costs
-the same as an `lseek` that forwards. A seccomp filter keeps the hot
-untrapped calls (`read`/`write`/`mmap`/`futex`) at native speed, so what a
-workload pays depends entirely on how many *intercepted* syscalls it makes
-— syscall-light work is near-native, `ls -lR` is 9×.
+What a workload pays depends on its mix:
 
-A ptrace stop is not equally cheap everywhere. The same benchmark on an
-arm64 Android device measures ~21 µs per trap against x86-64's ~4.7 µs,
-so the multipliers there are larger — but the shape is identical:
-userspace stays at 2-3 ns and untrapped `write` stays native.
+| | under linuxity |
+|---|---|
+| compute, pipes, file and network I/O, threads | **1.0-1.1×** |
+| `python3 -c 'import …'`, `git log`, `gcc -c` | **1.0-1.4×** |
+| `ls -lR`, `grep -r`, `tar c`, `stat` of 2000 files | **1.3-1.8×** |
+| `find` over 1900 directories | **2.5-3.5×** |
+| 300 × fork + exec + wait of `/usr/bin/true` | **2-2.5×** |
+| 2000 small files created, read and removed from a shell | **4-5×** |
 
-Run it yourself; the ratio is the honest number, since it cancels the
-machine out:
+On x86-64 the loader and libraries are rewritten ahead of time so their
+syscalls reach the in-guest handler from a process's first call
+([manual §14](doc/MANUAL.md#14-performance)); a static binary, or a call made
+through a raw `syscall` instruction of an unusual shape, traps until the site
+has been seen a few times and is patched in place.
+
+A ptrace stop is not equally cheap everywhere. On an arm64 Android device a
+trap measures ~21 µs against x86-64's ~5 µs, and libraries are not rewritten
+there (hot sites are patched as they trap), so the multipliers are larger —
+but the shape is identical: userspace stays at 2-3 ns and untrapped `write`
+stays native.
+
+`tests/bench_syscall.c` measures the trap itself (it calls through `syscall(2)`
+on device nodes, which nothing shortcuts); the ratio is the honest number,
+since it cancels the machine out:
 
 ```sh
 cmake --build build --target bench_syscall

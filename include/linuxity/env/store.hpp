@@ -370,7 +370,7 @@ public:
         t += "name " + vibe_edit::string_text(n) + "\n";
         t += "rootfs " + vibe_edit::string_text(rootfs) + "\n\n";
         t += "system {\n  hostname " + vibe_edit::string_text(n) + "\n"
-             "  # kernel-release 6.6.0-linuxity\n  # timezone Europe/Berlin\n  # locale en_US.UTF-8\n}\n\n";
+             "  # kernel-release 6.12.0\n  # timezone Europe/Berlin\n  # locale en_US.UTF-8\n}\n\n";
         t += "login {\n  user root\n  # shell /usr/bin/zsh\n  # cwd /root\n  # umask 022\n}\n\n";
         t += "network {\n  # dns [ 1.1.1.1 8.8.8.8 ]\n}\n\n";
         t += "limits {\n  # cpus 2\n  # memory 2G\n  # pids 4096\n}\n\n";

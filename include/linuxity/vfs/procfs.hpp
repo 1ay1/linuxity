@@ -198,6 +198,21 @@ inline std::optional<kernel::VirtualFile> host_redirect(const char* path) {
 #endif
 }
 
+// A path in a mount table: blanks and backslashes as \\ooo.
+[[nodiscard]] inline std::string mount_escape(std::string_view s) {
+    std::string o;
+    for (const char c : s) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+            char b[5];
+            std::snprintf(b, sizeof b, "\\%03o", static_cast<unsigned>(static_cast<unsigned char>(c)));
+            o += b;
+        } else {
+            o += c;
+        }
+    }
+    return o;
+}
+
 // The guest's mount table, as the host's mounts look through the directories
 // the guest sees: its root and each --bind. For each view the deepest host
 // mount holding the directory sits at the view's guest path (with the
@@ -594,6 +609,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             if (own ? (q.starts_with("/proc/self/fd/") || q.starts_with("/proc/thread-self/fd/"))
                     : (host_dir("/proc/self/fd") || host_dir("/proc/thread-self/fd") ||
                        host_dir("/proc/self/fdinfo") || host_dir("/proc/thread-self/fdinfo") ||
+                       q == "/proc/self/timens_offsets" ||
                        (host_ns_full && host_dir("/proc/self/ns")))) {
                 kernel::VirtualFile vf; vf.redirect_host = std::move(q);
                 return ok(std::move(vf));
@@ -675,6 +691,9 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                                   "version","cmdline","filesystems","mounts",
                                   "interrupts","softirqs","swaps","partitions",
                                   "diskstats","devices","modules","misc",
+#if defined(__linux__)
+                                  "keys","key-users",
+#endif
                                   "kallsyms","kmsg","self","sys","net","sysvipc"})
                 e.push_back({f, std::string_view{f} == "sys" || std::string_view{f} == "net" ||
                                 std::string_view{f} == "sysvipc"});
@@ -709,6 +728,17 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
         }
 
         // ---- system-wide files ------------------------------------------
+#if defined(__linux__)
+        if (abs == "/proc/keys" || abs == "/proc/key-users") {
+            const auto un = procs.ns_of(procs.reader())[kernel::NsKind::user];
+            const auto seen = [&](std::uint32_t id, bool gid) { return un ? procs.ns().to_ns(un, id, gid) : id; };
+            if (abs == "/proc/key-users") return ok(text_file(procs.keys().users_text(seen)));
+            const auto* reader = procs.find(procs.reader());
+            if (!reader) return ok(text_file({}));
+            kernel::ProcInfo who = *reader;
+            return ok(text_file(procs.keys().keys_text(procs.key_caller(who, who.pid), seen)));
+        }
+#endif
         if (abs == "/proc/version")
             return ok(text_file("Linux version " + release + " (linuxity@" +
                                 nodename + ") (linuxity portable Linux ABI) #1\n"));
@@ -907,7 +937,17 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             return ok(text_file(std::move(s)));
         }
         if (abs == "/proc/uptime") {
-            if (std::string h = host_file("/proc/uptime"); !h.empty()) return ok(text_file(std::move(h)));
+            // a time namespace's boot clock is ahead (or behind) by its offset
+            const auto ahead = static_cast<double>(procs.boot_offset(procs.ns_of(procs.reader())[kernel::NsKind::time]));
+            if (std::string h = host_file("/proc/uptime"); !h.empty()) {
+                double up = 0, idle = 0;
+                if (ahead != 0 && std::sscanf(h.c_str(), "%lf %lf", &up, &idle) == 2) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof buf, "%.2f %.2f\n", up + ahead, idle);
+                    return ok(text_file(buf));
+                }
+                return ok(text_file(std::move(h)));
+            }
             const double up = mach.uptime_seconds();
             // idle time = uptime * ncpu * (mostly idle); a plausible ratio.
             char buf[64];
@@ -1069,47 +1109,58 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             per_pid("/mountstats")) {
             std::vector<std::pair<std::string, std::string>> views{{"/", mach.root_host}};
             for (const auto& b : mach.binds) views.push_back(b);
-            const auto gm = mach.host_hw ? guest_mounts(views) : std::vector<GuestMount>{};
+            auto gm = mach.host_hw ? guest_mounts(views) : std::vector<GuestMount>{};
+            const std::string who = mountinfo || p != "/proc/mounts" ? p.substr(6, p.find('/', 6) - 6) : std::string{};
+            const auto rows = procs.mount_rows(static_cast<std::int32_t>(std::atoi(who.c_str())));
+            // the host's disk not shown, the guest's own mounts still are
+            if (!rows.empty() && (gm.empty() || gm.front().guest != "/"))
+                gm.insert(gm.begin(), {"0:1", "/", "/", "rw,relatime", "ext4", "/dev/root"});
             if (!gm.empty() && gm.front().guest == "/") {
-                // the root first, then ours, then the rest in host order
-                struct V { const char* mnt; const char* fs; const char* opts; };
-                static constexpr V kOurs[] = {
-                    {"/proc", "proc", "rw,nosuid,nodev,noexec"},
-                    {"/sys", "sysfs", "rw,nosuid,nodev,noexec"},
-                    {"/dev", "devtmpfs", "rw,nosuid"},
-                    {"/dev/pts", "devpts", "rw,nosuid,noexec,gid=5,mode=620,ptmxmode=000"},
-                    {"/dev/shm", "tmpfs", "rw,nosuid,nodev"},
-                    {"/tmp", "tmpfs", "rw,nosuid,nodev"}};
-                std::string s;
-                int id = 21, root_id = 21, minor = 2;
-                auto add = [&](const std::string& majmin, const std::string& root,
-                               const std::string& mnt, const std::string& opts,
-                               const std::string& fs, const std::string& src) {
-                    // the id statx and fdinfo give for it
-                    if (const int real = procs.mount_id(mnt)) id = real;
-                    else id += 1000;
-                    const std::string dev = mountinfo ? procs.mount_dev(mnt) : std::string{};
-                    if (mountinfo)
-                        s += std::to_string(id) + " " + (mnt == "/" ? "1" : std::to_string(root_id)) + " " + (dev.empty() ? majmin : dev) +
-                             " " + root + " " + mnt + " " + opts + " - " + fs + " " + src +
-                             " " + opts + "\n";
-                    else
-                        s += src + " " + mnt + " " + fs + " " + opts + " 0 0\n";
-                    if (mnt == "/") root_id = id;
-                };
                 const GuestMount& r = gm.front();
-                add(r.majmin, r.root, r.guest, r.opts, r.fstype, r.source);
-                for (const V& v : kOurs)
-                    add("0:" + std::to_string(minor++), "/", v.mnt, v.opts, v.fs, v.fs);
-                for (std::size_t i = 1; i < gm.size(); ++i)
-                    add(gm[i].majmin, gm[i].root, gm[i].guest, gm[i].opts, gm[i].fstype,
-                        gm[i].source);
-                // and the ones made since
-                for (const auto& m : procs.made_mounts()) {
-                    id = static_cast<int>(m.id);
-                    const std::string fs = m.fs.empty() ? r.fstype : m.fs;
-                    add(m.fs.empty() ? r.majmin : "0:" + std::to_string(m.id), "/", m.at,
-                        m.ro ? "ro,relatime" : "rw,relatime", fs, m.fs.empty() ? r.source : fs);
+                std::string s;
+                std::set<std::string> listed;
+                std::uint64_t last = 0;
+                const auto add = [&](const kernel::ProcessTable::MountRow& m, const std::string& super) {
+                    if (mountinfo)
+                        s += std::to_string(m.id) + " " + std::to_string(m.parent) + " " + m.dev + " " + mount_escape(m.root) +
+                             " " + mount_escape(m.at) + " " + m.opts + " " + m.group + "- " + m.fs + " " +
+                             mount_escape(m.source) + " " + super + "\n";
+                    else
+                        s += mount_escape(m.source) + " " + mount_escape(m.at) + " " + m.fs + " " + m.opts + " 0 0\n";
+                    listed.insert(m.at);
+                    last = std::max(last, m.id);
+                };
+                for (kernel::ProcessTable::MountRow m : rows) {
+                    std::string super = m.opts.starts_with("ro") ? "ro" : "rw";
+                    if (m.fs == "devpts") super += ",gid=5,mode=620,ptmxmode=000";
+                    if (m.fs.empty()) {
+                        // a host directory: what the host has mounted there
+                        const GuestMount* h = &r;
+                        for (const GuestMount& g : gm) if (m.ours && g.guest == m.at) h = &g;
+                        m.fs = h->fstype;
+                        m.source = h->source;
+                        m.root = h->root;
+                        super = h->opts;
+                        if (!m.ours || h == &r) {
+                            const std::string_view in{m.host}, base{mach.root_host};
+                            if (in.size() > base.size() && in.starts_with(base) && in[base.size()] == '/')
+                                m.root = (h->root == "/" ? std::string{} : h->root) + std::string{in.substr(base.size())};
+                        }
+                        if (m.dev.empty()) m.dev = h->majmin;
+                        if (m.ours && m.opts == "rw,relatime") m.opts = h->opts;
+                    }
+                    if (m.dev.empty()) m.dev = "0:" + std::to_string(m.id);
+                    add(m, super);
+                }
+                // and what the host has mounted inside those
+                for (const GuestMount& g : gm) {
+                    if (listed.count(g.guest)) continue;
+                    kernel::ProcessTable::MountRow m;
+                    m.id = last + 1;
+                    m.parent = rows.empty() ? 0 : rows.front().id;
+                    m.at = g.guest; m.fs = g.fstype; m.source = g.source;
+                    m.root = g.root; m.dev = g.majmin; m.opts = g.opts;
+                    add(m, g.opts);
                 }
                 return ok(text_file(std::move(s)));
             }
@@ -1158,8 +1209,12 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/kernel/core_uses_pid", "0", true},
                 {"/proc/sys/kernel/panic_on_oops", "0", true},
                 {"/proc/sys/kernel/unprivileged_bpf_disabled", "2", true},
-                {"/proc/sys/kernel/keys/maxkeys", "200", true},
-                {"/proc/sys/kernel/keys/maxbytes", "20000", true},
+                {"/proc/sys/kernel/keys/maxkeys", "200", false},      // kernel/keys.hpp's
+                {"/proc/sys/kernel/keys/maxbytes", "20000", false},
+                {"/proc/sys/kernel/keys/root_maxkeys", "1000000", false},
+                {"/proc/sys/kernel/keys/root_maxbytes", "25000000", false},
+                {"/proc/sys/kernel/keys/gc_delay", "300", false},
+                {"/proc/sys/kernel/keys/persistent_keyring_expiry", "259200", false},
                 {"/proc/sys/kernel/threads-max", "126000", true},
                 {"/proc/sys/kernel/ngroups_max", "65536", false},
                 {"/proc/sys/kernel/cap_last_cap", "40", true},
@@ -1190,6 +1245,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/fs/aio-max-nr", "65536", true},
                 {"/proc/sys/fs/aio-nr", "0", true},
                 {"/proc/sys/fs/lease-break-time", "45", true},
+                {"/proc/sys/kernel/overflowuid", "65534", false},
+                {"/proc/sys/kernel/overflowgid", "65534", false},
                 {"/proc/sys/fs/overflowuid", "65534", true},
                 {"/proc/sys/fs/overflowgid", "65534", true},
                 {"/proc/sys/fs/protected_hardlinks", "1", true},
@@ -1200,6 +1257,12 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/fs/inotify/max_user_watches", "65536", true},
                 {"/proc/sys/fs/inotify/max_user_instances", "128", true},
                 {"/proc/sys/fs/inotify/max_queued_events", "16384", true},
+                {"/proc/sys/user/max_user_namespaces", "63203", true},
+                {"/proc/sys/user/max_pid_namespaces", "63203", true},
+                {"/proc/sys/user/max_mnt_namespaces", "63203", true},
+                {"/proc/sys/user/max_uts_namespaces", "63203", true},
+                {"/proc/sys/user/max_ipc_namespaces", "63203", true},
+                {"/proc/sys/user/max_net_namespaces", "63203", true},
                 {"/proc/sys/vm/overcommit_memory", "0", true},
                 {"/proc/sys/vm/max_map_count", "65530", true},
                 {"/proc/sys/vm/swappiness", "60", true},
@@ -1209,6 +1272,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/vm/vfs_cache_pressure", "100", true},
                 {"/proc/sys/vm/min_free_kbytes", "67584", true},
                 {"/proc/sys/vm/page-cluster", "3", true},
+                {"/proc/sys/vm/nr_hugepages", "0", true},
                 // write-only: root's read is EACCES (see syscall.hpp)
                 {"/proc/sys/vm/drop_caches", "", false},
                 {"/proc/sys/net/core/somaxconn", "4096", true},
@@ -1217,6 +1281,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             };
             for (const Knob& k : kKnobs) {
                 if (abs != k.path) continue;
+                if (const std::string* set = procs.sysctl(abs)) return ok(text_file(*set + "\n"));
                 std::string v;
                 if (k.from_host) {
                     if (std::FILE* f = host::fopen_cloexec(k.path, "r")) {
@@ -1246,17 +1311,20 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             for (const char* d : {"/proc/sys", "/proc/sys/kernel", "/proc/sys/fs", "/proc/sys/vm",
                                   "/proc/sys/net", "/proc/sys/net/core", "/proc/sys/net/ipv4",
                                   "/proc/sys/fs/inotify", "/proc/sys/fs/mqueue", "/proc/sys/kernel/keys",
-                                  "/proc/sys/kernel/yama"}) {
+                                  "/proc/sys/kernel/yama", "/proc/sys/user"}) {
                 if (abs != d) continue;
                 auto e = dir_of(d);
                 if (abs == "/proc/sys/kernel")
-                    for (const char* n : {"osrelease", "hostname", "pid_max"})
+                    for (const char* n : {"osrelease", "hostname", "pid_max", "ns_last_pid"})
                         e.push_back({n, false});
                 if (abs == "/proc/sys/kernel") e.push_back({"random", true});
                 return ok(dir_file(std::move(e)));
             }
         }
         if (abs == "/proc/sys/kernel/osrelease") return ok(text_file(release + "\n"));
+        // Guest pids are never handed out twice, so there is nothing a write
+        // here could arrange: it reads, as it does in a container.
+        if (abs == "/proc/sys/kernel/ns_last_pid") return ok(text_file(std::to_string(procs.last_pid()) + "\n"));
         if (abs == "/proc/sys/kernel/hostname" || abs == "/proc/sys/kernel/domainname") {
             // the reader's UTS namespace; the initial one is the machine
             const auto uid = procs.ns_of(procs.reader())[kernel::NsKind::uts];
@@ -1317,7 +1385,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     {"cgroup",false},{"children",false},{"autogroup",false},
                     {"personality",false},{"timerslack_ns",false},{"coredump_filter",false},
                     {"loginuid",false},{"sessionid",false},{"syscall",false},{"stack",false},
-                    {"uid_map",false},{"gid_map",false},{"setgroups",false},
+                    {"uid_map",false},{"gid_map",false},{"setgroups",false},{"timens_offsets",false},
                     {"mem",false},{"auxv",false},
                 }));
             // the process's network namespace
@@ -1356,7 +1424,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             }
             if (tail == "uid_map" || tail == "gid_map") {
                 const auto un = I.ns[kernel::NsKind::user];
-                return ok(text_file(procs.ns().map_text(un, tail == "gid_map")));
+                return ok(text_file(procs.ns().map_text(un, tail == "gid_map",
+                                                        procs.ns_of(procs.reader())[kernel::NsKind::user])));
             }
             if (tail == "setgroups") {
                 const auto un = I.ns[kernel::NsKind::user];
@@ -1692,8 +1761,16 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if (auto f = procs.host_fact(self_tid, "maps")) return ok(text_file(std::move(*f)));
                 return ok(text_file(""));
             }
-            if (tail.starts_with("fdinfo/"))
+            if (tail.starts_with("fdinfo/")) {
                 if (auto f = procs.host_fact(self_tid, tail)) return ok(text_file(std::move(*f)));
+                if (host > 0)
+                    if (std::string f = host_file(tail.c_str()); !f.empty()) {
+                        if (const auto id = procs.fd_mount(static_cast<std::int32_t>(pid), std::atoi(tail.c_str() + 7)); id)
+                            if (const auto at = f.find("mnt_id:\t"); at != std::string::npos)
+                                f.replace(at + 8, f.find('\n', at) - at - 8, std::to_string(id));
+                        return ok(text_file(std::move(f)));
+                    }
+            }
             if (tail == "fdinfo")
                 if (const auto f = procs.host_fact(self_tid, "fd")) {
                     std::vector<kernel::VirtualDirent> e;
@@ -1740,6 +1817,14 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if (n > 0 && tgt[0] != '/') {
                     kernel::VirtualFile vf;
                     vf.symlink_target.assign(tgt, static_cast<std::size_t>(n));
+                    return ok(std::move(vf));
+                }
+                if (n > 0) {
+                    // A file: the host's link for that task leads to it. (What
+                    // the link reads as is the dispatcher's to say: the path
+                    // the process opened, not where the rootfs lives.)
+                    kernel::VirtualFile vf;
+                    vf.redirect_host = l;
                     return ok(std::move(vf));
                 }
             }

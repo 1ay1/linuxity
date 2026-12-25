@@ -26,6 +26,7 @@
 
 #include "linuxity/runtime/linux/inguest_abi.h"
 #include "linuxity/runtime/linux/inguest_table.hpp"
+#include "linuxity/runtime/linux/dso_patch.hpp"
 
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -60,6 +61,8 @@ namespace lx::runtime::inguest {
         case S::dup: case S::dup2: case S::dup3: case S::fcntl:
         case S::getdents64: case S::lseek:
         case S::access: case S::faccessat: case S::faccessat2:
+        case S::getpid: case S::getuid: case S::geteuid: case S::getgid: case S::getegid:
+        case S::set_tid_address: case S::getcwd: case S::ioctl: case S::pread64:
             return true;
         default:
             return false;
@@ -78,6 +81,12 @@ struct Region {
     bool verified{false};            // base checked to be mapped in this mm
     bool owner{false};               // its fd map describes this process's fds
     bool shared{false};              // shares memory with parent_tg (vfork)
+    bool self{false};                // mapped by a rewritten library's start-up code
+    // what the proc page says of the owner: ids_ok, pid, uid, euid, gid, egid
+    std::array<std::uint32_t, 6> ident{};
+    // the proc page's held[] (see inguest_abi.h), once it has been written
+    std::array<std::uint64_t, LX_IG_FDS / 64> held{};
+    bool held_ok{false};
     ::pid_t parent_tg{0};            // the process it was copied from at fork
     int privileged{-1};              // last value written to the proc page
     std::uint32_t ev_seen{0};        // stats.ev[slot] when last drained
@@ -95,6 +104,7 @@ struct Region {
 // The blob's layout facts, read from its header.
 struct Layout {
     std::uint32_t common{0}, guard_start{0}, guard_end{0}, fault_ret{0};
+    std::uint32_t boot{0}, boot_end{0}, boot_probe{0};   // 0: no start-up code on this arch
     bool ok{false};
 };
 inline const Layout& layout() {
@@ -110,6 +120,11 @@ inline const Layout& layout() {
         out.guard_end = h.guard_end;
         out.fault_ret = h.fault_ret;
         out.ok = h.common < b.size() && h.guard_end <= b.size();
+        if (h.boot < h.boot_end && h.boot_end <= b.size() && h.boot_probe >= h.boot && h.boot_probe < h.boot_end) {
+            out.boot = h.boot;
+            out.boot_end = h.boot_end;
+            out.boot_probe = h.boot_probe;
+        }
         return out;
     }();
     return l;
@@ -150,7 +165,32 @@ inline constexpr std::size_t kMoveLen = 5;
     }
     static constexpr unsigned char kR11[] = {0x4c, 0x89, 0x5c, 0x24, 0x08};
     static constexpr unsigned char kR9[] = {0x4c, 0x8b, 0x4c, 0x24, 0x08};
+    if (std::memcmp(b, kR11, 5) == 0 || std::memcmp(b, kR9, 5) == 0) return true;
     return std::memcmp(b, kR11, 5) == 0 || std::memcmp(b, kR9, 5) == 0;
+}
+// Two more shapes, each a 5-byte load that moves like the ones above. They
+// carry no syscall number to check against, so what they loaded is checked
+// against what the trap saw instead (five bytes before a syscall can be the
+// tail of a longer instruction, and a jump written over that is fatal):
+//   `mov disp8(%rsp),%rax`  the number comes off the stack: the one site
+//                           every cancellable call goes through where
+//                           __syscall_cancel_arch is compiled C (Debian 2.41)
+//   `mov $imm32,%edi|%esi|%edx`  the number was loaded earlier and the last
+//                           thing before the syscall is an argument
+//                           (open() as openat(AT_FDCWD, ...))
+// `args` are the call's first three, `slot(disp)` the word at disp(%rsp).
+template <class Slot>
+[[nodiscard]] inline bool site_ok_by_value(const unsigned char* b, std::uint64_t nr, const std::uint64_t* args, Slot&& slot) {
+    if (b[5] != 0x0f || b[6] != 0x05) return false;
+    if (b[0] == 0x48 && b[1] == 0x8b && b[2] == 0x44 && b[3] == 0x24) {
+        std::uint64_t v = 0;
+        return b[4] < 0x80 && slot(b[4], v) && v == nr;
+    }
+    const int reg = b[0] == 0xbf ? 0 : b[0] == 0xbe ? 1 : b[0] == 0xba ? 2 : -1;
+    if (reg < 0) return false;
+    std::uint32_t imm;
+    std::memcpy(&imm, b + 1, 4);
+    return args[reg] == imm;   // a 32-bit load clears the upper half
 }
 // Stub for the site at `site`, whose first 5 bytes were `moved`.
 [[nodiscard]] inline std::vector<unsigned char> make_stub(std::uint64_t stub, std::uint64_t common,

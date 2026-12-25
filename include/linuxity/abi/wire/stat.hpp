@@ -308,6 +308,8 @@ struct StatxMount {
     bool known{false};
     std::uint64_t id{0};
     bool root{false};
+    bool unique{false};   // the id is the 64-bit one, STATX_MNT_ID_UNIQUE
+    std::uint32_t flags{0};   // immutable 0x10, append-only 0x20 (chattr's bits)
 };
 
 // `struct statx` (arch-independent, 256 bytes).
@@ -357,9 +359,10 @@ struct StatxMount {
     if (mnt.known) {
         constexpr std::uint32_t kMntId = 0x1000, kMntIdUnique = 0x4000;
         constexpr std::uint64_t kMountRoot = 0x2000;
-        sx.stx_mask |= kMntId | kMntIdUnique;
+        sx.stx_mask |= mnt.unique ? kMntIdUnique : kMntId;
         sx.stx_mnt_id = mnt.id;
-        sx.stx_attributes_mask |= kMountRoot;
+        sx.stx_attributes_mask |= kMountRoot | 0x30;
+        sx.stx_attributes |= mnt.flags;
         if (mnt.root) sx.stx_attributes |= kMountRoot;
     }
     std::vector<std::byte> out(sizeof sx);

@@ -23,6 +23,7 @@
 
 #include "display_attach.hpp"
 #include "engine/linux.hpp"
+#include "mount_rows.hpp"
 #include "guest_env.hpp"
 #include "guest_files.hpp"
 #include "host_run.hpp"
@@ -305,7 +306,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         if (const auto s = kernel::MachineSpec::host_meminfo_kb("SwapTotal:"))
             spec.swap_total = *s << 10;
 #endif
-        spec.release = o.release;
+        if (!o.release.empty()) spec.release = o.release;
         spec.nodename = o.hostname;
         // the guest runs on the host's hardware, so show it (LINUXITY_SYNTH_HW=1
         // keeps the fixed virtual machine)
@@ -716,49 +717,12 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     k.procs().set_host_resolver([&trap](std::int32_t g) { return static_cast<int>(trap.host_tid_of(g)); });
     k.procs().set_guest_resolver([&trap](std::int32_t h) { return static_cast<int>(trap.guest_pid_of_host(h)); });
     k.procs().set_tracer_resolver([&trap](std::int32_t g) { return trap.guest_trace_info(g); });
-    // a new mount namespace starts with its parent's guest mounts
-    k.procs().set_on_new_mnt_ns([&k](std::uint64_t parent, std::uint64_t child) {
-        k.files().clone_mnt_ns(parent, child);
-    });
-    k.procs().set_mount_ids([&k](const std::string& at) {
-        const auto m = k.files().mount_of(at);
-        return m.root ? static_cast<int>(m.id) : 0;
-    });
-    k.procs().set_mount_devs([&k](const std::string& at) -> std::string {
-        if (!k.files().mount_of(at).root) return {};
-        const auto pc = k.files().classify(at);
-        struct ::stat st{};
-        if (pc.realm != kernel::Realm2::host_backed || ::stat(pc.host_path.c_str(), &st) != 0) return {};
-        return std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
-    });
-    k.procs().set_made_mounts([&k] {
-        std::vector<kernel::ProcessTable::MadeMount> v;
-        k.files().for_each_guest_mount([&](std::uint64_t id, const std::string& at, bool tmpfs, bool ro, const std::string& origin) {
-            v.push_back({id, at, tmpfs ? "tmpfs" : origin == "/proc" ? "proc" : origin == "/sys" ? "sysfs"
-                                     : origin.starts_with("/dev/pts") ? "devpts" : origin == "/dev" ? "devtmpfs" : "",
-                         ro});
-        });
-        return v;
-    });
+    cli::wire_mounts(k);
     trap.set_guest_ids([&k](std::int32_t g) {
         const auto* p = k.procs().find(g);
         return p ? std::pair{p->uids[1], p->gids[1]} : std::pair<std::uint32_t, std::uint32_t>{0, 0};
     });
-    // pid namespaces: how one guest process numbers another
-    trap.set_pid_view(
-        [&k](std::int32_t viewer, std::int32_t pid) {
-            auto& t = k.procs();
-            const auto ns = kernel::ProcessTable::pid_ns(t.ns_of(viewer));
-            if (!ns) return pid;
-            if (const auto l = t.pid_in(ns, pid); l > 0) return l;
-            // a child forked a moment ago, before its spawn event lands
-            t.assign_ns_pid_from(pid, viewer);
-            return t.pid_in(ns, pid);
-        },
-        [&k](std::int32_t viewer, std::int32_t pid) {
-            const auto ns = kernel::ProcessTable::pid_ns(k.procs().ns_of(viewer));
-            return k.procs().pid_from(ns, pid);
-        });
+    wire_pid_view(trap, k);
 
     // Instance mode: no root program; the supervisor serves the control
     // socket from the trap's idle hook and starts sessions on request.

@@ -4,11 +4,13 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 1
+    .word 2
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
     .word lx_ig_fault_ret - lx_ig_header
+    .word 0     // no start-up code: libraries are not rewritten on this arch
+    .word 0
     .word 0
 
     .text
@@ -64,6 +66,7 @@ lx_ig_common:
     stp x9, x30, [sp, #144]
     mov x0, sp
     mov x1, x8
+    mov x2, #0
     bl lx_ig_handle
     mov x16, #0
     mov x9, #0x8000000000000000

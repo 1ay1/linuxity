@@ -26,14 +26,19 @@
 #include "linuxity/host/dirent_type.hpp"
 #include "linuxity/host/win_posix.hpp"   // realpath on Win32
 #include "linuxity/kernel/file_namespace.hpp"
+#include "linuxity/vfs/mqueuefs.hpp"
 #include "linuxity/vfs/pty_names.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lx::vfs {
 
@@ -52,7 +57,16 @@ namespace lx::vfs {
     std::function<int()> ctty = nullptr,
     std::string shm_dir = "/dev/shm",
     bool host_hw = false) {
-    return [ctty = std::move(ctty), shm = std::move(shm_dir), host_hw]
+    // What of the host's /dev the guest is shown. A lookup of any name under
+    // /dev that isn't there asks for the directory, so the host is looked at
+    // once a second and not each time.
+    struct HostNodes {
+        std::mutex lock;
+        std::chrono::steady_clock::time_point at{};
+        bool known{false};
+        std::vector<kernel::VirtualDirent> nodes;
+    };
+    return [ctty = std::move(ctty), shm = std::move(shm_dir), host_hw, seen = std::make_shared<HostNodes>()]
            (std::string_view abs) -> Result<kernel::VirtualFile> {
         // The character devices we pass straight through to the host. Each is
         // a genuine host device node with the exact semantics the guest wants.
@@ -114,20 +128,34 @@ namespace lx::vfs {
             vf.is_dir = true;
             for (auto n : kChar) vf.entries.push_back({std::string{n}, false});
             for (auto& l : kLinks) vf.entries.push_back({std::string{l.name}, false});
-            for (auto n : kHostDev)
-                if (host_dev_ok(n)) vf.entries.push_back({std::string{n}, false});
-            if (host_hw)
-                if (DIR* d = ::opendir("/dev")) {
-                    while (const dirent* de = ::readdir(d)) {
-                        const std::string_view n{de->d_name};
-                        if (n.find('/') == std::string_view::npos && hw_node(n))
-                            vf.entries.push_back({std::string{n}, host::dirent_type_in("/dev", de) == DT_DIR});
-                    }
-                    ::closedir(d);
+            {
+                const std::lock_guard held{seen->lock};
+                const auto now = std::chrono::steady_clock::now();
+                if (!seen->known || now - seen->at > std::chrono::seconds{1}) {
+                    seen->nodes.clear();
+                    for (auto n : kHostDev)
+                        if (host_dev_ok(n)) seen->nodes.push_back({std::string{n}, false});
+                    if (host_hw)
+                        if (DIR* d = ::opendir("/dev")) {
+                            while (const dirent* de = ::readdir(d)) {
+                                const std::string_view n{de->d_name};
+                                if (n.find('/') == std::string_view::npos && hw_node(n))
+                                    seen->nodes.push_back({std::string{n}, host::dirent_type_in("/dev", de) == DT_DIR});
+                            }
+                            ::closedir(d);
+                        }
+                    seen->at = now;
+                    seen->known = true;
                 }
+                vf.entries.insert(vf.entries.end(), seen->nodes.begin(), seen->nodes.end());
+            }
             // Common subdirs programs probe; empty is fine (getdents enumerates
             // nothing, but the dir exists so opendir/stat succeed).
             vf.entries.push_back({"shm", true});
+#if defined(__linux__)
+            if (struct ::stat mq{}; ::stat("/dev/mqueue", &mq) == 0 && S_ISDIR(mq.st_mode))
+                vf.entries.push_back({"mqueue", true});
+#endif
             vf.entries.push_back({"pts", true});
             vf.entries.push_back({"net", true});
             vf.entries.push_back({"kmsg", false});
@@ -231,6 +259,17 @@ namespace lx::vfs {
             vf.redirect_host = pty_slave_path(std::atoi(std::string{n}.c_str()));
             return ok(std::move(vf));
         }
+
+#if defined(__linux__)
+        // /dev/mqueue: the first IPC namespace's queues, the host's own names
+        // (vfs/mqueuefs.hpp). Whoever looks, as on Linux: the filesystem is
+        // the namespace's that mounted it.
+        if (abs == "/dev/mqueue" || abs.starts_with("/dev/mqueue/")) {
+            if (struct ::stat mq{}; ::stat("/dev/mqueue", &mq) != 0 || !S_ISDIR(mq.st_mode))
+                return err<kernel::VirtualFile>(Errno::enoent);
+            return mqueue_node(abs, "/dev/mqueue", {}, [](std::string_view n) { return std::string{n}; });
+        }
+#endif
 
         // /dev/shm/NAME -> the same name on the host's tmpfs. The producer is
         // called with the FULL path, so children need their own arm (as

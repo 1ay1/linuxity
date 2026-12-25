@@ -8,6 +8,7 @@
 #include "guest_harness.hpp"
 
 #include "engine/linux.hpp"
+#include "mount_rows.hpp"
 #include "linuxity/vfs/devfs.hpp"
 #include "linuxity/vfs/procfs.hpp"
 
@@ -21,6 +22,8 @@ std::optional<int> run(TestKernel& k, const std::string& host_exec,
                        const std::vector<std::string>& argv,
                        const std::vector<std::string>& env) {
     lx::runtime::PtraceTrap trap{host_exec, argv, env, {}};
+    lx::cli::wire_mounts(k);
+    lx::wire_pid_view(trap, k);
     auto r = lx::run_engine(trap, k, lx::abi::Arch::x86_64);
     if (!r) return std::nullopt;
     return *r;
@@ -33,6 +36,7 @@ std::optional<int> run_guest(const GuestTree& g, const GuestSetup& setup,
                              std::vector<std::string> env) {
     lx::host::PosixHost hw;
     TestKernel k{hw};
+    k.machine().root_host = g.root;
     if (g.upper.empty()) k.files().mount_host("/", g.root);
     else                 k.files().mount_host("/", g.root, g.upper);
     if (g.with_procfs)

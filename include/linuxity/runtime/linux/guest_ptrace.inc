@@ -37,7 +37,9 @@ public:
             if (parent <= 0 || known_gpid_of(parent) <= 0) return -EPERM;
             GtTrace tr;
             tr.tracer = host_tgid_of(parent);
+            tr.own_child = true;
             gtr_.emplace(me, tr);
+            ig_tracing_changed(me_tg);
             return 0;
         }
 
@@ -54,9 +56,11 @@ public:
             if (req == kSeize && (data & ~kGtOptMask)) return -EINVAL;
             GtTrace tr;
             tr.tracer = me_tg;
+            tr.own_child = host_ppid_of(host) == me_tg;
             tr.seized = req == kSeize;
             tr.opts = req == kSeize ? data : 0;
             auto& t = gtr_.emplace(host, tr).first->second;
+            ig_tracing_changed(host_tgid_of(host));
             if (req == kAttach) {
                 if (stopped_.count(host)) {
                     // already in a group-stop: that is its attach stop
@@ -94,6 +98,7 @@ public:
             const int sig = static_cast<int>(data);
             const bool owes = tasks_[host].in_call;
             gtr_.erase(it);
+            ig_tracing_changed(host_tgid_of(host));
             ::ptrace(PTRACE_SETOPTIONS, host, 0, base_opts_);
             if (owes) ::ptrace(PTRACE_SYSCALL, host, 0, sig);
             else      resume_run(host, sig);
@@ -266,6 +271,7 @@ private:
     };
     struct GtTrace {
         ::pid_t tracer{0};          // the tracer's thread group (host)
+        bool own_child{false};       // ...which is also its real parent
         std::uint64_t opts{0};
         bool seized{false};
         int mode{kModeCont};
@@ -547,6 +553,9 @@ private:
             }
             return false;
         }
+        // nobody traces anybody: no creator to look up (two reads of
+        // /proc/<tid>/status for every fork otherwise)
+        if (gtr_.empty()) return false;
         // the creator: the thread group for a thread, else the parent
         const ::pid_t tg = tgid_of(w);
         const bool thread = tg != w;
@@ -582,10 +591,12 @@ private:
         if (!gtr_.count(child)) {
             GtTrace c;
             c.tracer = it->second.tracer;
+            c.own_child = host_ppid_of(child) == c.tracer;
             c.opts = it->second.opts;
             c.seized = it->second.seized;
             c.auto_attach = true;
             gtr_.emplace(child, c);
+            ig_tracing_changed(host_tgid_of(child));
         }
         // a child that already took its first stop shows it now
         if (gt_held_new_.erase(child)) gt_on_new_task(child);
@@ -756,12 +767,16 @@ private:
         gt_held_new_.erase(w);
         if (auto it = gtr_.find(w); it != gtr_.end()) {
             const ::pid_t tracer = it->second.tracer;
+            // its real parent may have reaped it already, and then /proc has
+            // nothing to say of it
+            const ::pid_t parent = host_ppid_of(w);
+            const bool own_child = parent > 0 ? parent == tracer : it->second.own_child;
             gtr_.erase(it);
             // the tracer learns of the exit: always for a thread, and for a
             // process when it isn't also the real parent (who gets it anyway)
             const auto c = tgid_cache_.find(w);
             const bool leader = c == tgid_cache_.end() || c->second == w;
-            if (tracer > 0 && (!leader || host_ppid_of(w) != tracer)) {
+            if (tracer > 0 && (!leader || !own_child)) {
                 gt_exits_[tracer].push_back({w, gpid_of(w), status});
                 gt_chld_[tracer].push_back({gpid_of(w), 0});
                 ::kill(tracer, SIGCHLD);
@@ -775,7 +790,10 @@ private:
             const bool parked = it->second.parked;
             it = gtr_.erase(it);
             if (kill_it) ::syscall(SYS_tgkill, host_tgid_of(t), t, SIGKILL);
-            else if (parked) resume_run(t, 0);
+            else {
+                ig_tracing_changed(host_tgid_of(t));
+                if (parked) resume_run(t, 0);
+            }
         }
         gt_exits_.erase(w);
         gt_chld_.erase(w);

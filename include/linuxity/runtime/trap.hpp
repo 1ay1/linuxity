@@ -121,6 +121,8 @@ public:
         // emitted exactly when the call succeeded.
         if constexpr (requires { trap_.set_result_observer(std::function<void(std::int64_t)>{}); })
             trap_.set_result_observer([&](std::int64_t rc) { locked([&] { sys.fsnotify_commit(rc); }); });
+        if constexpr (requires { trap_.set_on_task_exit({}); })
+            trap_.set_on_task_exit([&] { locked([&] { sys.fan_task_exits(); }); });
         if constexpr (requires { trap_.set_fsnotify_hub(nullptr); })
             trap_.set_fsnotify_hub(&kernel_.files().fsnotify());
         for (;;) {
@@ -130,6 +132,13 @@ public:
             const auto t_got = prof_.on ? prof_clock() : 0;
             if (prof_.on) prof_.wait_ns += t_got - t_wait;
             locked([&] { apply_proc_events(); });
+            if constexpr (requires { trap_.set_watching(false); }) {
+                if (std::exchange(tasks_ended_, false)) {
+                    sys.bpf_closed();
+                    if (sys.fanotify_active()) locked([&] { sys.fan_sweep(); });
+                }
+                trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active());
+            }
             if (!still_running) {
                 cleanup_temps();
                 if constexpr (requires { trap_.ig_report(); }) if (prof_.on) trap_.ig_report();
@@ -153,18 +162,48 @@ public:
             abi::Outcome o = locked([&] { return sys.dispatch(f.regs); });
             if constexpr (requires { trap_.set_strict(::pid_t{}); trap_.current_tid(); })
                 if (locked([&] { return sys.take_strict(); })) trap_.set_strict(trap_.current_tgid());
+            // a socket filter attached by this very call has to see what the
+            // task sends next
+            if constexpr (requires { trap_.set_watching(false); })
+                if (sys.bpf_filters_active()) trap_.set_watching(true);
             // An open's pending state, taken with the dispatch: the open runs
             // unlocked and a sibling thread's dispatch would clobber it. Only
             // the outcomes that open something carry it.
+            // what it does to files is told to fanotify groups when it is over
+            if constexpr (requires { trap_.set_on_done({}); })
+                if (sys.fanotify_active())
+                    if (auto fn = locked([&] { return sys.take_fan_commit(); }))
+                        trap_.set_on_done([&locked, fn = std::move(fn)](std::int64_t rc) { locked([&] { fn(rc); }); });
             using OpenState = typename std::remove_cvref_t<decltype(sys)>::OpenState;
             std::optional<OpenState> open_state;
             if (o.template get_if<abi::Inject>() || o.template get_if<abi::Redirect>())
                 open_state = locked([&] { return sys.save_open_state(); });
+            bool opened_noted = false;
             auto note_opened = [&](std::int64_t fd) {
+                if (std::exchange(opened_noted, true)) return;   // done at the open's exit
                 locked([&] {
                     if (open_state) sys.restore_open_state(std::move(*open_state));
                     sys.note_opened_fd(fd);
                 });
+            };
+            // A new fd, at the exit of the open that made it, with the task
+            // still stopped: put it on record now (its path, and for a file
+            // just created the mode it was asked for), and tell the in-guest
+            // handler, before the task runs on and uses either. Done after
+            // the task was let go, a `creat(f, 0444); fstat` could be
+            // answered in the guest from the file as the host has it.
+            auto note_new_fd = [&](std::int64_t rc) {
+                if constexpr (requires { trap_.ig_note_fd(kernel_, 0, std::string{}); }) {
+                    if (rc < 0 || !locked([&] { return !sys.pending_open_path().empty(); })) return;
+                    note_opened(rc);
+                    locked([&] {
+                        const std::string p{kernel_.files().path_of_fd(static_cast<int>(rc))};
+                        if (!p.empty()) trap_.ig_note_fd(kernel_, static_cast<int>(rc), p);
+                        if constexpr (requires { trap_.ig_sync(kernel_, sys); }) trap_.ig_sync(kernel_, sys);
+                    });
+                } else {
+                    (void)rc;
+                }
             };
             // publish what the call changed to the in-guest handler
             if constexpr (runtime::AnswersInGuest<T, K, decltype(sys)>)
@@ -202,6 +241,13 @@ public:
                                 trap_.set_before_resume([&](std::int64_t v) {
                                     locked([&] { gc.before_resume(v); });
                                 });
+                        if constexpr (requires { trap_.set_finish({}); })
+                            if (gc.finish)
+                                trap_.set_finish([&](const std::vector<std::int64_t>& rets) {
+                                    const std::int64_t v = locked([&] { return gc.finish(rets); });
+                                    trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active());
+                                    return v;
+                                });
                         auto rr = trap_.run_in_guest(calls, gc.strings, gc.result_of, gc.retry_if_zero_ns,
                                                      gc.echild_is_zero);
                         if (!rr) return recover(rr.error());
@@ -230,13 +276,13 @@ public:
                     // hide, and the same inode refresh_virtual_fd rewrites.
                     // A task in a real user namespace of its own (that of a real
                     // network namespace) may not look into our /proc: a temp file.
-                    if (!in.is_dir && !in.keep_name && in.reopen_ok && memfd_reopen_ok() &&
-                        !kernel_.procs().net_isolated(kernel_.files().current_pid()))
-                        if (const int m = memfd_of(in.content); m >= 0) {
+                    if (!in.is_dir && (!in.keep_name || in.refuse_writes) && in.reopen_ok && memfd_reopen_ok() &&
+                        !kernel_.procs().host_isolated(kernel_.files().current_pid()))
+                        if (const int m = memfd_of(in.content, in.refuse_writes); m >= 0) {
                             const std::string via = "/proc/" + std::to_string(::getpid()) +
                                                     "/fd/" + std::to_string(m);
                             arm_blob();
-                            auto fdr = trap_.redirect(in.path_arg, via);
+                            auto fdr = trap_.redirect(in.path_arg, via, note_new_fd);
                             ::close(m);   // the guest's open holds it now
                             if (!fdr) return recover(fdr.error());
                             note_opened(*fdr);
@@ -259,7 +305,7 @@ public:
                                                 : materialize(in.content);
                     const std::string& backing = tmp.empty() && in.is_dir ? in.dir_host : tmp;
                     arm_blob();
-                    auto fdr = trap_.redirect(in.path_arg, backing);
+                    auto fdr = trap_.redirect(in.path_arg, backing, note_new_fd);
 #if defined(__linux__)
                     // ptrace's redirect has run the open by now, so the fd
                     // holds the inode and the name can go. Keeping it leaked
@@ -352,14 +398,7 @@ public:
                                 locked([&] { sys.note_linked(rd.linked->first, rd.linked->second); });
                             if constexpr (requires { trap_.set_ret_now(std::int64_t{0}); })
                                 if (rd.force_ret) trap_.set_ret_now(*rd.force_ret);
-                            // a new fd: tell the in-guest handler what it is
-                            // now, before the task runs on and uses it
-                            if constexpr (requires { trap_.ig_note_fd(kernel_, 0, std::string{}); })
-                                if (rc >= 0 && !rd.force_ret)
-                                    locked([&] {
-                                        if (!sys.pending_open_path().empty())
-                                            trap_.ig_note_fd(kernel_, static_cast<int>(rc), sys.pending_open_path());
-                                    });
+                            if (!rd.force_ret) note_new_fd(rc);
                         },
                         arg2, hp2_fit);
                     if (!retr) return recover(retr.error());
@@ -451,9 +490,15 @@ public:
                     // real interpreter. The image is replaced on success and
                     // observed as an EXEC event.
                     if constexpr (runtime::ExecsThroughInterp<T>) {
-                        auto er = trap_.exec_through_interp(
-                            ei.path_arg, ei.interp_host, ei.prog_guest,
-                            ei.prefix, ei.extra_args);
+                        auto er = [&] {
+                            if constexpr (requires { trap_.exec_through_interp(0, ei.interp_host, ei.prog_guest, ei.prefix,
+                                                                               ei.extra_args, true); })
+                                return trap_.exec_through_interp(ei.path_arg, ei.interp_host, ei.prog_guest, ei.prefix,
+                                                                 ei.extra_args, ei.keep_argv0);
+                            else
+                                return trap_.exec_through_interp(ei.path_arg, ei.interp_host, ei.prog_guest, ei.prefix,
+                                                                 ei.extra_args);
+                        }();
                         if (!er) return recover(er.error());
                         return Step::next;
                     } else {
@@ -572,7 +617,7 @@ public:
                     }
                     if constexpr (requires { trap_.wait_then_retry(std::int64_t{0}); }) {
                         if (v.wait_call) {
-                            auto st = trap_.call_then_retry(v.wait_call->nr, v.wait_call->a);
+                            auto st = trap_.call_then_retry(v.wait_call->nr, v.wait_call->a, v.wait_any);
                             if (!st) return recover(st.error());
                             return Step::next;
                         }
@@ -812,6 +857,7 @@ private:
     // capability (backend.hpp), not an inline probe: a backend that misspells
     // drain_proc_events now fails ReportsProcEvents where it declares itself,
     // instead of silently reporting no process events forever.
+    bool tasks_ended_{false};   // or started, or anything else
     void apply_proc_events() {
         // the CLONE_NEW* a spawn carries, on backends that report them
         auto ns_flags_of = [](const auto& e) -> std::uint64_t {
@@ -820,6 +866,7 @@ private:
         };
         if constexpr (runtime::ReportsProcEvents<T>) {
             for (auto& e : trap_.drain_proc_events()) {
+                tasks_ended_ = true;
                 using EV = std::decay_t<decltype(e)>;
                 switch (e.kind) {
                     case EV::spawn: {
@@ -923,6 +970,7 @@ private:
                         break;
                     case EV::zombie:
                         // exited, not yet waited for: /proc shows it as Z
+                        end_pid_ns_of(static_cast<std::int32_t>(e.pid));
                         if (auto* p = kernel_.procs().find_mut(static_cast<std::int32_t>(e.pid))) {
                             p->state = 'Z';
                             p->threads.clear();
@@ -931,6 +979,7 @@ private:
                         }
                         break;
                     case EV::reap:
+                        end_pid_ns_of(static_cast<std::int32_t>(e.pid));
                         kernel_.procs().drop_thread(static_cast<std::int32_t>(e.pid));
                         // its SysV attaches go and its SEM_UNDO adjustments apply
                         kernel_.procs().ipc().process_gone(static_cast<std::int32_t>(e.pid));
@@ -959,6 +1008,14 @@ private:
         }
     }
 
+    // A pid namespace ends with its init: whatever else is in it is killed
+    // (the kernel's zap_pid_ns_processes).
+    void end_pid_ns_of(std::int32_t pid) {
+        if constexpr (requires { trap_.deliver_signal(std::int32_t{0}, std::int32_t{0}); })
+            for (const std::int32_t g : kernel_.procs().pid_ns_ended_by(pid))
+                (void)trap_.deliver_signal(g, 9 /*SIGKILL*/);
+    }
+
     // Where the LINUXITY_TRACE log goes. If the value looks like a path
     // (contains '/'), append to that file (opened once); otherwise stderr.
     // Routing to a file keeps the trace out of a guest TUI's pty stream.
@@ -973,9 +1030,11 @@ private:
     }
 
     // A memfd holding `bytes`, or -1. The guest reopens it by path.
-    static int memfd_of(const std::vector<std::byte>& bytes) {
+    // `sealed`: nothing more can be written to it (EPERM).
+    static int memfd_of(const std::vector<std::byte>& bytes, bool sealed = false) {
 #if defined(__linux__)
-        const int fd = static_cast<int>(::syscall(SYS_memfd_create, "linuxity-vfile", 1u /*MFD_CLOEXEC*/));
+        const int fd = static_cast<int>(::syscall(SYS_memfd_create, "linuxity-vfile",
+                                                  1u /*MFD_CLOEXEC*/ | (sealed ? 2u /*MFD_ALLOW_SEALING*/ : 0u)));
         if (fd < 0) return -1;
         std::size_t off = 0;
         while (off < bytes.size()) {
@@ -983,6 +1042,7 @@ private:
             if (n <= 0) { ::close(fd); return -1; }
             off += static_cast<std::size_t>(n);
         }
+        if (sealed) (void)::fcntl(fd, 1033 /*F_ADD_SEALS*/, 0x2 | 0x4 | 0x8 /*SHRINK|GROW|WRITE*/);
         return fd;
 #else
         (void)bytes;

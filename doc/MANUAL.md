@@ -189,6 +189,9 @@ from; the guest does **not** see them as special):
 | `LINUXITY_TEST_NO_SECCOMP=1` | Force the slow `PTRACE_SYSCALL` drive mode instead of the seccomp filter. Useful for debugging or on kernels without `CONFIG_SECCOMP_FILTER` (which is auto-detected anyway). |
 | `LINUXITY_NO_DNS=1` | Disable the automatic host-`resolv.conf` binding (see [§10](#10-networking--dns)). The guest then sees only the rootfs's own `/etc/resolv.conf`. |
 | `LINUXITY_TRACE=<path>` | Write a per-syscall dispatch log (what was virtualized / forwarded / redirected / injected, and the return value) to `<path>` if it looks like a path, else stderr. Invaluable for debugging a program that misbehaves under linuxity. |
+| `LINUXITY_PROFILE=1` | At exit, print how many calls were trapped and how many the guest answered itself, with the time spent per syscall number (see [§14](#14-performance)). |
+| `LINUXITY_NO_DSO_PATCH=1` | Don't use rewritten copies of the loader and libraries (see [§14](#14-performance)); syscall sites are then patched one by one as they get hot, as on hosts other than x86-64. |
+| `LINUXITY_DSO_CACHE=<dir>` | Where the rewritten copies are kept. Default: `$XDG_CACHE_HOME/linuxity/dso`, else `~/.cache/linuxity/dso`. Safe to delete at any time; copies not used for a month are dropped. |
 | `LINUXITY_DELEGATED=1` | **Internal.** Set automatically when linuxity re-execs itself through `systemd-run` for a delegated cgroup scope. You should not set this yourself. |
 
 The guest **inherits your environment** (so `PATH`, `TERM`, `HOME`, `LANG`
@@ -436,21 +439,62 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the mechanism behind each of these.
 ## 14. Performance
 
 Guest **instructions run natively on the CPU** — there is no interpretation or
-JIT. The only overhead is at the *syscall boundary*, and even there:
+JIT. The only overhead is at the *syscall boundary*, and there are three ways
+a call can go, from cheapest to dearest:
 
-- A **seccomp BPF filter** traps only the ~90 syscalls linuxity must intercept
-  (path-carrying, identity, exec, wait, ioctl, uname, …). Everything else
-  (`read`, `write`, `mmap`, `futex`, `lseek`, arithmetic-only code, …) runs
-  with **zero** ptrace overhead.
-- Measured **~140×** faster than the fallback on a 2-million-syscall
-  microbenchmark (0.35 s vs 50 s).
+1. **Untouched.** A seccomp BPF filter lets every call linuxity has nothing to
+   say about (`read`, `write`, `mmap`, `futex`, sockets, …) run with no
+   involvement at all.
+2. **Answered in the guest.** The read-only path calls (`stat`, `open` for
+   reading, `access`, `readlink`, `getdents`, `getcwd`, …), `close` and
+   `dup` of any descriptor, the identity calls (`getpid`, `getuid`, …) and
+   `isatty` on a file are answered by a small handler mapped into the guest
+   process itself, which does what the supervisor would do (following
+   symlinks, saying ENOENT for a name under a directory that isn't there)
+   and falls back to it whenever it can't be sure. No context switch;
+   roughly 2-5x the cost of the bare call, since one call becomes a few.
+   For the guest's root every path is answered there. For an ordinary guest
+   user, the ones that are the same for everybody: every directory on the
+   way searchable by owner, group and others (`rwxr-xr-x`, as nearly all of
+   a system is), the file readable by all three for an `open`. A path
+   through `/root` or a private home, or a file like `/etc/shadow`, depends
+   on who is asking, and the supervisor (which has the ids, the groups and
+   the owners as the guest sees them) answers it.
+3. **Trapped.** Everything that changes the guest's world (creating, removing,
+   renaming, `chmod`, `exec`, `fork`, `wait`, signals to guest pids, …) stops
+   in the supervisor: two context switches, roughly 5-30 µs a call.
+
+How a call gets to the handler in (2):
+
+- On **x86-64**, the dynamic loader and every library it maps are **rewritten
+  ahead of time**: each `mov $nr,%eax; syscall` site becomes a jump to a stub
+  in a segment appended to a *copy* of the file, kept in
+  `~/.cache/linuxity/dso` (see `LINUXITY_DSO_CACHE`) and mapped in place of
+  the original. A process is on the fast path from its first call, which is
+  what makes short-lived processes (a shell script's thousand `sed`s) cheap.
+  The guest never sees the copy: the file at the library's path reads, stats
+  and appears in `/proc/<pid>/maps` as itself.
+- Anywhere else (a static binary, a site of an unusual shape, aarch64), a
+  site is patched in the running process once it has trapped a few times.
+
+A process traced by another guest process (`strace`, `gdb`), and one that has
+installed a seccomp filter of its own (a sandbox: `sshd`'s, `file`'s, a
+browser's), makes every call the plain way: the tracer sees each call, and the
+filter judges only the calls the program itself makes. Such a process is
+started with the unmodified loader and libraries, and its children with it.
+
+`LINUXITY_PROFILE=1` prints, at exit, how many calls went each way and what
+the trapped ones cost.
 
 If the host lacks `CONFIG_SECCOMP_FILTER`, linuxity automatically uses the
-`PTRACE_SYSCALL` fallback (correct, just slower). You can force it with
-`LINUXITY_TEST_NO_SECCOMP=1` for debugging.
+`PTRACE_SYSCALL` fallback (correct, just slower: every call stops). You can
+force it with `LINUXITY_TEST_NO_SECCOMP=1` for debugging.
 
-**Rule of thumb:** CPU-bound work runs at bare-metal speed; syscall-heavy work
-pays a small trap cost only on the intercepted subset.
+**Rule of thumb:** CPU-bound work, I/O on open files, and networking run at
+bare-metal speed. Reading a tree (`ls -lR`, `grep -r`, `tar c`, an interpreter
+importing modules) costs 1.1-1.8x, `find` over thousands of directories up to
+3.5x. What stays expensive is what has to trap: starting processes (2-2.5x for
+a bare fork+exec+wait) and creating or deleting many small files (4-5x).
 
 ---
 
@@ -510,14 +554,101 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
 - **What only a privileged host user can switch on** is granted in the guest's
   own terms and kept by linuxity, without the effect on the hardware: a realtime
   or deadline policy reads back and is inherited, but the host schedules the task
-  as before; `mlock` past the host's limit brings the pages in, but the host may
+  as before; a nice value below the host user's own (a negative one, usually)
+  reads back too and gives no more of the CPU; `mlock` past the host's limit
+  brings the pages in, but the host may
   still swap them; alarm timers don't wake a suspended machine. PI mutexes work
   but lend no priority.
-- **Not provided** (the call fails, as in an unprivileged container):
-  `fanotify` marks that need privilege, raw and packet sockets, hardware perf
-  events, `chattr +i`, mount propagation, and the new mount API
-  (`open_tree`/`move_mount`; `mount(2)` works).
+- **Not provided** (the call fails, as in an unprivileged container): raw IP
+  sockets, BPF programs other than socket filters, system-wide perf events, and
+  `userfaultfd` for faults taken inside a system call.
+- **BPF** (`bpf(2)`), where the host keeps it for its own root, is linuxity's:
+  hash and array maps, and socket-filter programs that linuxity verifies and
+  interprets. Its verifier is simpler than the kernel's and refuses some
+  programs the kernel would take (loops it can't bound, calls between
+  functions); every access is checked again as the program runs. A filter can
+  be attached (`SO_ATTACH_BPF`) to an `AF_UNIX` socket, and runs on what is
+  sent to it through a connected datagram or seqpacket socket; a send to an
+  address, and other socket families, are not filtered. While a filter is
+  attached every guest system call is slower, as with fanotify. Classic
+  filters (`SO_ATTACH_FILTER`) are the host's and work everywhere.
+- **Packet sockets** (`AF_PACKET`) for the guest's root are real, but on a
+  network of their own with only a loopback device: no host traffic is seen or
+  sent. They need the host to allow user namespaces; otherwise `EPERM`.
+- **Network namespaces** (`unshare -n`) are the host's own, made by the
+  guest's task inside a user namespace of its own, and start with a downed
+  loopback device and nothing else. The task keeps the network's
+  capabilities there, so `ip link set lo up`, new devices, addresses and
+  routes work; they are kept by whoever runs in that namespace, also a guest
+  user that isn't root. Where the host allows no user namespaces a network
+  namespace exists on paper only and shows the host's network.
+- **`argv[0]`** of a dynamically linked program is the one its caller gave
+  (a login shell's `-bash`, `sh -c`'s `$0`) where the guest's loader takes
+  `--argv0`: glibc 2.33 or newer, musl. With an older glibc the program
+  sees the path it was found by instead.
+- **Perf counters** that also count the kernel are given to the guest's root
+  as counters of the task's own code where the host's `perf_event_paranoid`
+  allows no more.
+- **Mounts** are the guest's own, never the host's: tmpfs, binds, proc, sysfs,
+  devpts and `/dev`, by `mount(2)` or the fd-based API (`fsopen`, `open_tree`,
+  `move_mount`, `mount_setattr`), with propagation between namespaces. A
+  filesystem that needs a device or a driver (ext4, overlay) is accepted and
+  remembered but shows nothing. A tmpfs has no size limit of its own, and shares
+  its device number with the host directory behind it.
+- **`fanotify`** is linuxity's own, permission events included. While a guest
+  process has a group open, every process of the guest stops at each call, so
+  the whole guest runs slower. Reads and writes through `mmap`, and those of a
+  process being debugged inside the guest, make no events; a process asleep in a
+  wait with a timeout or on a futex when the first group is made is watched from
+  when it next runs, and may have one read missed.
+- **Keyrings** (`add_key`, `keyctl`) are the guest's own and end with the run;
+  the host user's keys are not visible in it. The types are `keyring`, `user`,
+  `logon` and `big_key`, and there is no `/sbin/request-key` helper.
+- **`chattr +i` and `+a`** are kept and enforced by linuxity, on the filesystems
+  that have such flags, for guest processes only. While any file has one, the
+  guest's file calls take the slower path.
 - Some `/proc` counters are static snapshots rather than live-advancing.
+- **Sysctls** under `/proc/sys` show the host's limits and linuxity's own
+  facts, and are read-only but for the few that are the guest's to set
+  (`kernel/hostname`, `kernel/domainname`, `vm/drop_caches`, and the
+  `user/max_*_namespaces` limits, of which `max_user_namespaces` is
+  enforced): the guest's root is refused the rest (`EACCES`, by `access` as
+  by `open`), as root in a user namespace is. `kernel/ns_last_pid` reads the
+  last pid given out and can't be set: guest pids are never reused.
+- **`io_uring`** is not offered (`ENOSYS`): its operations take paths the
+  kernel reads from a shared ring, where linuxity can't translate them.
+  Programs fall back to plain system calls.
+- **POSIX message queues** are the host's, with the host user's limits: the
+  guest's root can't make one larger than `/proc/sys/fs/mqueue/msg_max` and
+  `msgsize_max` allow, nor set those. In the guest's first IPC namespace
+  their names are the host's own, shared with it, and `/dev/mqueue` shows
+  them. A namespace made later (`unshare -i`) has names of its own, and
+  `mount -t mqueue` there shows those; they go when linuxity ends, not when
+  the namespace does.
+- **Pid namespaces** are linuxity's own numbering: a namespace's init is 1,
+  adopts its orphans, is spared the signals it has no handler for (and
+  `SIGKILL` from inside), and takes the namespace with it when it ends.
+  The same holds for the guest's first process, the init of everything in
+  it: `kill 1` from inside does nothing unless it handles the signal, as in
+  any container, while Ctrl-C at the terminal and `linuxity stop` still end it.
+  `kill(-1)` reaches what the caller's namespace holds, never the caller or
+  init. Asking about every possible pid in turn is slow, each a trapped call.
+- **Time namespaces** are the host's own, made by the guest's task inside a
+  user namespace of its own (so the vDSO's clocks move too), and
+  `/proc/self/timens_offsets` is the host's file. Where the host allows no
+  user namespaces they exist on paper only and every clock stays the host's.
+  Going back to the first time namespace enters a new one with no offsets,
+  which keeps the same time; only a process's own `timens_offsets` can be
+  opened.
+- **Notification pipes** (`pipe2` with `O_NOTIFICATION_PIPE`) carry the
+  events of the guest's keys (`KEYCTL_WATCH_KEY`), linuxity's own like the
+  keyrings. A read returns one notification where the kernel may return
+  several, a queue holds at most 254, and the pipe's writing end, which the
+  kernel refuses a write to, accepts one here.
+- **SysV message queues** work, each `msgsnd` and `msgrcv` at the cost of a
+  trapped call (the owner and mode are the guest's to check), so a program
+  that lives on them (`fakeroot`'s default transport) runs slower than its
+  other calls would suggest.
 
 None of these affect the common case: running a distro shell, building
 software, and using the package manager.

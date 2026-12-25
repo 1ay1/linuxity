@@ -222,7 +222,7 @@ int lx::cli::host_run(Options& o, int, char**) {
     cfg->root = o.root;
     for (auto& c : cfg->root) if (c == '\\') c = '/';
     cfg->machine.nodename = o.hostname;
-    cfg->machine.release = o.release;
+    if (!o.release.empty()) cfg->machine.release = o.release;
     // DNS through the one policy every host runs (kernel/resolver.hpp), with
     // Windows' per-adapter servers as the host's source -- the same choice
     // guest_files.hpp makes on the POSIX hosts.

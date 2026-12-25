@@ -114,7 +114,7 @@ struct Machine {
         const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
         spec.ncpu = n > 0 ? n : 1;
         spec.mem_total = vm_bytes(o);
-        spec.release = o.release;
+        if (!o.release.empty()) spec.release = o.release;
         spec.nodename = o.hostname;
         spec.machine_arch = "aarch64";
         {

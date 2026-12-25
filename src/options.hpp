@@ -22,7 +22,7 @@ struct Options {
     bool host_pids{false};
     kernel::ResourceSpec res;
     std::string hostname{"linuxity"};
-    std::string release{"6.6.0-linuxity"};
+    std::string release;   // empty = MachineSpec::default_release
     bool host_hw{true};
 
     // login

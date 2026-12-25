@@ -323,6 +323,119 @@ int main(void) {
                 "fanotify_mark");
         if (fd >= 0) LX_SYS1(SYS_close, fd);
     }
+    // Groups that report ids rather than fds are open to everyone (5.13), so
+    // here the records themselves can be compared.
+    {
+        static unsigned char ev[4096];
+        // CLOEXEC NONBLOCK, REPORT_FID REPORT_DIR_FID REPORT_NAME
+        const long g = LX_SYS2(SYS_fanotify_init, 0xe03, 0);
+        lx_emit("fanotify_init", g < 0 ? g : 1, "a group that reports ids");
+        // OPEN MODIFY CLOSE_WRITE ATTRIB CREATE DELETE MOVED_*, ON_CHILD, ONDIR
+        lx_emit("fanotify_mark", (g < 0) ? g : LX_SYS5(SYS_fanotify_mark, g, 1, 0x480003eeull, AT_FDCWD, DIR),
+                "watch a directory and what is in it");
+        lx_emit("fanotify_mark", (g < 0) ? g : LX_SYS5(SYS_fanotify_mark, g, 1, 0x10000, AT_FDCWD, DIR),
+                "permission events are not for such a group");
+        lx_emit("fanotify_mark", (g < 0) ? g : LX_SYS3(SYS_read, g, ev, sizeof ev), "nothing yet is EAGAIN");
+        const long f = LX_SYS4(SYS_openat, AT_FDCWD, DIR "/fan", O_WRONLY | O_CREAT, 0600);
+        if (f >= 0) { LX_SYS3(SYS_write, f, "x", 1); LX_SYS1(SYS_close, f); }
+        long n = (g < 0) ? -1 : LX_SYS3(SYS_read, g, ev, sizeof ev);
+        for (int k = 0; k < 4; ++k) {
+            // event_len, vers, metadata_len, mask; then a record: type, len, fid, name
+            unsigned len = 0;
+            unsigned long long mask = 0;
+            int kind = -1, named = 0;
+            if (n >= 28) {
+                memcpy(&len, ev, 4);
+                memcpy(&mask, ev + 8, 8);
+                kind = ev[24];
+                unsigned hb = 0;
+                memcpy(&hb, ev + 36, 4);
+                named = strcmp((const char*)ev + 44 + hb, "fan") == 0;
+                memmove(ev, ev + len, (unsigned long)n - len);
+                n -= len;
+            }
+            char what[96];
+            snprintf(what, sizeof what, "event %d of create, write, close (record %d, named %d)", k, kind, named);
+            lx_emit("fanotify_mark", (long)mask, what);
+        }
+        LX_SYS3(SYS_mkdirat, AT_FDCWD, DIR "/fand", 0700);
+        LX_SYS4(SYS_renameat, AT_FDCWD, DIR "/fan", AT_FDCWD, DIR "/fan2");
+        LX_SYS3(SYS_unlinkat, AT_FDCWD, DIR "/fan2", 0);
+        LX_SYS3(SYS_unlinkat, AT_FDCWD, DIR "/fand", 0x200);
+        n = (g < 0) ? -1 : LX_SYS3(SYS_read, g, ev, sizeof ev);
+        unsigned long long all = 0;
+        long count = 0;
+        for (long at = 0; at + 24 <= n; ++count) {
+            unsigned len;
+            unsigned long long mask;
+            memcpy(&len, ev + at, 4);
+            memcpy(&mask, ev + at + 8, 8);
+            all |= mask;
+            at += len;
+        }
+        lx_emit("fanotify_mark", (long)all, "mkdir, rename, unlink and rmdir, together");
+        lx_emit("fanotify_mark", count, "in so many events");
+        if (g >= 0) LX_SYS1(SYS_close, g);
+    }
+
+    // -- keyrings, and what takes privilege --------------------------------
+    // A host without keyrings (Android) says ENOSYS or EACCES throughout;
+    // where they work, all of it has to.
+#if defined(SYS_add_key) && defined(SYS_keyctl)
+    {
+        static char got[16];
+        const long ring = LX_SYS2(SYS_keyctl, 1 /*JOIN_SESSION_KEYRING*/, 0);
+        const int none = ring < 0;
+        const long key = LX_SYS5(SYS_add_key, "user", "lx-probe", "abc", 3, -3 /*session*/);
+        lx_emit("add_key", none || (key > 0 && LX_SYS5(SYS_add_key, "user", 0, "abc", 3, -3) < 0),
+                "a key in our own session keyring; one with no name is refused");
+        lx_emit("request_key", none || (LX_SYS4(SYS_request_key, "user", "lx-probe", 0, 0) == key &&
+                                        LX_SYS4(SYS_request_key, "user", "lx-absent", 0, 0) == -126),
+                "found by its name, and ENOKEY for another");
+        lx_emit("keyctl", none || (LX_SYS4(SYS_keyctl, 11 /*READ*/, key, got, sizeof got) == 3 && got[2] == 'c'),
+                "read it back");
+        lx_emit("keyctl", none || (LX_SYS2(SYS_keyctl, 3 /*REVOKE*/, key) == 0 &&
+                                   LX_SYS4(SYS_keyctl, 11, key, got, sizeof got) == -128),
+                "revoked, reading it is EKEYREVOKED");
+        // a notification pipe, where the kernel has them (ENOPKG, or EINVAL
+        // from one older than the flag, where it doesn't)
+        {
+            int wq[2] = {-1, -1};
+            unsigned rec[4] = {0, 0, 0, 0};
+            const long made = none ? -1 : LX_SYS2(SYS_pipe2, wq, 0x80 /*O_NOTIFICATION_PIPE*/);
+            const long seen = made == 0 ? LX_SYS5(SYS_add_key, "user", "lx-watched", "a", 1, -3) : -1;
+            const int told = made == 0 && LX_SYS3(SYS_ioctl, wq[0], 0x5760 /*IOC_WATCH_QUEUE_SET_SIZE*/, 1) == 0 &&
+                             LX_SYS4(SYS_keyctl, 32 /*WATCH_KEY*/, seen, wq[0], 3) == 0 &&
+                             LX_SYS4(SYS_keyctl, 2 /*UPDATE*/, seen, "b", 1) == 0 &&
+                             LX_SYS3(SYS_read, wq[0], rec, sizeof rec) == 16 && rec[0] == (1u | 1u << 24) &&
+                             rec[1] == (16u | 3u << 8) && rec[2] == (unsigned)seen;
+            lx_emit("pipe2", none || made == -65 || made == -22 || told,
+                    "a notification pipe says a watched key was updated");
+            if (wq[0] >= 0) LX_SYS1(SYS_close, wq[0]);
+            if (wq[1] >= 0) LX_SYS1(SYS_close, wq[1]);
+        }
+    }
+#else
+    lx_emit("add_key", LX_NA, "a key in our own session keyring; one with no name is refused");
+    lx_emit("request_key", LX_NA, "found by its name, and ENOKEY for another");
+    lx_emit("keyctl", LX_NA, "read it back");
+    lx_emit("keyctl", LX_NA, "revoked, reading it is EKEYREVOKED");
+    lx_emit("pipe2", LX_NA, "a notification pipe says a watched key was updated");
+#endif
+    {
+        // SOL_SOCKET, SO_SNDBUFFORCE: root's, so it works or is EPERM
+        const long s = LX_SYS3(SYS_socket, 1, 2, 0);
+        static int size = 8192;
+        const long f = LX_SYS5(SYS_setsockopt, s, 1, 32, &size, sizeof size);
+        lx_emit("setsockopt", f == 0 || f == -1, "SO_SNDBUFFORCE works for root and is EPERM for others");
+        LX_SYS1(SYS_close, s);
+        const long u = LX_SYS1(SYS_userfaultfd, 0x8);
+        lx_emit("userfaultfd", u < 0, "a flag userfaultfd hasn't is refused");
+        // root's too, or nobody's: either way not with these arguments
+        static unsigned long long no_map[9];
+        lx_emit("bpf", LX_SYS3(SYS_bpf, 0 /*MAP_CREATE*/, no_map, sizeof no_map) < 0, "a map of no type is refused");
+        lx_emit("perf_event_open", LX_SYS5(SYS_perf_event_open, 0, 0, -1, -1, 0) < 0, "a counter with no attributes is refused");
+    }
 
     // -- landlock ----------------------------------------------------------
     // restrict_self is IRREVERSIBLE: it sandboxes the caller for life. So the

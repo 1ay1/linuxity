@@ -68,7 +68,7 @@ struct EnvConfig {
 
     // system
     std::string hostname{"linuxity"};
-    std::string kernel_release{"6.6.0-linuxity"};
+    std::string kernel_release;   // empty = MachineSpec::default_release
     bool host_hardware{true};
     bool host_pids{false};
     std::string timezone;
@@ -148,7 +148,7 @@ inline constexpr Field kFields[] = {
 
     {"system.hostname", Type::string, "linuxity", "Hostname the guest sees (uname -n, /etc/hostname).", "", true,
         [](EnvConfig& c, const Val& v) { c.hostname = v.s; }},
-    {"system.kernel-release", Type::string, "6.6.0-linuxity", "Kernel release the guest sees (uname -r).", "", false,
+    {"system.kernel-release", Type::string, "", "Kernel release the guest sees (uname -r). Empty: the host's version, within 6.6 to 6.18.", "", false,
         [](EnvConfig& c, const Val& v) { c.kernel_release = v.s; }},
     {"system.host-hardware", Type::boolean, "true", "Show the real CPU, memory, thermal and battery data instead of a synthetic machine.", "", false,
         [](EnvConfig& c, const Val& v) { c.host_hardware = v.b; }},

@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -70,7 +71,10 @@ struct MetaRecord {
     // The device a mknod(2) by guest root made. The host won't create one for
     // us, so there it is an empty regular file.
     std::uint32_t major{0}, minor{0};
-    enum Have : std::uint8_t { kMode = 1, kUid = 2, kGid = 4, kNlink = 8, kFifo = 16, kChr = 32, kBlk = 64 };
+    // The inode flags (FS_IOC_SETFLAGS) that take privilege on the host:
+    // immutable 0x10, append-only 0x20.
+    std::uint32_t flags{0};
+    enum Have : std::uint8_t { kMode = 1, kUid = 2, kGid = 4, kNlink = 8, kFifo = 16, kChr = 32, kBlk = 64, kFlags = 128 };
     std::uint8_t have{0};
 };
 
@@ -150,6 +154,14 @@ public:
         return ".linuxity-meta";
     }
 
+    // The name a guest path's record is kept under, when that isn't the path
+    // itself: a file seen through a bind has one record, and a tmpfs's files
+    // don't share theirs with what it covers. Names under kScratch belong to
+    // a filesystem that ends with this run, and are not journaled.
+    static constexpr std::string_view kScratch = "/.linuxity-fs";
+    void set_key(std::function<std::string(const std::string&)> f) { key_ = std::move(f); }
+    [[nodiscard]] bool has_key() const noexcept { return static_cast<bool>(key_); }
+
     // Record a guest chmod: the guest-intended permission bits (07777 mask;
     // file-type bits are ignored). Idempotent per path.
     //
@@ -158,8 +170,10 @@ public:
     // requested bits, and no owner is recorded, the overlay adds nothing --
     // stat reads the inode -- so nothing is journaled. Ordinary 0644/0755
     // chmods from package installs (13k of them here) all land in this case.
-    void set_mode(const std::string& guest_path, std::uint32_t mode,
+    void set_mode(const std::string& path_, std::uint32_t mode,
                   std::uint32_t host_mode = 0xffffffffu) {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         if (host_mode != 0xffffffffu && (host_mode & abi::wire::kPermMask) == (mode & abi::wire::kPermMask)) {
             auto it = table_.find(guest_path);
@@ -183,8 +197,10 @@ public:
     // over a world it owns), so chown to 0:0 on a path with no record is a
     // no-op and is NOT journaled. pacman chowns every file it installs to
     // root, which left 53k redundant records that every fork re-parsed.
-    void set_owner(const std::string& guest_path, std::uint32_t uid,
+    void set_owner(const std::string& path_, std::uint32_t uid,
                    std::uint32_t gid) {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         auto it = table_.find(guest_path);
         if (it == table_.end() && (uid == 0 || uid == 0xffffffffu) &&
@@ -199,19 +215,25 @@ public:
 
     // A FIFO the host wouldn't let us create (Android forbids them), kept as
     // an empty regular file that the guest sees as S_IFIFO.
-    void set_fifo(const std::string& guest_path) {
+    void set_fifo(const std::string& path_) {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         auto& r = table_[guest_path];
         r.have |= MetaRecord::kFifo;
         append(guest_path, r);
     }
-    [[nodiscard]] bool is_fifo(const std::string& guest_path) const {
+    [[nodiscard]] bool is_fifo(const std::string& path_) const {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         auto it = table_.find(guest_path);
         return it != table_.end() && (it->second.have & MetaRecord::kFifo) != 0;
     }
 
-    void set_device(const std::string& guest_path, bool block, std::uint32_t major, std::uint32_t minor) {
+    void set_device(const std::string& path_, bool block, std::uint32_t major, std::uint32_t minor) {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         auto& r = table_[guest_path];
         r.have |= block ? MetaRecord::kBlk : MetaRecord::kChr;
@@ -220,18 +242,41 @@ public:
         append(guest_path, r);
     }
 
+    // chattr's immutable and append-only, as the guest set them.
+    void set_flags(const std::string& path_, std::uint32_t flags) {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
+        catch_up();
+        if (!flags && !table_.count(guest_path)) return;
+        auto& r = table_[guest_path];
+        r.flags = flags;
+        r.have = static_cast<std::uint8_t>(flags ? r.have | MetaRecord::kFlags : r.have & ~MetaRecord::kFlags);
+        if (flags) flagged_ = true;
+        if (is_redundant(r)) { table_.erase(guest_path); append_tombstone(guest_path); return; }
+        append(guest_path, r);
+    }
+    [[nodiscard]] std::uint32_t flags_of(const std::string& path) const {
+        if (!any_flags()) return 0;
+        const auto r = lookup(path);
+        return r && (r->have & MetaRecord::kFlags) ? r->flags : 0;
+    }
+    // Has any file had such a flag? Until then nobody needs to look.
+    [[nodiscard]] bool any_flags() const noexcept { return flagged_; }
+
     // A record that says nothing the default view doesn't already: owner
     // root (or unset) and no mode. Such records are dropped.
     [[nodiscard]] static bool is_redundant(const MetaRecord& r) noexcept {
         const bool owner_default = (!(r.have & MetaRecord::kUid) || r.uid == 0) &&
                                    (!(r.have & MetaRecord::kGid) || r.gid == 0);
         return owner_default && !(r.have & MetaRecord::kMode) &&
-               !(r.have & (MetaRecord::kNlink | MetaRecord::kFifo | MetaRecord::kChr | MetaRecord::kBlk));
+               !(r.have & (MetaRecord::kNlink | MetaRecord::kFifo | MetaRecord::kChr | MetaRecord::kBlk | MetaRecord::kFlags));
     }
 
     // On rename/link the metadata should travel with the file. Move any record
     // from `from` to `to` (overwriting `to`'s prior record if present).
-    void rename(const std::string& from, const std::string& to) {
+    void rename(const std::string& from_path, const std::string& to_path) {
+        std::string from_buf, to_buf;
+        const std::string &from = named(from_path, from_buf), &to = named(to_path, to_buf);
         if (from == to) return;
         catch_up();
         // A directory takes everything under it along: every record whose
@@ -264,7 +309,7 @@ public:
         // Always journal the removal of `to`'s and `from`'s old state so a
         // replay reconstructs the post-rename world exactly (even if `from`
         // had no record, `to`'s prior record must be cleared).
-        if (it == table_.end()) { forget(to); table_.erase(from); return; }
+        if (it == table_.end()) { drop(to); table_.erase(from); return; }
         MetaRecord rec = it->second;
         table_.erase(it);
         table_[to] = rec;
@@ -276,9 +321,10 @@ public:
     // same path start fresh at the host defaults. Journaled as a tombstone so
     // a later replay does NOT resurrect the stale record.
     void forget(const std::string& guest_path) {
+        std::string buf;
+        const std::string& k = named(guest_path, buf);
         catch_up();
-        bool had = table_.erase(guest_path) != 0;
-        if (had) append_tombstone(guest_path);
+        drop(k);
     }
 
     // Nothing recorded at all (after catching up once): the common case,
@@ -286,7 +332,9 @@ public:
     [[nodiscard]] bool empty() const { catch_up(); return table_.empty(); }
     // The record for a path in the table as it stands (no catch-up): for a
     // walk that already caught up through empty().
-    [[nodiscard]] const MetaRecord* peek(const std::string& guest_path) const {
+    [[nodiscard]] const MetaRecord* peek(const std::string& path_) const {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         auto it = table_.find(guest_path);
         return it == table_.end() ? nullptr : &it->second;
     }
@@ -300,7 +348,9 @@ public:
     // processes appended -- or `su nobody -c 'touch f'` would leave the
     // parent seeing f as root's. One stat when nothing changed.
     [[nodiscard]] std::optional<MetaRecord> lookup(
-        const std::string& guest_path) const {
+        const std::string& path_) const {
+        std::string keyed_;
+        const std::string& guest_path = named(path_, keyed_);
         catch_up();
         auto it = table_.find(guest_path);
         if (it == table_.end()) return std::nullopt;
@@ -333,13 +383,28 @@ public:
     }
 
 private:
+    [[nodiscard]] const std::string& named(const std::string& path, std::string& buf) const {
+        if (!key_) return path;
+        buf = key_(path);
+        return buf;
+    }
+    void drop(const std::string& key) {
+        if (table_.erase(key) != 0) append_tombstone(key);
+    }
+    [[nodiscard]] bool journaled(const std::string& key) const {
+#if defined(__linux__)
+        if (key.starts_with(kScratch)) return false;   // one supervisor: nobody else reads it
+#endif
+        (void)key;
+        return !journal_path_.empty();
+    }
     // Append one record to the journal (line: "<octal-mode> <uid> <gid> <have>
     // <path>\n"). Best-effort and crash-tolerant: a torn tail line is skipped
     // on replay. We rewrite the whole map only rarely (never, in practice —
     // append-only with last-writer-wins on replay keeps it correct and cheap).
     void append(const std::string& path, const MetaRecord& r) {
         if (changed_) changed_->push_back(path);
-        if (journal_path_.empty()) return;
+        if (!journaled(path)) return;
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
         write_line(fp, path, r);
@@ -350,26 +415,22 @@ private:
         // from seen_ -- theirs and ours; ours again is harmless, last wins.
     }
 
-    // nlink goes LAST and only when set, so a journal written before this
+    // nlink (or a device, then the inode flags) goes LAST and only when set, so a journal written before this
     // field existed still parses (the reader asks for 4 fields and takes
     // a 5th if it is there) and the common record stays the same size.
     static void write_line(std::FILE* fp, const std::string& path, const MetaRecord& r) {
-        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0)
-            std::fprintf(fp, "%o %u %u %u %u:%u %s\n", r.mode, r.uid, r.gid,
-                         static_cast<unsigned>(r.have), r.major, r.minor, path.c_str());
-        else if ((r.have & MetaRecord::kNlink) != 0)
-            std::fprintf(fp, "%o %u %u %u %u %s\n", r.mode, r.uid, r.gid,
-                         static_cast<unsigned>(r.have), r.nlink, path.c_str());
-        else
-            std::fprintf(fp, "%o %u %u %u %s\n", r.mode, r.uid, r.gid,
-                         static_cast<unsigned>(r.have), path.c_str());
+        std::fprintf(fp, "%o %u %u %u ", r.mode, r.uid, r.gid, static_cast<unsigned>(r.have));
+        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0) std::fprintf(fp, "%u:%u ", r.major, r.minor);
+        else if ((r.have & MetaRecord::kNlink) != 0) std::fprintf(fp, "%u ", r.nlink);
+        if ((r.have & MetaRecord::kFlags) != 0) std::fprintf(fp, "%x ", r.flags);
+        std::fprintf(fp, "%s\n", path.c_str());
     }
 
     // A TOMBSTONE line (have==0xff sentinel) records a removal: replay drops any
     // record for the path. This keeps append-only journaling accurate across
     // unlink/rmdir/rename without ever rewriting the file.
     void append_tombstone(const std::string& path) {
-        if (journal_path_.empty()) return;
+        if (!journaled(path)) return;
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
         std::fprintf(fp, "0 0 0 255 %s\n", path.c_str());
@@ -403,17 +464,25 @@ private:
             int off2 = 0;
             if (std::sscanf(line.c_str() + off, "%u %n", &nlink, &off2) == 1) off += off2;
         }
+        unsigned flags = 0;
+        if (have != 255u && (have & MetaRecord::kFlags) != 0) {
+            int off2 = 0;
+            if (std::sscanf(line.c_str() + off, "%x %n", &flags, &off2) == 1) off += off2;
+            flagged_ = true;
+        }
         std::string path = line.substr(static_cast<std::size_t>(off));
         if (path.empty()) return;
         if (have == 255u) { table_.erase(path); return; }   // tombstone
         MetaRecord r;
         r.mode = mode; r.uid = uid; r.gid = gid; r.nlink = nlink;
         r.major = major; r.minor = minor;
+        r.flags = flags;
         r.have = static_cast<std::uint8_t>(have);
         if (is_redundant(r)) { table_.erase(path); return; }
         table_[path] = r;   // last line for a path wins
     }
 
+    std::function<std::string(const std::string&)> key_;
     std::string upper_;
     std::vector<std::string> host_bases_;
     std::string journal_path_;
@@ -421,6 +490,7 @@ private:
     // catch up on other processes' appends.
     mutable std::unordered_map<std::string, MetaRecord> table_;
     mutable JournalTail tail_;           // how much of the journal table_ holds
+    mutable bool flagged_{false};
     std::vector<std::string>* changed_{nullptr};
 
     // Rewrite the journal to exactly the live records, atomically.

@@ -117,14 +117,16 @@ coherent tiny pid namespace (which proot does NOT have — proot leaks host pids
    the overlay (build tools / `inotifywait` watch the ROOTFS, not the host);
    the file-handle API `name_to_handle_at`/`open_by_handle_at` gives handles of
    linuxity's own (abi/file_handles.inc), never the host's, which would encode
-   host inode identity; the new mount API `fsopen`/`fsconfig`/`fsmount`/`move_mount`/
-   `open_tree`/`mount_setattr` and mount-info `statmount`/`listmount` return
-   ENOSYS (callers fall back to classic mount(2) + our virtualized
-   /proc/self/mountinfo); classic `mount`/`umount2` mount tmpfs, binds, proc,
-   sysfs and /dev for real in the guest's mount table (others are accepted and
-   remembered), with CAP_SYS_ADMIN; and the
-   privileged sysadmin ops `pivot_root`/`swapon`/`swapoff`/`acct` EPERM,
-   `quotactl`/`ustat` ENOSYS — never a raw host-scoped forward. All wired into
+   host inode identity; `mount`/`umount2`/`pivot_root` and the new mount API
+   `fsopen`/`fsconfig`/`fsmount`/`fspick`/`move_mount`/`open_tree`/`mount_setattr`
+   mount tmpfs, binds, proc, sysfs and /dev for real in the guest's own mount
+   trees (kernel/mount_table.hpp: one per namespace, with stacking, propagation
+   and detached trees; other types are accepted and remembered), with
+   CAP_SYS_ADMIN, and `ustat` looks a device up there; `statmount`/`listmount`
+   are newer than the 6.6 we report, so ENOSYS; `fanotify` is made here
+   (kernel/fanotify.hpp), since the host keeps it for real root; and the
+   privileged sysadmin ops `swapon`/`swapoff`/`acct` EPERM,
+   `quotactl` ENOSYS — never a raw host-scoped forward. All wired into
    the seccomp filter and the aarch64 decode table. Regression: the extended
    test_run_untranslated (inotify path-translated, name_to_handle_at a handle of
    ours) and test_run_chroot, plus real-rootfs `mount -t proc none /proc` -> rc=0.
@@ -137,5 +139,5 @@ coherent tiny pid namespace (which proot does NOT have — proot leaks host pids
 4. single-read file-header inspection + foreign-arch refusal (termux-exec). ✓ DONE
 5. host-resolv.conf DNS provisioning (proot-distro). ✓ DONE
 6. path-carrying syscall coverage: statfs/openat2/xattr/chroot + seccomp lock-step. ✓ DONE
-7. remaining gaps: inotify/fanotify path xlate, handle-API/new-mount-API refusal,
-   mount no-op, sysadmin-op refusal + seccomp lock-step. ✓ DONE
+7. remaining gaps: inotify path xlate, handle API, mounts, fanotify,
+   sysadmin-op refusal + seccomp lock-step. ✓ DONE

@@ -187,7 +187,7 @@ inline constexpr int kTrappedX86_64[] = {
     111, 121, 124, 112, 109,     // getpgrp/getpgid/getsid/setsid/setpgid
     140, 141,                    // getpriority/setpriority
     // -- tty job control (virtualized so the shell owns its terminal) ------
-    16,                          // ioctl
+    16,                          // ioctl (all but a few requests: see the filter)
     // -- filesystem namespace (path args resolved through OUR tree) --------
     2, 257,                      // open/openat
     437,                         // openat2
@@ -203,10 +203,7 @@ inline constexpr int kTrappedX86_64[] = {
     // went to the host path. Same shape as the lseek/rewinddir bug -- a
     // correct handler is useless if the syscall never reaches it.
     452,                         // fchmodat2
-    // fspick(433) takes a path for the new mount API. linuxity does not model
-    // mount namespaces, so the dispatcher refuses it -- but it must TRAP to
-    // refuse, rather than letting the host resolve the path.
-    433,                         // fspick
+    433,                         // fspick (takes a path)
     4, 6, 262,                   // stat/lstat/newfstatat
     5,                           // fstat (owner as the guest's world says)
     332,                         // statx
@@ -247,8 +244,8 @@ inline constexpr int kTrappedX86_64[] = {
     // fixing: getxattrat(AT_FDCWD, "/etc/hostname", ...) returned ENODATA
     // from a guest whose tree has no /etc/hostname, i.e. it read the HOST's.
     463, 464, 465, 466,          // setxattrat/getxattrat/listxattrat/removexattrat
-    467,                         // open_tree_attr (refused, but must not reach the host)
-    468, 469,                    // file_getattr/file_setattr (refused)
+    467,                         // open_tree_attr
+    468, 469,                    // file_getattr/file_setattr
     470,                         // listns (refused)
     197, 198, 199,               // removexattr/lremovexattr/fremovexattr
     // close(3) IS trapped, despite firing on every fd teardown, because a
@@ -313,18 +310,22 @@ inline constexpr int kTrappedX86_64[] = {
     // -- landlock (accepted no-op; the namespace already confines) ---------
     444, 445, 446,               // landlock_create_ruleset/add_rule/restrict_self
     // -- mount ops we own --------------------------------------------------
-    165, 166,                    // mount/umount2 (accepted no-op)
-    // -- file watchers: translate the watched path to the overlay ----------
+    165, 166,                    // mount/umount2
+    // -- file watchers -----------------------------------------------------
     254,                         // inotify_add_watch
-    301,                         // fanotify_mark
-    // -- file-handle API: refused (leaks host inode identity) --------------
+    300, 301,                    // fanotify_init/fanotify_mark
+    // -- file-handle API: handles of our own, never the host's ----------------
     303, 304,                    // name_to_handle_at/open_by_handle_at
-    // -- new mount + mount-info API: refused (privileged, host-scoped) ------
+    // -- new mount API and mount-info API: the guest's own table ------------
     430, 431, 432,               // fsopen/fsconfig/fsmount
     429, 428, 442,               // move_mount/open_tree/mount_setattr
     457, 458,                    // statmount/listmount
-    // -- privileged sysadmin ops: refused cleanly (never host-scoped raw) ---
+    // -- what the host keeps for privilege, or for its own user ------------
+    248, 249, 250,               // add_key/request_key/keyctl: keyrings of our own
+    323,                         // userfaultfd
+    321,                         // bpf: maps and socket filters of our own
     155,                         // pivot_root
+    // -- privileged sysadmin ops: refused cleanly (never host-scoped raw) ---
     167, 168,                    // swapon/swapoff
     163,                         // acct
     153,                         // vhangup
@@ -365,7 +366,8 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     std::vector<std::uint32_t> trapped;
     trapped.reserve(kTrappedAll.size() + 1);
     for (const std::uint64_t nr : kTrappedAll)
-        if (nr != kNoSysno && nr != encode(kHostArch, abi::Sysno::fcntl)) trapped.push_back(static_cast<std::uint32_t>(nr));
+        if (nr != kNoSysno && nr != encode(kHostArch, abi::Sysno::fcntl) && nr != encode(kHostArch, abi::Sysno::ioctl))
+            trapped.push_back(static_cast<std::uint32_t>(nr));
     // UNTRAPPED(sendto,44): trapped by argument below. A send with a
     // destination address is trapped, since landlock's abstract-socket scope
     // has to see where it goes. The filter can't read the address, and its
@@ -466,6 +468,17 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JGT, 13, allow, next);
     test(BPF_JEQ, 9 /*WAIT_BITSET*/, allow, next);
     test(BPF_JEQ, 10 /*WAKE_BITSET*/, allow, trace);
+    // UNTRAPPED(setsockopt,54): trapped here by argument, only SOL_SOCKET's
+    // SO_SNDBUFFORCE and SO_RCVBUFFORCE, which take host privilege, and
+    // SO_ATTACH_BPF and SO_DETACH_FILTER, for a program of linuxity's own.
+    test(BPF_JEQ, num(abi::Sysno::setsockopt), next, over(7));
+    load(arg(1));
+    test(BPF_JEQ, 1, next, allow);
+    load(arg(2));
+    test(BPF_JEQ, 32, trace, next);
+    test(BPF_JEQ, 33, trace, next);
+    test(BPF_JEQ, 27, trace, next);
+    test(BPF_JEQ, 50, trace, allow);
     // UNTRAPPED(clock_gettime,228): trapped here by argument, only for a
     // process's or thread's CPU clock: its id has the pid in it, and is
     // negative.
@@ -489,6 +502,13 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     for (const std::uint32_t own : {8u, 9u, 15u, 16u})   // F_SETOWN, F_GETOWN, F_SETOWN_EX, F_GETOWN_EX
         test(BPF_JEQ, own, trace, next);
     ret(SECCOMP_RET_ALLOW);
+    // UNTRAPPED(pipe2,293): trapped here by argument, only a notification
+    // pipe (O_NOTIFICATION_PIPE, which is O_EXCL). What it carries is key
+    // events, and the keyrings are linuxity's own (kernel/keys.hpp), so the
+    // pipe is too (abi/watch_queue.inc).
+    test(BPF_JEQ, num(abi::Sysno::pipe2), next, over(2));
+    load(arg(1));
+    test(BPF_JSET, 0x80u, trace, allow);
     // UNTRAPPED(recvfrom,45): trapped here by argument, only with the DNS
     // forwarder running (Android) and only with a source address wanted:
     // a reply from it must read back as port 53 (see dns_proxy.hpp).
@@ -500,6 +520,16 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
         test(BPF_JEQ, 0, next, trace);
         ret(SECCOMP_RET_ALLOW);
     }
+    // UNTRAPPED(ioctl,16): trapped here by argument, all but the requests of
+    // type 0x94: FICLONE, FICLONERANGE and FIDEDUPERANGE (and btrfs's own),
+    // which act on files the guest already has open and name nothing of its
+    // world. `cp` tries the first for every file it copies. (Device families
+    // -- DRM, KVM, evdev -- stay trapped: a landlock domain may bar them.)
+    test(BPF_JEQ, num(abi::Sysno::ioctl), next, over(4));
+    load(arg(1));
+    f.push_back(BPF_STMT(BPF_ALU | BPF_RSH | BPF_K, 8));
+    f.push_back(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff));
+    test(BPF_JEQ, 0x94, allow, trace);
     // UNTRAPPED(pread64,17): trapped here by argument, offset 0 only: that is
     // how a monitor rereads a kept-open /proc file, which linuxity must
     // regenerate. Every other pread (databases, linkers) stays native.
