@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 9                                 // LX_IG_VERSION
+    .long 10                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -15,6 +15,11 @@ lx_ig_header:
     .long lx_ig_wait_start - lx_ig_header
     .long lx_ig_wait_done - lx_ig_header
     .long lx_ig_wait_bail - lx_ig_header
+    .long lx_ig_fork_start - lx_ig_header
+    .short lx_ig_fork_done - lx_ig_fork_start
+    .short lx_ig_fork_parent - lx_ig_fork_start
+    .short lx_ig_fork_end - lx_ig_fork_start
+    .short 0
 // LX_IG_ENTRY_OFF: where a rewritten library's stub calls, whatever else moves
     .org 0x40
     jmp lx_ig_common_f
@@ -102,7 +107,16 @@ lx_ig_common_f:
     lea 8(%rbx), %rdi
     mov 56(%rbx), %esi
     mov %ecx, %edx
+    // the calls that can make a process in this memory: the child must not
+    // come back through C frames the parent needs (struct lx_fork)
+    cmp $56, %esi                           // clone
+    je 3f
+    cmp $58, %esi                           // vfork
+    je 3f
+    cmp $435, %esi                          // clone3
+    je 3f
     call lx_ig_handle
+lx_ig_handled:
     mov %rbx, %rsp
     movabs $0x8000000000000000, %rcx
     cmp %rcx, %rax
@@ -121,6 +135,90 @@ lx_ig_common_f:
     pop %rax
     popfq
     ret
+3:  sub $8, %rsp
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %rbp
+    mov %rsp, %rdx
+    call lx_ig_fork
+    jmp lx_ig_handled
+
+// void lx_ig_vfork(struct lx_fork* v): make the process v describes. Does not
+// return: child and parent each go back to the caller's stub from here, the
+// child without a write to what the parent needs, the parent after putting
+// back what the child wrote over. Where a signal finds a thread in here says
+// which of the two it is (lx_ig_header.fork_start).
+    .globl lx_ig_vfork
+lx_ig_vfork:
+    mov %rdi, %rbx
+lx_ig_fork_start:
+    mov 344(%rbx), %rcx                     // .crit
+    orq $2, (%rcx)                          // LX_IG_LENT
+    testb $1, (%rcx)                        // LX_IG_HELD: every signal is blocked,
+    jz 1f                                   // which the child would inherit
+    movabs $0x8000000000000000, %rax
+    jmp lx_ig_fork_done
+1:  mov 304(%rbx), %rax                     // .nr .a0 .a1 .key
+    mov 312(%rbx), %rdi
+    mov 320(%rbx), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov 328(%rbx), %r8
+    mov 336(%rbx), %r9
+    mov 288(%rbx), %rsp                     // .low
+    syscall
+lx_ig_fork_done:
+    test %rax, %rax
+    jnz lx_ig_fork_parent
+    // the child (rax stays 0 up to lx_ig_fork_parent)
+    mov 296(%rbx), %rsp                     // .child
+    cmp 288(%rbx), %rsp
+    je 2f
+    mov %rbx, %rsi                          // a stack of its own: the frame goes there
+    mov %rsp, %rdi
+    mov $10, %ecx
+    cld
+    rep movsq
+2:  mov 192(%rbx), %rbp                     // .callee
+    mov 200(%rbx), %r12
+    mov 208(%rbx), %r13
+    mov 216(%rbx), %r14
+    mov 224(%rbx), %r15
+    movq $0, 56(%rsp)
+    mov $1, %ecx
+    pop %rbx
+    pop %r9
+    pop %r8
+    pop %r10
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %rax
+    popfq
+    ret
+lx_ig_fork_parent:
+    mov 344(%rbx), %rcx
+    andq $-3, (%rcx)
+lx_ig_fork_end:
+    mov 288(%rbx), %rsp
+    mov %rbx, %rsi
+    mov %rsp, %rdi
+    mov $10, %ecx
+    cld
+    rep movsq
+    mov 192(%rbx), %rbp
+    mov 200(%rbx), %r12
+    mov 208(%rbx), %r13
+    mov 216(%rbx), %r14
+    mov 224(%rbx), %r15
+    mov %rbx, %rdi
+    mov %rax, %rsi
+    mov %rsp, %rbx
+    and $-16, %rsp
+    call lx_ig_vforked
+    jmp lx_ig_handled
 
 // Guest memory is touched only in here. A fault inside makes the supervisor
 // resume at lx_ig_fault_ret, which the C side treats as "fall back".

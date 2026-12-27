@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 9u
+#define LX_IG_VERSION 10u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -95,6 +95,12 @@
 #define LX_IG_DIR_SLOTS  32768u
 #define LX_IG_EXC_SLOTS  65536u
 #define LX_IG_PROBES     32u
+/* dirs[] and own[] are tried in their first few slots first: the kernel maps
+   the 64 KB around a page that is touched, so while those have room a
+   process's lookups cost it one page fault a table, not one each. */
+#define LX_IG_NEAR_PROBES 8u
+#define LX_IG_DIR_NEAR   4096u
+#define LX_IG_OWN_NEAR   2048u
 #define LX_IG_OWN_SLOTS  65536u  /* files with an owner or mode on record */
 #define LX_IG_EXC_BLOOM_WORDS 512u   /* 4 KB */
 #define LX_IG_CWD_SLOTS  256u    /* processes whose cwd the blob knows */
@@ -196,10 +202,11 @@ struct lx_ig_table {
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
     struct lx_ig_mount mounts[LX_IG_MAX_MOUNTS];
     struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
+    char pad1[15912];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
-    struct lx_ig_subst subst[LX_IG_SUBSTS];
     struct lx_ig_own own[LX_IG_OWN_SLOTS];
+    struct lx_ig_subst subst[LX_IG_SUBSTS];
 };
 
 /* An fd the blob changed, for the supervisor to replay into its table in
@@ -225,6 +232,11 @@ enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 
    the signal again. The blob gives a marked stack back and then the mask. So a
    call makes no other for this, and only a signal that hits pays. */
 #define LX_IG_HELD 1u
+/* `frame` too: the taker is making a process in its own memory, and what it
+   must find again afterwards is on the stack it took (struct lx_fork in
+   handler.c). Its child runs on the taker's own stack meanwhile, so only where
+   the code is (lx_ig_header.fork_start) tells the two apart. */
+#define LX_IG_LENT 2u
 struct lx_ig_crit {
     uint64_t frame, mask;
 };
@@ -390,6 +402,13 @@ struct lx_ig_header {
        told to leave its waits to the supervisor (no_wait) goes to wait_bail
        instead; wait_done is right after the syscall instruction. */
     uint32_t wait_start, wait_done, wait_bail;
+    /* The blob's vfork. [fork_start, fork_done]: before the call, or it is to
+       start over. From there to fork_parent: the child, if the call returned 0
+       there. On to fork_end: the parent, its stack still LENT. fork_done with
+       FALLBACK for a result gives the call up. The last three count from
+       fork_start. */
+    uint32_t fork_start;
+    uint16_t fork_done, fork_parent, fork_end, pad;
 };
 
 /* static_cast under C++ so the header stays clean with -Wold-style-cast. */
@@ -408,6 +427,13 @@ static inline uint64_t lx_ig_hash(const char* s, uint32_t n) {
     }
     h ^= LX_IG_CAST(uint64_t, n) << 56;
     return h ? h : 1;
+}
+
+/* Where in dirs[] or own[] try number k (below NEAR_PROBES + PROBES) for hash
+   h looks. */
+static inline uint32_t lx_ig_slot(uint64_t h, uint32_t k, uint32_t near, uint32_t all) {
+    return k < LX_IG_NEAR_PROBES ? (LX_IG_CAST(uint32_t, h) + k) & (near - 1)
+                                 : (LX_IG_CAST(uint32_t, h >> 32) + k) & (all - 1);
 }
 
 #endif

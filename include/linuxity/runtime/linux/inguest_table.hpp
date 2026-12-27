@@ -37,6 +37,8 @@ namespace lx::runtime::inguest {
 
 static_assert(sizeof(lx_ig_table) <= LX_IG_TABLE_SIZE, "in-guest table outgrew its mapping");
 static_assert(sizeof(lx_ig_proc) <= LX_IG_PROC_SIZE, "per-process area");
+static_assert(((LX_IG_TABLE_OFF + offsetof(lx_ig_table, dirs)) & 0xffff) == 0 &&
+              ((LX_IG_TABLE_OFF + offsetof(lx_ig_table, own)) & 0xffff) == 0, "near slots in one 64 KB");
 static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE + 0x4000 <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
 static_assert(sizeof(lx_ig_stats) <= LX_IG_STATS_SIZE, "the counters");
 static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABLE_OFF | LX_IG_STATS_OFF |
@@ -345,10 +347,9 @@ public:
         if (!t_) return true;
         exc_clean_ = false;
         const std::uint64_t h = lx_ig_hash(guest.data(), len(guest));
-        const std::uint32_t i = static_cast<std::uint32_t>(h) & (LX_IG_OWN_SLOTS - 1);
         const bool plain = uid == 0 && gid == 0 && mode == LX_IG_OWN_HOST_MODE;
-        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
-            lx_ig_own& o = t_->own[(i + k) & (LX_IG_OWN_SLOTS - 1)];
+        for (std::uint32_t k = 0; k < LX_IG_NEAR_PROBES + LX_IG_PROBES; ++k) {
+            lx_ig_own& o = t_->own[lx_ig_slot(h, k, LX_IG_OWN_NEAR, LX_IG_OWN_SLOTS)];
             if (o.hash == h) {
                 if (o.uid == uid && o.gid == gid && o.mode == mode) return true;
                 const bool was_plain = o.uid == 0 && o.gid == 0 && o.mode == LX_IG_OWN_HOST_MODE;
@@ -395,9 +396,8 @@ public:
         if (guest.empty() || guest.size() > 0xffff) return;
         const std::uint64_t h = lx_ig_hash(guest.data(), len(guest));
         const std::uint32_t gen = t_->dir_gen;
-        const std::uint32_t i = static_cast<std::uint32_t>(h) & (LX_IG_DIR_SLOTS - 1);
-        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
-            lx_ig_dir& d = t_->dirs[(i + k) & (LX_IG_DIR_SLOTS - 1)];
+        for (std::uint32_t k = 0; k < LX_IG_NEAR_PROBES + LX_IG_PROBES; ++k) {
+            lx_ig_dir& d = t_->dirs[lx_ig_slot(h, k, LX_IG_DIR_NEAR, LX_IG_DIR_SLOTS)];
             const std::uint32_t g = d.gen;
             if (g == gen && d.hash == h && d.len == guest.size()) return;   // there
             if (g == gen && d.hash != 0) continue;                           // taken

@@ -73,6 +73,7 @@ enum {
     NR_set_tid_address = 218, NR_getcwd = 79, NR_ioctl = 16, NR_pread64 = 17,
     NR_prlimit64 = 302, NR_wait4 = 61, NR_set_robust_list = 273, NR_rseq = 334, NR_clone = 56, NR_fork = 57, NR_mkdir = 83, NR_mkdirat = 258, NR_unlink = 87, NR_unlinkat = 263,
     NR_fchmod = 91, NR_utimensat = 280, NR_fgetxattr = 193, NR_flistxattr = 196,
+    NR_vfork = 58, NR_clone3 = 435, NR_nanosleep = 35,
 };
 struct kstat {
     uint64_t dev, ino, nlink;
@@ -102,6 +103,7 @@ enum {
     NR_set_tid_address = 96, NR_getcwd = 17, NR_ioctl = 29, NR_pread64 = 67,
     NR_prlimit64 = 261, NR_wait4 = 260, NR_set_robust_list = 99, NR_rseq = 293, NR_clone = 220, NR_fork = -10, NR_mkdir = -7, NR_mkdirat = 34, NR_unlink = -9, NR_unlinkat = 35,
     NR_fchmod = 52, NR_utimensat = 88, NR_fgetxattr = 10, NR_flistxattr = 13,
+    NR_vfork = -11, NR_clone3 = 435, NR_nanosleep = 101,
 };
 struct kstat {
     uint64_t dev, ino;
@@ -139,6 +141,8 @@ long lx_ig_wait(long who, long status, long options, long rusage, const uint64_t
 long lx_ig_copy(void* dst, const void* src, unsigned long n);
 long lx_ig_strcpy(char* dst, const char* src, unsigned long max);
 long lx_ig_on_stack(long (*fn)(void*), void* arg, void* top);
+struct lx_fork;
+void lx_ig_vfork(struct lx_fork* v) __attribute__((noreturn));
 
 #define FALLBACK LX_IG_FALLBACK
 
@@ -275,9 +279,8 @@ static void guest_meta(const struct env* e, const char* g, uint32_t n, struct ks
         return;
     }
     const uint64_t h = lx_ig_hash(g, n);
-    const uint32_t i = (uint32_t)h & (LX_IG_OWN_SLOTS - 1);
-    for (uint32_t k = 0; k < LX_IG_PROBES; ++k) {
-        const struct lx_ig_own* o = &e->t->own[(i + k) & (LX_IG_OWN_SLOTS - 1)];
+    for (uint32_t k = 0; k < LX_IG_NEAR_PROBES + LX_IG_PROBES; ++k) {
+        const struct lx_ig_own* o = &e->t->own[lx_ig_slot(h, k, LX_IG_OWN_NEAR, LX_IG_OWN_SLOTS)];
         const uint64_t oh = load_acq64(&o->hash);
         if (oh == 0) return;
         if (oh != h) continue;
@@ -292,9 +295,8 @@ static void guest_meta(const struct env* e, const char* g, uint32_t n, struct ks
 /* 0: not known clean; 1: clean; 2: clean and not in the upper layer */
 static int dir_clean(const struct env* e, uint64_t h, uint32_t len) {
     const uint32_t gen = load_acq(&e->t->dir_gen);
-    const uint32_t i = (uint32_t)h & (LX_IG_DIR_SLOTS - 1);
-    for (uint32_t k = 0; k < LX_IG_PROBES; ++k) {
-        const struct lx_ig_dir* d = &e->t->dirs[(i + k) & (LX_IG_DIR_SLOTS - 1)];
+    for (uint32_t k = 0; k < LX_IG_NEAR_PROBES + LX_IG_PROBES; ++k) {
+        const struct lx_ig_dir* d = &e->t->dirs[lx_ig_slot(h, k, LX_IG_DIR_NEAR, LX_IG_DIR_SLOTS)];
         const uint32_t g1 = load_acq(&d->gen);
         if (g1 == 0) return 0;
         const uint64_t dh = load_acq64(&d->hash);
@@ -469,6 +471,10 @@ static void ev_commit(const struct env* e, const struct evh* h, long tg, uint8_t
     ev->flags = now ? now->flags : 0;
     ev->len = now ? now->len : 0;
     if (now && now->len < LX_IG_FD_PATH) move(ev->path, now->path, now->len);
+    if (__builtin_expect(e->t->off_ops >> 29 & 1, 0) && idx % 64 == 0) {   /* tests: off the CPU right here */
+        const uint64_t ts[2] = {0, 100000000};
+        (void)sys(e, NR_nanosleep, (long)ts, 0, 0, 0);
+    }
     __atomic_store_n(&ev->seq, (uint32_t)idx + 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&e->s->ev[(uint32_t)tg & (LX_IG_CWD_SLOTS - 1)], 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&e->s->evsum, 1, __ATOMIC_RELEASE);
@@ -637,7 +643,9 @@ static int dir_verify(const struct env* e, const struct lx_ig_mount* m, const ch
         if (p == 0) return -1;
         const uint32_t parent = p - 1;   /* the slash before the last name */
         if (parent <= skip) break;       /* reached the mount's root */
-        const int dc = dir_clean(e, lx_ig_hash(g, parent), parent);
+        const uint64_t ph = lx_ig_hash(g, parent);
+        int dc = dir_clean(e, ph, parent);
+        if (!dc) dc = vdir_get(e, ph, parent);
         if (dc) { up_absent = dc == 2; break; }
         at = parent;
     }
@@ -1426,9 +1434,8 @@ static int lib_name(const char* g, uint32_t n) {
 /* Does the supervisor have an owner or a mode on record for guest path g? */
 static int on_record(const struct env* e, const char* g, uint32_t n) {
     const uint64_t h = lx_ig_hash(g, n);
-    const uint32_t i = (uint32_t)h & (LX_IG_OWN_SLOTS - 1);
-    for (uint32_t k = 0; k < LX_IG_PROBES; ++k) {
-        const struct lx_ig_own* o = &e->t->own[(i + k) & (LX_IG_OWN_SLOTS - 1)];
+    for (uint32_t k = 0; k < LX_IG_NEAR_PROBES + LX_IG_PROBES; ++k) {
+        const struct lx_ig_own* o = &e->t->own[lx_ig_slot(h, k, LX_IG_OWN_NEAR, LX_IG_OWN_SLOTS)];
         const uint64_t oh = load_acq64(&o->hash);
         if (oh == 0) return 0;
         if (oh == h) return o->mode != LX_IG_OWN_HOST_MODE ? 2 : (o->uid || o->gid);
@@ -1862,6 +1869,12 @@ static int list_natively(const struct env* e, const struct lx_ig_fd* ent, const 
        removed name in it needs the names filtered */
     if (r->gn == r->m->prefix_len) return 0;
     if (exc_has(e, lx_ig_hash(r->g, r->gn) ^ LX_IG_WO_DIR_SALT)) return 0;
+    /* its parent isn't in the upper, so nor is it: what is open is the lower
+       copy, and there is no second layer */
+    if (r->no_upper && !(ent->flags & LX_IG_FD_UPPER)) {
+        lst->dev = lst->ino = 0;
+        return table_unchanged(e) ? 2 : -1;
+    }
     struct kstat us;
     const long ru = sys(e, NR_newfstatat, AT_FDCWD_, (long)r->up, (long)&us, AT_SYMLINK_NOFOLLOW_);
     const long rl = sys(e, NR_newfstatat, AT_FDCWD_, (long)r->lo, (long)lst, AT_SYMLINK_NOFOLLOW_);
@@ -2430,16 +2443,24 @@ static long do_wait4(const struct env* e, const uint64_t* f) {
    stop to be told. What the kernel would write of the child's host pid (and
    arm64 takes the address for it where our key goes) is done here instead.
    On the caller's stack, like wait4: the child comes back on its copy. */
+enum { VM_ = 0x00000100, VFORK_ = 0x00004000, CHILD_CLEARTID = 0x00200000, CHILD_SETTID = 0x01000000, SIGCHLD_ = 17 };
+static int can_fork(const struct env* e) {
+    /* RLIMIT_NPROC (6) counts the guest's processes, when it is set */
+    const uint32_t own = load_acq(&e->p->own_limits);
+    return load_acq(&e->t->fork_ok) && !load_acq(&e->t->pid_ns) && !load_acq(&e->p->no_wait) && load_acq(&e->p->ids_ok) &&
+           (own & LX_IG_LIMITS_KNOWN) && !((own >> 6) & 1) && owner(e);
+}
+/* The guest's number for the child the kernel calls h. */
+static long child_pid(const struct env* e, long h) {
+    const uint64_t none[2] = {0, 0};
+    const int32_t g = pid_find(e->s->pids, (int32_t)h);
+    return g > 0 ? g : lx_ig_gate(NR_ioctl, -1, LX_IG_PID_CMD, h, 0, none);
+}
 static long do_fork(const struct env* e, const uint64_t* f, long nr) {
-    enum { CHILD_CLEARTID = 0x00200000, CHILD_SETTID = 0x01000000, SIGCHLD_ = 17 };
     const uint64_t flags = nr == NR_fork ? SIGCHLD_ : ARG(f, 0);
     if ((e->t->off_ops >> 19) & 1) return FALLBACK;
     if ((flags & ~(uint64_t)(CHILD_CLEARTID | CHILD_SETTID)) != SIGCHLD_ || (nr != NR_fork && ARG(f, 1) != 0)) return FALLBACK;
-    /* RLIMIT_NPROC (6) counts the guest's processes, when it is set */
-    const uint32_t own = load_acq(&e->p->own_limits);
-    if (!load_acq(&e->t->fork_ok) || load_acq(&e->t->pid_ns) || load_acq(&e->p->no_wait) || !load_acq(&e->p->ids_ok) ||
-        !(own & LX_IG_LIMITS_KNOWN) || ((own >> 6) & 1) || !owner(e))
-        return FALLBACK;
+    if (!can_fork(e)) return FALLBACK;
 #if defined(__aarch64__)
     int* const ctid = (int*)ARG(f, 4);
 #else
@@ -2449,10 +2470,7 @@ static long do_fork(const struct env* e, const uint64_t* f, long nr) {
     const long r = sys(e, NR_clone, SIGCHLD_, 0, 0, 0);
     if (r < 0) return FALLBACK;
     __atomic_fetch_add(&e->s->hits, 1, __ATOMIC_RELAXED);
-    if (r > 0) {
-        const int32_t g = pid_find(e->s->pids, (int32_t)r);
-        return g > 0 ? g : lx_ig_gate(NR_ioctl, -1, LX_IG_PID_CMD, r, 0, none);
-    }
+    if (r > 0) return child_pid(e, r);
     if (flags & CHILD_SETTID) {
         /* asked for, where the supervisor couldn't say */
         const int me = load_acq(&e->p->ids_ok) ? e->p->pid : (int)lx_ig_gate(NR_gettid, 0, 0, 0, 0, none);
@@ -2494,8 +2512,131 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_getpid || nr == NR_getuid || nr == NR_geteuid || nr == NR_getgid ||
            nr == NR_getegid || nr == NR_set_tid_address || nr == NR_getcwd || nr == NR_wait4 ||
            nr == NR_mkdir || nr == NR_mkdirat || nr == NR_unlink || nr == NR_unlinkat || nr == NR_fchmod ||
-           nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_clone || nr == NR_fork ||
+           nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_fork ||
            nr == NR_set_robust_list || nr == NR_rseq;
+}
+
+/* Where things are. 0: nothing is to be answered here now. */
+static int find_env(struct env* e) {
+    char* base = lx_ig_base();
+    e->t = (const struct lx_ig_table*)(base + LX_IG_TABLE_OFF);
+    e->p = (struct lx_ig_proc*)(base + LX_IG_PROC_OFF);
+    e->fds = (struct lx_ig_fd*)(base + LX_IG_FDMAP_OFF);
+    e->u = (struct lx_ig_union*)(base + LX_IG_UNION_OFF);
+    e->vd = (struct lx_ig_dir*)(base + LX_IG_VDIR_OFF);
+    e->s = (struct lx_ig_stats*)(base + LX_IG_STATS_OFF);
+    e->key = e->t->key;
+    if (e->t->magic != LX_IG_MAGIC || !load_acq(&e->t->enabled) || e->p->disabled) return 0;
+    e->seq = load_acq(&e->t->seq);
+    return !(e->seq & 1);
+}
+
+/* One of the private stacks for the thread that was called with `frame`
+   (struct lx_ig_crit), or -1. */
+static int take_stack(const struct env* e, const uint64_t* frame) {
+    for (int i = 0; i < (int)LX_IG_STACKS; ++i) {
+        uint64_t* const at = &e->p->crit[i].frame;
+        uint64_t nobody = 0;
+        if (!__atomic_load_n(at, __ATOMIC_RELAXED) &&
+            __atomic_compare_exchange_n(at, &nobody, (uint64_t)frame, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return i;
+    }
+    return -1;
+}
+static void give_stack(const struct env* e, struct lx_ig_crit* crit, const uint64_t* frame) {
+    uint64_t mine = (uint64_t)frame;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&crit->frame, &mine, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0)) {
+        /* signals wait (struct lx_ig_crit) */
+        const uint64_t mask = crit->mask;
+        __atomic_store_n(&crit->frame, 0, __ATOMIC_RELEASE);
+        (void)sys(e, NR_rt_sigprocmask, 2 /*SETMASK*/, (long)&mask, 0, 8);
+    }
+}
+
+/* vfork, and the clones that mean it (posix_spawn, system(), Python's
+   subprocess): the child runs in this memory while the parent waits, on the
+   parent's own stack or one it was given. What the parent goes back with (the
+   frame and the return address, just below the guest's stack pointer) is what
+   such a child writes over first, so that waits on one of the private stacks,
+   and neither comes back through C: lx_ig_vfork (entry_*.S) has it from here.
+   The offsets are written out there. */
+struct kclone_args {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+};
+#if defined(__x86_64__)
+enum { FRAME_LOW = 1, FRAME_WORDS = 10, FRAME_SKIP = 128, N_CALLEE = 5 };   /* rbx is below the frame we are passed; the red zone */
+#else
+enum { FRAME_LOW = 0, FRAME_WORDS = 24, FRAME_SKIP = 0, N_CALLEE = 11 };
+#endif
+struct lx_fork {
+    uint64_t save[24];      /* the frame: FRAME_WORDS of it */
+    uint64_t callee[12];    /* what C may have changed since the stub's call */
+    uint64_t low, child;    /* where the frame is, and where the child wants it */
+    uint64_t nr, a0, a1, key[2];
+    struct lx_ig_crit* crit;
+    uint64_t* frame;
+    struct kclone_args args;
+};
+_Static_assert(__builtin_offsetof(struct lx_fork, callee) == 192 && __builtin_offsetof(struct lx_fork, low) == 288 &&
+               __builtin_offsetof(struct lx_fork, nr) == 304 && __builtin_offsetof(struct lx_fork, key) == 328 &&
+               __builtin_offsetof(struct lx_fork, crit) == 344, "entry_*.S");
+_Static_assert(sizeof(struct lx_fork) <= 1024, "at the top of a stack");
+
+long lx_ig_fork(uint64_t* frame, unsigned nr, const uint64_t* callee) {
+    struct env e;
+    if (!find_env(&e)) return FALLBACK;
+    struct kclone_args ca;
+    uint64_t flags, stack = 0;
+    if ((long)(int)nr == NR_clone3) {
+        const uint64_t n = ARG(frame, 1);
+        zero(&ca, sizeof ca);
+        if (n < 64 || n > sizeof ca || lx_ig_copy(&ca, (const void*)ARG(frame, 0), n) != 0) return FALLBACK;
+        if ((ca.flags & 0xff) || ca.exit_signal > 0xff || ca.set_tid || ca.set_tid_size || ca.cgroup ||
+            (ca.stack ? ca.stack_size < 1024 : ca.stack_size != 0)) return FALLBACK;
+        flags = (ca.flags & ~0x100000000ULL /*CLEAR_SIGHAND*/) | ca.exit_signal;
+        stack = ca.stack + ca.stack_size;
+    } else if ((long)(int)nr == NR_vfork) {
+        flags = VM_ | VFORK_ | SIGCHLD_;
+    } else {
+        flags = ARG(frame, 0);
+        stack = ARG(frame, 1);
+    }
+    if (flags != (VM_ | VFORK_ | SIGCHLD_))
+        return (long)(int)nr == NR_clone ? do_fork(&e, frame, NR_clone) : FALLBACK;
+    if ((e.t->off_ops & (1u << 22)) || !can_fork(&e)) return FALLBACK;
+    const int i = take_stack(&e, frame);
+    if (i < 0) return FALLBACK;
+    struct lx_fork* const v = (struct lx_fork*)(lx_ig_base() + LX_IG_STACKS_OFF + (uint64_t)(i + 1) * LX_IG_STACK_SIZE - 1024);
+    const uint64_t* const low = frame - FRAME_LOW;
+    const uint64_t sp = (uint64_t)(low + FRAME_WORDS) + FRAME_SKIP;   /* the guest's, at its call */
+    if (stack == sp) stack = 0;   /* glibc's vfork on arm64 says so */
+    for (int k = 0; k < FRAME_WORDS; ++k) v->save[k] = low[k];
+    for (int k = 0; k < N_CALLEE; ++k) v->callee[k] = callee[k];
+    v->low = (uint64_t)low;
+    v->child = stack ? stack - (sp - (uint64_t)low) : (uint64_t)low;
+    v->crit = &e.p->crit[i];
+    v->frame = frame;
+    v->key[0] = e.key[0];
+    v->key[1] = e.key[1];
+    if ((long)(int)nr == NR_clone3) {
+        v->args = ca;
+        v->nr = NR_clone3;
+        v->a0 = (uint64_t)&v->args;
+        v->a1 = ARG(frame, 1);
+    } else {
+        v->nr = NR_clone;
+        v->a0 = flags;
+        v->a1 = stack;
+    }
+    lx_ig_vfork(v);
+}
+/* Back in the parent, its stack as it was. */
+long lx_ig_vforked(struct lx_fork* v, long r) {
+    struct env e;
+    (void)find_env(&e);
+    give_stack(&e, v->crit, v->frame);
+    if (r < 0) return FALLBACK;     /* (FALLBACK is, too) */
+    __atomic_fetch_add(&e.s->hits, 1, __ATOMIC_RELAXED);
+    return child_pid(&e, r);
 }
 
 /* Runs on the guest's stack: take a private one, work there, and let in what
@@ -2503,43 +2644,21 @@ static int wanted(long nr, const uint64_t* f) {
    `site`: what the stub knows of where the call was made (LX_IG_SITE_*). */
 static long handle(uint64_t* frame, unsigned nr, unsigned site) {
     if (!wanted((long)(int)nr, frame)) return FALLBACK;
-    char* base = lx_ig_base();
     struct env e;
-    e.t = (const struct lx_ig_table*)(base + LX_IG_TABLE_OFF);
-    e.p = (struct lx_ig_proc*)(base + LX_IG_PROC_OFF);
-    e.fds = (struct lx_ig_fd*)(base + LX_IG_FDMAP_OFF);
-    e.u = (struct lx_ig_union*)(base + LX_IG_UNION_OFF);
-    e.vd = (struct lx_ig_dir*)(base + LX_IG_VDIR_OFF);
-    e.s = (struct lx_ig_stats*)(base + LX_IG_STATS_OFF);
-    e.key = e.t->key;
-    if (e.t->magic != LX_IG_MAGIC || !load_acq(&e.t->enabled) || e.p->disabled) return FALLBACK;
-    e.seq = load_acq(&e.t->seq);
-    if (e.seq & 1) return FALLBACK;
+    if (!find_env(&e)) return FALLBACK;
     if ((long)(int)nr == NR_wait4) return do_wait4(&e, frame);
     if ((long)(int)nr == NR_set_robust_list) return load_acq(&e.t->no_robust_list) ? -ENOSYS_ : FALLBACK;
     if ((long)(int)nr == NR_rseq) return load_acq(&e.t->no_rseq) ? -ENOSYS_ : FALLBACK;
-    if ((long)(int)nr == NR_clone || (long)(int)nr == NR_fork) return do_fork(&e, frame, (long)(int)nr);
+    if ((long)(int)nr == NR_fork) return do_fork(&e, frame, NR_fork);
 
     /* No signal masking: the supervisor keeps signals off the private stacks
        (struct lx_ig_crit). A thread that finds none free falls back. A fault
        in a guarded copy reaches the supervisor either way. */
-    long r = FALLBACK;
-    for (uint32_t i = 0; i < LX_IG_STACKS; ++i) {
-        struct lx_ig_crit* const crit = &e.p->crit[i];
-        uint64_t mine = (uint64_t)frame, nobody = 0;
-        if (__atomic_load_n(&crit->frame, __ATOMIC_RELAXED) ||
-            !__atomic_compare_exchange_n(&crit->frame, &nobody, mine, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
-        struct ctx c = {&e, frame, (long)(int)nr, site};
-        char* top = base + LX_IG_STACKS_OFF + (uint64_t)(i + 1) * LX_IG_STACK_SIZE;
-        r = lx_ig_on_stack(work, &c, top);
-        if (__builtin_expect(!__atomic_compare_exchange_n(&crit->frame, &mine, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0)) {
-            /* signals wait (struct lx_ig_crit) */
-            const uint64_t mask = crit->mask;
-            __atomic_store_n(&crit->frame, 0, __ATOMIC_RELEASE);
-            (void)sys(&e, NR_rt_sigprocmask, 2 /*SETMASK*/, (long)&mask, 0, 8);
-        }
-        break;
-    }
+    const int i = take_stack(&e, frame);
+    if (i < 0) return FALLBACK;
+    struct ctx c = {&e, frame, (long)(int)nr, site};
+    const long r = lx_ig_on_stack(work, &c, lx_ig_base() + LX_IG_STACKS_OFF + (uint64_t)(i + 1) * LX_IG_STACK_SIZE);
+    give_stack(&e, &e.p->crit[i], frame);
     return r;
 }
 

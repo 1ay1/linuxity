@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 9                                 // LX_IG_VERSION
+    .word 10                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -15,6 +15,11 @@ lx_ig_header:
     .word lx_ig_wait_start - lx_ig_header
     .word lx_ig_wait_done - lx_ig_header
     .word lx_ig_wait_bail - lx_ig_header
+    .word lx_ig_fork_start - lx_ig_header
+    .hword lx_ig_fork_done - lx_ig_fork_start
+    .hword lx_ig_fork_parent - lx_ig_fork_start
+    .hword lx_ig_fork_end - lx_ig_fork_start
+    .hword 0
 // where a rewritten library's stub calls, whatever else moves
     .org 0x40
     b lx_ig_common                          // LX_IG_ENTRY_OFF
@@ -98,7 +103,13 @@ lx_ig_common:
     mov x0, sp
     mov x1, x8
     mov x2, x16
+    // the calls that can make a process in this memory (see the x86-64 file)
+    cmp w8, #220                            // clone
+    b.eq 3f
+    cmp w8, #435                            // clone3
+    b.eq 3f
     bl lx_ig_handle
+lx_ig_handled:
     mov x16, #0
     mov x9, #0x8000000000000000
     cmp x0, x9
@@ -118,6 +129,98 @@ lx_ig_common:
     ldp x0, x1, [sp, #0]
     add sp, sp, #176
     ret
+3:  sub sp, sp, #96
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
+    str x29, [sp, #80]
+    mov x2, sp
+    bl lx_ig_fork
+    add sp, sp, #96
+    b lx_ig_handled
+
+// void lx_ig_vfork(struct lx_fork* v) (see the x86-64 file)
+    .globl lx_ig_vfork
+lx_ig_vfork:
+    mov x19, x0
+lx_ig_fork_start:
+    ldr x9, [x19, #344]                     // .crit
+1:  ldxr x10, [x9]
+    orr x10, x10, #2                        // LX_IG_LENT
+    stxr w11, x10, [x9]
+    cbnz w11, 1b
+    tbz x10, #0, 2f                         // LX_IG_HELD
+    mov x0, #0x8000000000000000
+    b lx_ig_fork_done
+2:  ldp x8, x0, [x19, #304]                 // .nr .a0 .a1 .key
+    ldr x1, [x19, #320]
+    mov x2, #0
+    mov x3, #0
+    ldp x4, x5, [x19, #328]
+    ldr x9, [x19, #288]                     // .low
+    mov sp, x9
+    svc #0
+lx_ig_fork_done:
+    cbnz x0, lx_ig_fork_parent
+    // the child (x0 stays 0 up to lx_ig_fork_parent)
+    ldp x10, x9, [x19, #288]                // .low .child
+    mov sp, x9
+    cmp x9, x10
+    b.eq 4f
+    mov x10, x19                            // a stack of its own: the frame goes there
+    mov x11, #192
+3:  ldp x12, x13, [x10], #16
+    stp x12, x13, [x9], #16
+    subs x11, x11, #16
+    b.ne 3b
+4:  ldp x20, x21, [x19, #200]               // .callee
+    ldp x22, x23, [x19, #216]
+    ldp x24, x25, [x19, #232]
+    ldp x26, x27, [x19, #248]
+    ldp x28, x29, [x19, #264]
+    ldr x19, [x19, #192]
+    str xzr, [sp, #0]
+    mov x16, #1
+    ldp x9, x30, [sp, #144]
+    msr nzcv, x9
+    ldp x17, x18, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #176
+    ret
+lx_ig_fork_parent:
+    ldr x9, [x19, #344]
+5:  ldxr x10, [x9]
+    and x10, x10, #0xfffffffffffffffd
+    stxr w11, x10, [x9]
+    cbnz w11, 5b
+lx_ig_fork_end:
+    mov x1, x0
+    ldr x9, [x19, #288]
+    mov sp, x9
+    mov x10, x19
+    mov x11, #192
+6:  ldp x12, x13, [x10], #16
+    stp x12, x13, [x9], #16
+    subs x11, x11, #16
+    b.ne 6b
+    mov x0, x19
+    ldp x20, x21, [x19, #200]
+    ldp x22, x23, [x19, #216]
+    ldp x24, x25, [x19, #232]
+    ldp x26, x27, [x19, #248]
+    ldp x28, x29, [x19, #264]
+    ldr x19, [x19, #192]
+    bl lx_ig_vforked
+    b lx_ig_handled
 
 // Guest memory is touched only in here (see the x86-64 file).
 lx_ig_guard_start:

@@ -364,14 +364,23 @@ public:
         const std::uint64_t in = r.sp() - 1 - (base + LX_IG_STACKS_OFF);
         const bool on = in < LX_IG_STACKS * LX_IG_STACK_SIZE;
         if (!on && r.pc() - base >= LX_IG_CODE_MAX) return false;
+        // In its vfork: before the call, or the child, or back in the parent?
+        const auto& L = inguest::layout();
+        const std::uint64_t pc = r.pc() - base;
+        const auto ret = static_cast<std::int64_t>(r.ret());
+        const bool forking = pc >= L.fork_start && pc < L.fork_end;
+        const bool before = forking && (pc < L.fork_done || (pc == L.fork_done && ret <= -512 && ret >= -516));
+        if (forking && !before && pc < L.fork_parent && ret == 0) return false;   // the child holds nothing
         std::array<lx_ig_crit, LX_IG_STACKS> all_of{};
         const std::uint64_t at = ig_proc_field(base, offsetof(lx_ig_proc, crit));
         siginfo_t si{};
         if (!ig_get(w, at, all_of)) return false;
         // on it, or about to be or just off it: its frame is a little up the
-        // thread's own stack
+        // thread's own stack (one LENT is its parent's, for a child on that
+        // same stack)
         std::size_t n = on ? in / LX_IG_STACK_SIZE : 0;
-        if (!on) while (n < all_of.size() && (!all_of[n].frame || all_of[n].frame - r.sp() >= 0x1000)) ++n;
+        if (!on) while (n < all_of.size() && (!all_of[n].frame || all_of[n].frame - r.sp() >= 0x1000 ||
+                                              (!forking && (all_of[n].frame & LX_IG_LENT)))) ++n;
         if (n == all_of.size() || ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return false;
         lx_ig_crit& c = all_of[n];
         // A stop that a SIGCONT has caught up with is void, and queueing it
@@ -400,6 +409,12 @@ public:
             return false;
         }
         ig_late_[w].push_back(si);
+        if (before) {   // the child would start with all of it blocked: the call is given up
+            r.set_pc(base + L.fork_done);
+            r.set_ret(LX_IG_FALLBACK);
+            r.skip_call();
+            (void)r.store(w);
+        }
         if (ig_debug()) std::fprintf(stderr, "[fp] %d signal %d held back\n", w, sig);
         return true;
     }
@@ -1177,9 +1192,7 @@ private:
         if (ours) (void)ig_put(cur_, ua + offsetof(lx_ig_union, fd), std::int32_t{0});
     }
 
-    // Apply process tg's logged fd events to the dispatcher's table. An
-    // event names only an fd; what it is now is read from the fd map, which
-    // the blob wrote before logging. So order and repeats don't matter.
+    // Apply process tg's logged fd events to the dispatcher's table.
     template <class K>
     void ig_drain(K& k, ::pid_t tg, inguest::Region& reg) {
         const std::uint64_t pb = reg.base + LX_IG_PROC_OFF;
@@ -1205,22 +1218,23 @@ private:
         ig_draining_ = &reg;
         const std::int32_t g = gpid_of(tg);
         auto& fs = k.files();
-        // Replay in reservation order. A slot another thread hasn't finished
-        // writing blocks the rest (a later event may be for the same fd);
-        // that thread is mid-call in the blob, so wait for it a little.
-        std::uint32_t i = rd;
+        // Replay in reservation order. One another thread hasn't finished
+        // writing is waited for a little (that thread is mid-call in the
+        // blob), but it may be off the CPU for long, and the rest can't be
+        // left: the caller's own are among them, and a listing the blob
+        // began would be served a second time from here. What is done ahead
+        // of it is marked, so that it isn't done again, nor undone by it.
+        std::uint32_t done = rd;
+        bool whole = true;
         int spins = 0;
-        while (i != wr) {
-            if (i - rd >= n) break;
+        for (std::uint32_t i = rd; i - rd < n; ++i) {
             lx_ig_ev& ev = ig_evs_[i - rd];
-            if (ev.seq != i + 1 && !ig_get(tg, slot(i), ev)) break;
-            if (ev.seq != i + 1) {
-                if (++spins > 20000) break;   // leave it for the next trap
-                continue;
-            }
-            const std::uint32_t idx = i++;
+            while (ev.seq != i + 1 && ++spins <= 2000 && ig_get(tg, slot(i), ev)) {}
+            if (ev.seq != i + 1) { whole = false; continue; }
+            if (whole) done = i + 1;
             if (ev.op == LX_IG_EV_NOOP || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
-            if (ig_older(reg, ev.fd, idx)) continue;   // the dispatcher rebound it since
+            if (ig_older(reg, ev.fd, i)) continue;   // the dispatcher rebound it since, or it is done
+            if (!whole) reg.fd_mark[ev.fd] = i + 1;
             if (ev.op == LX_IG_EV_CLOSE) {
                 fs.apply_guest_fd(g, ev.fd, nullptr, false);
                 continue;
@@ -1238,8 +1252,8 @@ private:
         // An fd opened and closed since the last look leaves held[] as it was.
         for (std::size_t w = 0; reg.held_ok && w < reg.held.size(); ++w)
             if (reg.held[w] != held_before[w]) ig_write_held(reg, tg, w);
-        if (i != rd) (void)ig_put(tg, pb + offsetof(lx_ig_proc, ev_rd), i);
-        if (i != wr) {
+        if (done != rd) (void)ig_put(tg, pb + offsetof(lx_ig_proc, ev_rd), done);
+        if (done != wr) {
             // something unfinished: look again at the next trap
             ig_look_again(tg);
             reg.ev_seen = ~reg.ev_seen;

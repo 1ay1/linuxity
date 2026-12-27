@@ -609,6 +609,15 @@ public:
                 // would leave a dead row in ps and /proc. The pid can't have
                 // been reused: its parent is stopped right here, unable to reap.
                 const bool gone = np && exited_early_.erase(child);
+                // a process the blob made: what is noted of a clone is of an
+                // earlier one that failed
+                if (!tasks_[w].in_call) {
+                    thread_clone_.erase(w);
+                    sibling_clone_.erase(w);
+                    untraced_clone_.erase(w);
+                    pending_clone_ns_.erase(w);
+                    pending_real_netns_.erase(w);
+                }
                 if (np && !gone) {
                     announced_.insert(child);
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first

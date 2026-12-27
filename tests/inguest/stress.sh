@@ -51,12 +51,13 @@ static void* worker(void* arg) {
     }
     return 0;
 }
-int main(void) {
+int main(int argc, char** argv) {
+    const int n = argc > 1 ? atoi(argv[1]) : 8;
     setvbuf(stdout, 0, _IOLBF, 0);
     for (int i = 0; i < 5; i++) want[i] = count_dir(dirs[i]);
-    pthread_t th[8];
-    for (long i = 0; i < 8; i++) pthread_create(&th[i], 0, worker, (void*)i);
-    for (int i = 0; i < 8; i++) pthread_join(th[i], 0);
+    pthread_t th[32];
+    for (long i = 0; i < n; i++) pthread_create(&th[i], 0, worker, (void*)i);
+    for (int i = 0; i < n; i++) pthread_join(th[i], 0);
     // a child forked with open dirs lists them right, and its closes don't
     // touch the parent's
     DIR* keep = opendir("/usr/include");
@@ -90,8 +91,11 @@ EOF
 cc -O1 -pthread -o "$d/t" "$d/t.c" || exit 2
 u=$(mktemp -d)
 rc=0
-for trap in "" 1 "" ""; do
-    LINUXITY_TEST_ALL_TRAP=$trap LINUXITY_PROFILE=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t 2>"$d/err" || rc=1
+# the last with threads that stop between changing an fd and saying so, and
+# more of them than the handler has stacks
+for trap in "" 1 "" late; do
+    late= n=8; [ "$trap" = late ] && trap= late=0x20000000 n=32
+    LINUXITY_IG_OFF_OPS=$late LINUXITY_TEST_ALL_TRAP=$trap LINUXITY_PROFILE=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t $n 2>"$d/err" || rc=1
     grep 'linuxity in-guest' "$d/err"
 done
 rm -rf "$d" "$u"

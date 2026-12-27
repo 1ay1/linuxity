@@ -14,6 +14,7 @@ cat > "$d/t.c" <<'EOF'
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,7 +131,66 @@ static void queues(void) {
     sane("queues");
 }
 
-/* 3. threads that get their own */
+/* 3. processes started in the parent's memory, all of them hit by signals */
+static volatile sig_atomic_t beats;
+static void beat(int s) {
+    char under[600];   /* over whatever was left below the stack */
+    memset(under, s, sizeof under);
+    __asm__ volatile("" : : "r"(under) : "memory");
+    beats++;
+}
+static int blocked(void) {
+    sigset_t m;
+    sigprocmask(SIG_SETMASK, 0, &m);
+    return sigismember(&m, SIGUSR1) || sigismember(&m, SIGALRM) || sigismember(&m, SIGTERM);
+}
+static int given(void* bad) { *(volatile int*)bad = blocked(); churn(); return 7; }
+static void storm(void) {
+    static char stack[1 << 16] __attribute__((aligned(16)));
+    struct sigaction sa = {.sa_handler = beat, .sa_flags = SA_RESTART};
+    sigaction(SIGUSR1, &sa, 0);
+    sigaction(SIGALRM, &sa, 0);
+    setpgid(0, 0);
+    pid_t k = fork();
+    if (k == 0) {
+        signal(SIGUSR1, SIG_IGN);
+        for (;;) { kill(0, SIGUSR1); usleep(40); }
+    }
+    struct itimerval it = {{0, 170}, {0, 170}}, off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_REAL, &it, 0);
+    posix_spawnattr_t at;
+    sigset_t usr;
+    sigemptyset(&usr);
+    sigaddset(&usr, SIGUSR1);
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
+    posix_spawnattr_setsigmask(&at, &usr);
+    char* argv[] = {"true", 0};
+    volatile int bad = 0;
+    for (int i = 0; i < 2500; i++) {
+        int st = 0;
+        pid_t p;
+        if (i % 16 == 5) {
+            CHECK(!posix_spawn(&p, "/usr/bin/true", 0, &at, argv, argv + 1), "spawn");
+            CHECK(waitpid(p, &st, 0) == p && st == 0, "spawned: %x", st);
+            continue;
+        }
+        if (i % 4 == 1) p = clone(given, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, (void*)&bad);
+        else if ((p = vfork()) == 0) { bad = blocked(); _exit(7); }
+        CHECK(p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 7, "child %d of %d: %x", p, i, st);
+        CHECK(!bad, "a child with signals blocked");
+        if (i % 64 == 0) CHECK(!blocked(), "a parent with signals blocked");
+        if (i % 32 == 0) churn();
+    }
+    setitimer(ITIMER_REAL, &off, 0);
+    kill(k, SIGKILL);
+    waitpid(k, 0, 0);
+    CHECK(beats > 100, "only %d signals", (int)beats);
+    CHECK(!blocked(), "mask after the storm");
+    sane("storm");
+}
+
+/* 4. threads that get their own */
 static volatile int stop;
 static __thread volatile int hits;
 static void hit(int s) { (void)s; hits++; }
@@ -147,7 +207,7 @@ static void threads(void) {
     sane("threads");
 }
 
-/* 4. another process in this memory, with descriptors of its own */
+/* 5. another process in this memory, with descriptors of its own */
 static volatile int turn;
 static int lodger(void* arg) {
     (void)arg;
@@ -183,11 +243,12 @@ static void lodgers(void) {
     CHECK(!fstat(3, &s) && S_ISREG(s.st_mode), "ours after vfork");
     sane("lodgers");
 }
-/* 5. what a vfork child does to itself is not done to its parent */
+/* 6. what a vfork child does to itself is not done to its parent */
 static void vforks(void) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0), st = 0;
     struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/tmp/sig-sock"}, b;
     unlink(a.sun_path);
+    CHECK(!mkdir("/tmp/sig-priv", 0700) || errno == EEXIST, "mkdir");
     CHECK(!bind(s, (struct sockaddr*)&a, sizeof a), "bind");
     const pid_t me = getpid();
     for (int i = 0; i < 10; i++) {
@@ -197,7 +258,7 @@ static void vforks(void) {
             close(s);
             int bad = open("/etc/passwd", O_RDONLY) != s || getpid() == me;
             bad |= syscall(SYS_setresuid, 1234, 1234, 1234) || getuid() != 1234;
-            bad |= !stat("/root/.", &t) && !access("/root/.", X_OK);
+            bad |= !stat("/tmp/sig-priv/.", &t) || !access("/tmp/sig-priv/.", X_OK);
             _exit(bad);
         }
         CHECK(waitpid(v, &st, 0) == v && st == 0, "vfork child: %x", st);
@@ -232,7 +293,7 @@ int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     for (int fd = 3; fd < 200; fd++) close(fd);
     for (int i = 0; i < 20; i++) churn();
-    lodgers(); vforks(); jumping(); queues(); threads(); lodgers();
+    lodgers(); vforks(); jumping(); queues(); storm(); threads(); lodgers();
     printf(fails ? "signals: %d failures\n" : "signals: all good\n", fails);
     return fails != 0;
 }

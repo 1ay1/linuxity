@@ -66,7 +66,7 @@ namespace lx::runtime::inguest {
         case S::set_tid_address: case S::getcwd: case S::ioctl: case S::pread64:
         case S::prlimit64: case S::wait4:
         case S::mkdir: case S::mkdirat: case S::unlink: case S::unlinkat:
-        case S::clone: case S::fork: case S::set_robust_list: case S::rseq:
+        case S::clone: case S::fork: case S::vfork: case S::clone3: case S::set_robust_list: case S::rseq:
         case S::fchmod: case S::utimensat: case S::fgetxattr: case S::flistxattr:
             return true;
         default:
@@ -112,6 +112,7 @@ struct Layout {
     std::uint32_t common{0}, guard_start{0}, guard_end{0}, fault_ret{0};
     std::uint32_t boot{0}, boot_end{0}, boot_probe{0};   // 0: no start-up code on this arch
     std::uint32_t wait_start{0}, wait_done{0}, wait_bail{0};
+    std::uint32_t fork_start{0}, fork_done{0}, fork_parent{0}, fork_end{0};
     bool ok{false};
 };
 inline const Layout& layout() {
@@ -129,6 +130,10 @@ inline const Layout& layout() {
         out.wait_start = h.wait_start;
         out.wait_done = h.wait_done;
         out.wait_bail = h.wait_bail;
+        out.fork_start = h.fork_start;
+        out.fork_done = h.fork_start + h.fork_done;
+        out.fork_parent = h.fork_start + h.fork_parent;
+        out.fork_end = h.fork_start + h.fork_end;
         out.ok = h.common < b.size() && h.guard_end <= b.size();
         if (h.boot < h.boot_end && h.boot_end <= b.size() && h.boot_probe >= h.boot && h.boot_probe < h.boot_end) {
             out.boot = h.boot;
