@@ -241,7 +241,8 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     # removed: names that go and come back, and many short-lived processes
     # made: files made, changed and removed without a trap
     # xattrs: attributes the host keeps under another name, or not at all
-    foreach(t diff change stress union names rewritten owners removed made noexec xattrs)
+    # flags: immutable and append-only, with the handler still at work
+    foreach(t diff change stress union names rewritten owners removed made noexec xattrs flags)
         add_test(NAME inguest_${t}
                  COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; u=$(mktemp -d); bash ${CMAKE_CURRENT_SOURCE_DIR}/inguest/${t}.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\" $u; r=$?; rm -rf $u; exit $r")
         set_tests_properties(inguest_${t} PROPERTIES SKIP_RETURN_CODE 77)
@@ -250,6 +251,10 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME colocate
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/colocate.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(colocate PROPERTIES SKIP_RETURN_CODE 77)
+    # a killed run's files in the temporary directory go with the next start
+    add_test(NAME reap
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/reap.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(reap PROPERTIES SKIP_RETURN_CODE 77)
     # mount propagation, every step against the kernel's own in a user namespace
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")

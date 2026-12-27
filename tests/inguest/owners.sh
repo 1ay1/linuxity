@@ -4,6 +4,7 @@
 # asks: root, the owner, a member of the group, a stranger. Then the same
 # while owners, modes and the caller's own ids change under a running process.
 set -u
+umask 022   # the helper's directory must be open to the guest's other users
 L=$1; R=$2
 here=$(cd "$(dirname "$0")" && pwd)
 d=$(mktemp -d)

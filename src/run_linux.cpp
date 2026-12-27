@@ -10,6 +10,7 @@
 #include "linuxity/env/store.hpp"
 #include "linuxity/host/posix_host.hpp"
 #include "linuxity/host/tmpdir.hpp"
+#include "linuxity/host/run_lock.hpp"
 #include "linuxity/kernel/kernel.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/kernel/resources.hpp"
@@ -413,6 +414,9 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     // ProcessPoolExecutor -- FileNotFoundError straight out of sem_open --
     // and LTP could not stage a single shm test. Chosen BEFORE the devfs
     // mounts below, which capture it.
+    // (first: what this run makes under the temporary directory is named
+    // after it, and removed by a later run if this one is killed)
+    host::hold_run_lock();
     std::string shm_dir = "/dev/shm";
     {
         struct ::stat sst{};
@@ -499,6 +503,8 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         // survive it, so set it explicitly.
         (void)::chmod(gt.c_str(), 01777);
         k.files().mount_host("/tmp", gt);
+        // (records an older linuxity journaled for files of an earlier /tmp)
+        k.files().meta().forget_under("/tmp");
         private_tmp_dir = gt;
     }
 
@@ -794,6 +800,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     sweep(private_tmp_dir);
     sweep(ephemeral_upper);
     if (shm_dir != "/dev/shm") sweep(shm_dir);   // Android has no /dev/shm: one per run
+    host::drop_run_lock();
 
     if (!rc) {
         std::fprintf(stderr, "linuxity: runtime error %d\n", int(rc.error()));

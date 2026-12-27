@@ -2224,7 +2224,7 @@ private:
     // writes -- so refusing it would break every runtime that names its
     // threads through the file rather than the prctl.
     [[nodiscard]] static bool virtual_is_writable(std::string_view p) noexcept {
-        return p.ends_with("/comm") || p == "/proc/sys/vm/drop_caches" || p == "/dev/kmsg" ||
+        return p.ends_with("/comm") || p == "/proc/sys/vm/drop_caches" || p == "/proc/sys/vm/compact_memory" || p == "/dev/kmsg" ||
                p.ends_with("/oom_score_adj") ||
                p.ends_with("/uid_map") || p.ends_with("/gid_map") || p.ends_with("/setgroups") ||
                p == "/proc/sys/kernel/hostname" || p == "/proc/sys/kernel/domainname" ||
@@ -2237,7 +2237,7 @@ private:
     }
     // Files whose mode has no read bit for anyone, root included.
     [[nodiscard]] static bool virtual_is_write_only(std::string_view p) noexcept {
-        return p == "/proc/sys/vm/drop_caches";
+        return p == "/proc/sys/vm/drop_caches" || p == "/proc/sys/vm/compact_memory";
     }
 
     // What a mutation of a synthesized path reports. EROFS is the intuitive
@@ -4025,6 +4025,14 @@ private:
                 if (want != 0 && guest_exists(abs)) {
                     if ((want & 2) && read_only_file(abs)) return eno(Errno::erofs);
                     if (!guest_may(abs, want)) return eno(Errno::eacces);
+#if !defined(_WIN32)
+                    // a file of the host's kernel (its sysfs, its procfs) is the
+                    // host's to grant, to root as well: the open says EACCES, so
+                    // this does (a program that asks first then never tries)
+                    if ((want & 2) && (pc.host_path.starts_with("/sys/") || pc.host_path.starts_with("/proc/")) &&
+                        ::access(pc.host_path.c_str(), W_OK) != 0 && (errno == EACCES || errno == EPERM || errno == EROFS))
+                        return eno(Errno::eacces);
+#endif
                     if (!(want & 1)) return val(0);
                 }
             }

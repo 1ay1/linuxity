@@ -3,6 +3,7 @@
 # careless delete or a damaged backup. What can't be tried here is the power
 # going: that needs a machine to switch off.
 set -u
+umask 022   # the modes compared below are made under it
 L=$(readlink -f "$1")
 d=$(mktemp -d "${TMPDIR:-/tmp}/lx-robust.XXXXXX")
 export LINUXITY_HOME=$d/home

@@ -1299,6 +1299,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/vm/nr_hugepages", "0", true},
                 // write-only: root's read is EACCES (see syscall.hpp)
                 {"/proc/sys/vm/drop_caches", "", false},
+                // (as is this one: a request the kernel may or may not act on)
+                {"/proc/sys/vm/compact_memory", "", false},
                 {"/proc/sys/net/core/somaxconn", "4096", true},
                 {"/proc/sys/net/ipv4/ip_local_port_range", "32768\t60999", true},
                 {"/proc/sys/net/ipv4/tcp_fin_timeout", "60", true},

@@ -2391,8 +2391,9 @@ static long work(void* arg) {
         r = off & 131072 ? FALLBACK : do_fchmod(e, c->frame);
     else if (nr == NR_fgetxattr || nr == NR_flistxattr)
         r = off & 262144 ? FALLBACK : do_fxattr(e, c->frame, nr);
-    else if (nr == NR_utimensat)   /* on the fd itself: the host's to judge, as the supervisor leaves it */
-        r = sys(e, nr, (long)(int)ARG(c->frame, 0), 0, (long)ARG(c->frame, 2), (long)ARG(c->frame, 3));
+    else if (nr == NR_utimensat)   /* on the fd itself: the host's to judge, as the supervisor leaves it
+                                      (until some file is immutable: then it is asked, bit 21) */
+        r = off & (1u << 21) ? FALLBACK : sys(e, nr, (long)(int)ARG(c->frame, 0), 0, (long)ARG(c->frame, 2), (long)ARG(c->frame, 3));
     else
         r = FALLBACK;
     if (r != FALLBACK) __atomic_fetch_add(&e->s->hits, 1, __ATOMIC_RELAXED);

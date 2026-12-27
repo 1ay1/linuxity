@@ -76,7 +76,7 @@ private:
         NewFs n;
         if (source.empty()) source = "none";
         if (type == "tmpfs" || type == "ramfs") {
-            std::string dir = host::tmp_path("linuxity-tmpfs-XXXXXX");
+            std::string dir = host::tmp_path("linuxity-tmpfs-" + std::to_string(::getpid()) + "-XXXXXX");
             if (!::mkdtemp(dir.data())) { n.error = Errno::enospc; return n; }
             // its root is 1777 (ramfs: 755) and the mounter's unless asked otherwise
             n.mode = type == "tmpfs" ? 01777u : 0755u;

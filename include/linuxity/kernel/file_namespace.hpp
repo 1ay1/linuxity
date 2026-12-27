@@ -642,14 +642,18 @@ public:
         (void)abs; (void)depth;
         return {};
 #else
-        if (depth > 40) return {};   // ELOOP: let the host report it
+        if (depth > 40) { link_depth_hit_ = true; return {}; }   // ELOOP: let the host report it
         // a mount point is no symlink, and asking /proc for itself lists every process
         if (const Mount* m = deepest(abs); m && m->producer && m->prefix == abs) return {};
         // Asked again and again for the same few names (an exec asks five
         // times for the program, each a readlink per layer). Kept for the
         // span dirlink_cache_ is: until the guest writes anything, the
-        // mounts change, or processes stop seeing one tree.
-        const bool keep = depth == 0 && cur_root_.empty() && roots_.empty() && !has_private_mounts();
+        // mounts change, or processes stop seeing one tree. At any depth: an
+        // answer is the same at each unless the walk ran out of depth, and
+        // then it isn't kept. (Kept at depth 0 only, nothing under a link was:
+        // on a merged /usr that is every /bin and /lib path, a readlink per
+        // layer and component of every exec.)
+        const bool keep = cur_root_.empty() && roots_.empty() && !has_private_mounts();
         if (keep) {
             if (physlink_layout_ != layout_version_) {
                 physlink_cache_.clear();
@@ -657,8 +661,11 @@ public:
             }
             if (const auto it = physlink_cache_.find(abs); it != physlink_cache_.end()) return it->second;
         }
+        const bool outer = std::exchange(link_depth_hit_, false);
         std::string out = physical_uncached(abs, depth);
-        if (keep) {
+        const bool whole = !link_depth_hit_;
+        link_depth_hit_ = link_depth_hit_ || outer;
+        if (keep && whole) {
             if (physlink_cache_.size() > 16384) physlink_cache_.clear();
             physlink_cache_.emplace(abs, out);
         }
@@ -1759,7 +1766,19 @@ private:
         if (name.empty() || name.front() != '/') return name;   // a scratch key already
         const std::string abs = in_real_dir(name);
         const Mount* m = deepest(abs);
-        if (!m || !m->guest || m->producer) return abs;
+        if (!m || m->producer) return abs;
+        // linuxity's own /tmp is a new directory each run, as a tmpfs is: what
+        // is on record for its files ends with them (journaled under /tmp/x,
+        // the next run's /tmp/x had the last one's owner). Where every guest
+        // process is its own linuxity they read each other's records in the
+        // journal, so there the name stays.
+        if (!m->guest) {
+#if defined(__linux__)
+            if (private_tmp(m->host_base))
+                return std::string{MetaStore::kScratch} + Table::join(m->host_base, Table::below(abs, m->prefix));
+#endif
+            return abs;
+        }
         const std::string host = Table::join(m->host_base, Table::below(abs, m->prefix));
         const Mount* own = nullptr;
         for (const Mount& b : mt_.initial())
@@ -2357,6 +2376,7 @@ private:
     mutable std::unordered_map<std::string, DirProbe> dirlink_cache_;
     // guest path -> what physical_if_symlink says of it
     mutable std::unordered_map<std::string, std::string> physlink_cache_;
+    mutable bool link_depth_hit_{false};   // physical_if_symlink ran out of depth on the way
     mutable std::uint64_t physlink_layout_{~0ull};
     // see ReadPin
     struct Pinned { std::string abs; bool follow; WriteIntent wi; PathClass pc; };
@@ -2384,6 +2404,20 @@ public:
         return false;
     }
     void bump_layout() const noexcept { ++layout_version_; }
+    // linuxity's own /tmp: a directory made for this run.
+    [[nodiscard]] static bool private_tmp(std::string_view host_base) {
+        return host_base.substr(host_base.rfind('/') + 1).starts_with("linuxity-tmp-");
+    }
+    // The guest path a record's name stands for, where linuxity's own mounts
+    // show it ("" where they don't: a tmpfs the guest mounted).
+    [[nodiscard]] std::string record_path(const std::string& key) const {
+        if (!key.starts_with(MetaStore::kScratch)) return key;
+        const std::string_view host = std::string_view{key}.substr(MetaStore::kScratch.size());
+        for (const Mount& b : mt_.initial())
+            if (!b.guest && !b.producer && private_tmp(b.host_base) && under(host, b.host_base))
+                return Table::join(b.prefix, Table::below(host, b.host_base));
+        return {};
+    }
     // Is this host path in a directory linuxity made for the guest: the
     // private /tmp, or a tmpfs the guest mounted? The guest's users are the
     // only ones there, so its modes and owners are theirs to be judged by.

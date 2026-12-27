@@ -278,6 +278,12 @@ public:
     void set_enabled(bool on) { store(&t_->enabled, on && !dead_ ? 1u : 0u); }
     [[nodiscard]] bool enabled() const { return t_ && t_->enabled != 0; }
     void set_host_owners(bool on) { store(&t_->host_owners, on ? 1u : 0u); }
+    // An op the blob must leave to the trap from now on (or may take again).
+    void set_off_op(std::uint32_t bit, bool off) {
+        if (!t_) return;
+        const std::uint32_t now = off ? t_->off_ops | bit : t_->off_ops & ~bit;
+        if (now != t_->off_ops) store(&t_->off_ops, now);
+    }
 
     void set_mounts(const std::vector<Mount>& ms) {
         begin();

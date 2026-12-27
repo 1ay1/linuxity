@@ -680,17 +680,17 @@ public:
                 if (w == root_pid_) booted_root_ = true;
                 bootstrapping_.erase(w);
                 colo_.at_exec(w);
+                const ExecStack stack = read_exec_stack(w);
                 {
                     std::string prog;
-                    std::string cmd = cmdline_of(w, &prog);
+                    std::string cmd = cmdline_at_exec(w, stack, &prog);
                     std::string comm = comm_from(w, cmd, prog);
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
                 tasks_[w] = Task{};        // fresh image, back at-entry
                 if (!rings_.empty()) uring_execed(w);
                 if (seccomp_ && !watching_ && !gtr_.count(w)) exit_stop(w, false);
-                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)))
-                    if (Regs er{}; Regs::fetch(w, er)) name_execfn(w, er.sp());
+                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
                 // (the exec stub's image is not the program yet: see stub_call)
@@ -1503,6 +1503,55 @@ public:
         if (!host::started_by_stub(w)) { stubbed_.erase(it); return false; }
         return it->second.live = true;
     }
+    // The new image's stack as the kernel made it, read in one call: argc,
+    // argv, envp and the auxiliary vector, and right above them the strings
+    // they point to. (Its readers each asked for their piece themselves: the
+    // command line through /proc, then words and strings one by one, eleven
+    // calls an exec.)
+    struct ExecStack {
+        std::uint64_t sp{0};   // 0: nothing was read
+        std::string bytes;     // [sp, sp + bytes.size())
+        [[nodiscard]] bool has(std::uint64_t at, std::size_t n) const noexcept {
+            return sp && at >= sp && at - sp <= bytes.size() && n <= bytes.size() - (at - sp);
+        }
+        [[nodiscard]] bool words(std::uint64_t at, std::uint64_t* to, std::size_t n) const noexcept {
+            if (!has(at, n * 8)) return false;
+            std::memcpy(to, bytes.data() + (at - sp), n * 8);
+            return true;
+        }
+        // the string at `at`, if all of it is here
+        [[nodiscard]] std::optional<std::string_view> text(std::uint64_t at) const noexcept {
+            if (!has(at, 1)) return std::nullopt;
+            const char* const s = bytes.data() + (at - sp);
+            const std::size_t room = bytes.size() - (at - sp), z = ::strnlen(s, room);
+            if (z == room) return std::nullopt;
+            return std::string_view{s, z};
+        }
+    };
+    // Page by page, so that the read ends where the stack does. Six pages
+    // hold the vectors and strings of any ordinary environment; a longer one
+    // is asked for piece by piece, as before.
+    [[nodiscard]] static ExecStack read_exec_stack(::pid_t w) {
+        ExecStack s;
+        Regs r{};
+        if (!Regs::fetch(w, r) || r.sp() == 0) return s;
+        constexpr std::size_t kPages = 6;
+        std::array<::iovec, kPages> there{};
+        std::uint64_t at = r.sp();
+        std::size_t total = 0;
+        for (::iovec& v : there) {
+            const std::size_t n = 4096 - (at & 4095);
+            v = {reinterpret_cast<void*>(at), n};
+            at += n;
+            total += n;
+        }
+        s.bytes.resize(total);
+        ::iovec here{s.bytes.data(), total};
+        const ::ssize_t got = ::process_vm_readv(w, &here, 1, there.data(), there.size(), 0);
+        s.bytes.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+        if (got > 0) s.sp = r.sp();
+        return s;
+    }
     // AT_EXECFN is the name a program was run by: "/usr/bin/ls". The kernel
     // makes it the file IT was given, and that is the loader we run programs
     // through (a path of the host's, at that). Nothing minded until a program
@@ -1511,12 +1560,13 @@ public:
     // to all of them. The program's path is one of the new image's arguments
     // (which one: execfn_arg_), so the entry is pointed at that string.
     // `sp`: the new image's stack as the kernel made it (argc, argv, envp, auxv).
-    void name_execfn(::pid_t w, std::uint64_t sp) {
+    void name_execfn(::pid_t w, std::uint64_t sp, const ExecStack* have = nullptr) {
         const auto it = execfn_arg_.find(host_tgid_of(w));
         if (it == execfn_arg_.end()) return;
         const std::size_t idx = it->second;
         execfn_arg_.erase(it);
         const auto peek = [&](std::uint64_t at, std::uint64_t* to, std::size_t words) {
+            if (have && have->words(at, to, words)) return true;
             ::iovec l{to, words * 8}, m{reinterpret_cast<void*>(at), words * 8};
             return ::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(words * 8);
         };
@@ -1551,6 +1601,8 @@ public:
                     // on the stack (what getauxval reads) is pointed at the
                     // argument instead.
                     const auto text = [&](std::uint64_t from) {
+                        if (have)
+                            if (const auto t = have->text(from)) return std::string{*t};
                         std::string out;
                         char c[256];
                         for (std::uint64_t p2 = from; out.size() < 4096;) {
@@ -2957,6 +3009,24 @@ public:
         while ((n = ::read(fd, buf, sizeof buf)) > 0)
             s.append(buf, static_cast<std::size_t>(n));
         ::close(fd);
+        return cmdline_from(s, prog);
+    }
+    // The same at w's exec event, off the stack that was just read: the
+    // file is the argument strings as they lie there, first to last.
+    std::string cmdline_at_exec(::pid_t w, const ExecStack& st, std::string* prog) const {
+        std::uint64_t argc = 0;
+        if (st.words(st.sp, &argc, 1) && argc >= 1 && argc <= 4096) {
+            std::vector<std::uint64_t> argv(argc);
+            if (st.words(st.sp + 8, argv.data(), argc) && argv.back() >= argv.front() && st.has(argv.front(), 1))
+                if (const auto last = st.text(argv.back())) {
+                    const std::size_t len = static_cast<std::size_t>(argv.back() - argv.front()) + last->size() + 1;
+                    return cmdline_from(st.bytes.substr(static_cast<std::size_t>(argv.front() - st.sp), len), prog);
+                }
+        }
+        return cmdline_of(w, prog);
+    }
+    // `s`: a /proc/<pid>/cmdline as the host has it.
+    std::string cmdline_from(const std::string& s, std::string* prog) const {
         // Split on the NUL argv separators into individual tokens.
         std::vector<std::string> args;
         std::string cur;
@@ -4518,15 +4588,15 @@ private:
                 // exec replaced the image; there is no ordinary syscall-exit.
                 // This is the exec we were redirecting: record the new image
                 // so the process monitor sees the program it became.
+                const ExecStack stack = read_exec_stack(w);
                 {
                     std::string prog;
-                    std::string cmd = cmdline_of(w, &prog);
+                    std::string cmd = cmdline_at_exec(w, stack, &prog);
                     std::string comm = comm_from(w, cmd, prog);
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
                 tasks_[w] = Task{};
-                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)))
-                    if (Regs er{}; Regs::fetch(w, er)) name_execfn(w, er.sp());
+                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
                 return true;

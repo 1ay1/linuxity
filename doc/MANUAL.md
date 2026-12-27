@@ -499,7 +499,9 @@ filter judges only the calls the program itself makes. Such a process is
 started with the unmodified loader and libraries, and its children with it.
 
 `LINUXITY_PROFILE=1` prints, at exit, how many calls went each way and what
-the trapped ones cost.
+the trapped ones cost. The handler is switched off, for every process, while
+the guest holds something it can't follow (a mount the guest made, a chroot,
+a Landlock domain, a fanotify watch); the profile says which, if one did.
 
 If the host lacks `CONFIG_SECCOMP_FILTER`, linuxity automatically uses the
 `PTRACE_SYSCALL` fallback (correct, just slower: every call stops). You can
@@ -630,8 +632,9 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
   the host user's keys are not visible in it. The types are `keyring`, `user`,
   `logon` and `big_key`, and there is no `/sbin/request-key` helper.
 - **`chattr +i` and `+a`** are kept and enforced by linuxity, on the filesystems
-  that have such flags, for guest processes only. While any file has one, the
-  guest's file calls take the slower path.
+  that have such flags, for guest processes only. A file with one, and
+  everything under a directory with one, is asked about in the supervisor;
+  the rest of the guest's file calls are answered as fast as before.
 - **POSIX ACLs** (`setfacl`, `getfacl`, `cp -a`, `tar --acls`) are kept beside
   the file and read back, with ids as the caller's user namespace names them;
   the file's group bits are the ACL's mask and `chmod` writes into it, as on
@@ -743,7 +746,13 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
 - A System V object a guest made in the first IPC namespace is the host's
   until it is removed: linuxity removes what is left when it ends, but not
   if it is killed outright (`ipcs` on the host shows them, `ipcrm` clears
-  them).
+  them). The first IPC namespace is the host's own, so a key another
+  program on the host uses (or a killed guest left) is taken in the guest
+  too; a namespace the guest makes (`unshare -i`) starts empty.
+- A run that is killed leaves its `/tmp`, its overlay and the tmpfs
+  directories the guest mounted in the temporary directory (`$LINUXITY_TMPDIR`,
+  `$TMPDIR`, `/tmp`). The next run to start there removes them, in the
+  background.
 
 ### How this is measured
 
@@ -790,8 +799,11 @@ all 94 of LTP's `fs_bind` scripts leave the same mounts, peer groups and
 masters after every command as they do for the root of a user namespace
 (`tests/mount_prop.sh` keeps five of them in the test suite). The image-based
 `ima` tests and `read02` differ only because the guest's `/tmp` is a tmpfs.
-The memory, scheduler, cgroup, network and asynchronous I/O lists have been
-run in the guest but not yet compared with a reference.
+Over the 155 tests of the memory, scheduler, NUMA and huge-page lists
+linuxity is worse on three, each a race against the clock that it loses on
+a busy machine (`starvation`, `thp04`, and `kallsyms`, whose 400 000 faults
+each stop in the supervisor). The cgroup, network and asynchronous I/O lists
+have been run in the guest but not yet compared with a reference.
 
 None of these affect the common case: running a distro shell, building
 software, and using the package manager.

@@ -342,6 +342,18 @@ public:
         catch_up();
         drop(k);
     }
+    // Every record under a directory that starts this run empty: what they
+    // described went with the run that wrote them.
+    void forget_under(const std::string& dir) {
+        catch_up();
+        const std::string pre = dir + "/";
+        std::vector<std::string> gone;
+        for (const auto& [p, r] : table_)
+            if (p.starts_with(pre)) gone.push_back(p);
+        if (gone.empty()) return;
+        const Batch all{*this};
+        for (const std::string& p : gone) drop(p);
+    }
 
     // Nothing recorded at all (after catching up once): the common case,
     // which lets a per-component walk skip every lookup.

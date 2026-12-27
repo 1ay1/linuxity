@@ -32,6 +32,9 @@ run() {
 on=$(mktemp); off=$(mktemp)
 # inode numbers and birth times differ between two runs' scratch trees
 norm() { sed -E 's/ ino=[0-9]+//; s/ btime=[0-9]+//'; }
+# (and a first run leaves the upper directory with more in it than it found:
+# "/" is that directory, and its size says how much)
+run > /dev/null
 run | norm > "$on"
 LINUXITY_TEST_ALL_TRAP=1 run | norm > "$off"
 if diff "$off" "$on" > "$d/diff"; then

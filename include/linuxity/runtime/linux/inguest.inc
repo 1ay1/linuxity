@@ -37,11 +37,13 @@ public:
             ig_cwd_moves_seen_ = n;
             for (const auto& [t, reg] : ig_regions_) ig_note_cwd_of(k, t);
         }
-        const bool off = sys.landlock_active() || sys.fanotify_active() || fs.meta().any_flags() || fs.has_private_mounts() ||
-                         fs.any_chroot() || ig_own_.exc_crowded();
+        const char* const why = ig_off_why(fs, sys, false);
+        const bool off = why != nullptr;
+        ig_own_.set_off_op(kIgOpFutimens, fs.meta().any_flags());
         const bool resumed = !off && ig_off_;
         if (off && !ig_off_) {
             ig_off_ = true;
+            ig_why_ = why;
             ig_own_.set_enabled(false);
             ig_live_ = false;
         }
@@ -57,7 +59,7 @@ public:
         for (const auto& p : ig_meta_log_) ig_note_record(fs, p);
         for (const auto& p : ig_wo_log_) {
             if (fs.is_whiteout(p)) ig_own_.add_whiteout(p);
-            else ig_own_.drop_whiteout(p);
+            else if (!ig_flagged_.count(p)) ig_own_.drop_whiteout(p);
         }
         // (a chmod or chown of a directory changes who may walk it)
         if (!ig_wo_log_.empty() || !ig_meta_log_.empty() || fs.dirs_version() != ig_dirs_seen_) {
@@ -265,6 +267,7 @@ public:
         std::fprintf(stderr, "linuxity in-guest: %llu calls answered in the guest, %llu sites patched\n",
                      static_cast<unsigned long long>(ig_hits()),
                      static_cast<unsigned long long>(ig_patch_count_));
+        if (ig_why_) std::fprintf(stderr, "linuxity in-guest: %s because of %s\n", ig_off_ ? "off" : "was off", ig_why_);
         ig_own_.report_gate();
     }
 
@@ -703,6 +706,22 @@ private:
     std::size_t ig_socks_seen_{~std::size_t{0}};
     std::uint32_t ig_evsum_seen_{0};
     bool ig_off_{true}, ig_live_{false};
+    const char* ig_why_{nullptr};   // what last turned it off
+    // futimens: the blob's only call that changes a file it knows nothing of
+    static constexpr std::uint32_t kIgOpFutimens = 1u << 21;
+    // paths with an inode flag: they and what is under them are the dispatcher's
+    std::unordered_set<std::string> ig_flagged_;
+    // What the in-guest handler can't follow, or nothing.
+    template <class F, class S>
+    [[nodiscard]] const char* ig_off_why(F& fs, S& sys, bool no_mounts) const {
+        if (sys.landlock_active()) return "a landlock domain";
+        if (sys.fanotify_active()) return "a fanotify watch";
+        if (fs.has_private_mounts()) return "a mount the guest made";
+        if (fs.any_chroot()) return "a chroot";
+        if (no_mounts) return "a moved mount";
+        if (ig_own_.exc_crowded()) return "too many records";
+        return nullptr;
+    }
 
     static bool ig_debug() {
         static const bool on = std::getenv("LINUXITY_IG_DEBUG") != nullptr;
@@ -1113,14 +1132,24 @@ private:
     // handler can read, or something (a device, a link count, inode flags)
     // only the dispatcher answers.
     template <class F>
-    void ig_note_record(F& fs, const std::string& p) {
+    void ig_note_record(F& fs, const std::string& key) {
         using R = kernel::MetaRecord;
+        // (a record of linuxity's own /tmp is kept under another name)
+        const std::string p = fs.record_path(key);
+        if (p.empty()) return;
         const R* r = fs.meta().peek(p);
         const unsigned have = r ? r->have : 0u;
         const bool simple = (have & ~static_cast<unsigned>(R::kMode | R::kUid | R::kGid)) == 0;
         if (!simple || !ig_own_.set_own(p, have & R::kUid ? r->uid : 0u, have & R::kGid ? r->gid : 0u,
                                         have & R::kMode ? r->mode : LX_IG_OWN_HOST_MODE))
             ig_own_.add_leaf(p);
+        // immutable, append-only: what may be done to it, and made or removed
+        // in it, is for abi/inode_flags.inc to say
+        if (have & R::kFlags) {
+            if (ig_flagged_.insert(p).second) ig_own_.add_tree(p);
+        } else if (ig_flagged_.erase(p) && !fs.is_whiteout(p)) {
+            ig_own_.drop_whiteout(p);
+        }
     }
 
     // Everything from scratch: mounts, exceptions, dirs.
@@ -1140,6 +1169,7 @@ private:
         ig_own_.set_mounts(ms);
         ig_own_.set_host_owners(fs.host_owners());
         ig_own_.clear_exc_begin();
+        ig_flagged_.clear();
         fs.meta().for_each_path([&](const std::string& p) { ig_note_record(fs, p); });
         fs.for_each_whiteout([&](const std::string& p) { ig_own_.add_whiteout(p); });
         fs.links().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
@@ -1151,8 +1181,10 @@ private:
         ig_links_seen_ = fs.links().version();
         ig_dirs_seen_ = fs.dirs_version();
         ig_socks_seen_ = sys.sock_placeholder_count();
-        const bool off = sys.landlock_active() || sys.fanotify_active() || fs.meta().any_flags() || fs.has_private_mounts() ||
-                         fs.any_chroot() || ms.empty() || ig_own_.exc_crowded();
+        const char* const why = ig_off_why(fs, sys, ms.empty());
+        const bool off = why != nullptr;
+        ig_own_.set_off_op(kIgOpFutimens, fs.meta().any_flags());
+        if (off) ig_why_ = why;
         ig_off_ = off;
         ig_live_ = !off;
         ig_own_.set_enabled(!off);

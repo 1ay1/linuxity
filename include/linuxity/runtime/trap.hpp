@@ -1067,10 +1067,19 @@ private:
 #endif
     }
 
+    // What this run's files in the temporary directory are named by (see
+    // host/run_lock.hpp: a later run removes them if this one is killed).
+    static std::string run_tag() {
+#if defined(_WIN32)
+        return "0";
+#else
+        return std::to_string(::getpid());
+#endif
+    }
     // Write bytes to a fresh host temp file, return its path ("" on failure).
     // Used to back an INJECT (virtual file) with a real, mmappable fd.
     static std::string materialize(const std::vector<std::byte>& bytes) {
-        std::string tmpl = host::tmp_path("linuxity-vfile-XXXXXX");
+        std::string tmpl = host::tmp_path("linuxity-vfile-" + run_tag() + "-XXXXXX");
         int fd = ::mkstemp(tmpl.data());
         if (fd < 0) return {};
         std::size_t off = 0;
@@ -1090,7 +1099,7 @@ private:
     // virtual directory so the child's O_DIRECTORY open succeeds; the actual
     // entries are served by the virtualized getdents64.
     static std::string materialize_dir() {
-        std::string tmpl = host::tmp_path("linuxity-vdir-XXXXXX");
+        std::string tmpl = host::tmp_path("linuxity-vdir-" + run_tag() + "-XXXXXX");
         return ::mkdtemp(tmpl.data()) ? tmpl : std::string{};
     }
 

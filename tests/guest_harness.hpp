@@ -62,6 +62,9 @@ struct GuestTree {
                                           const std::string& seed = "",
                                           const std::string& exec = "/bin/prog") {
     GuestTree g;
+    // the modes the tests expect are the ones a umask of 022 gives: a
+    // caller's 077 made a guest's creat(f, 0444) a 0400 and failed four of them
+    ::umask(022);
     g.root  = "/tmp/lx_" + name + "_root";
     g.upper = overlay ? "/tmp/lx_" + name + "_upper" : std::string{};
     g.exec  = exec;
