@@ -220,7 +220,8 @@ private:
         std::uint64_t one = 1;
         if (want && !up) (void)!::write(g.signal, &one, sizeof one);
         ::iovec v{&one, sizeof one};
-        if (!want && up) (void)!::preadv2(g.signal, &v, 1, -1, RWF_NOWAIT);
+        // (by number: Android's libc has it only from API 33 on)
+        if (!want && up) (void)!::syscall(SYS_preadv2, g.signal, &v, 1, -1L, 0L, 8 /*RWF_NOWAIT*/);
     }
 
     // -- what a call does ----------------------------------------------------------

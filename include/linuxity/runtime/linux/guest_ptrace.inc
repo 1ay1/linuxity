@@ -100,6 +100,7 @@ public:
             gtr_.erase(it);
             ig_tracing_changed(host_tgid_of(host));
             ::ptrace(PTRACE_SETOPTIONS, host, 0, base_opts_);
+            lean_.erase(host);
             if (owes) ::ptrace(PTRACE_SYSCALL, host, 0, sig);
             else      resume_run(host, sig);
             return 0;
@@ -627,21 +628,20 @@ private:
             return gt_event_report(PTRACE_EVENT_EXEC, static_cast<unsigned long>(gt_view_of(w)));
         return gt_sig_report(SIGTRAP, nullptr);
     }
-    // The kernel ran the loader as the program (`ld.so prog`)?
-    [[nodiscard]] static bool gt_started_via_loader(::pid_t w) {
-        char exe[4096];
-        const ::ssize_t n = ::readlink(("/proc/" + std::to_string(w) + "/exe").c_str(), exe, sizeof exe - 1);
-        if (n <= 0) return false;
-        const std::string_view e{exe, static_cast<std::size_t>(n)};
+    // The kernel ran the loader as the program (`ld.so prog`), or the stub
+    // that is to map one?
+    [[nodiscard]] static bool gt_is_loader(std::string_view e) {
         const auto base = e.substr(e.rfind('/') + 1);
         return base.starts_with("ld-linux") || base.starts_with("ld-musl") || base.starts_with("ld64.so");
     }
+    [[nodiscard]] static bool gt_started_via_loader(::pid_t w) {
+        return host::started_by_stub(w) || gt_is_loader(host::started_from(w));
+    }
     // Has the loader mapped the program's writable segment (its last)?
-    [[nodiscard]] static bool gt_prog_mapped(::pid_t w) {
-        char exe[4096];
-        const ::ssize_t n = ::readlink(("/proc/" + std::to_string(w) + "/exe").c_str(), exe, sizeof exe - 1);
-        if (n <= 0) return true;
-        const std::string ldso(exe, static_cast<std::size_t>(n));
+    [[nodiscard]] bool gt_prog_mapped(::pid_t w) const {
+        if (in_stub(w)) return false;
+        const std::string ldso = host::started_from(w);
+        if (ldso.empty() || !gt_is_loader(ldso)) return true;
         std::FILE* m = std::fopen(("/proc/" + std::to_string(w) + "/maps").c_str(), "re");
         if (!m) return true;
         char line[4352];
@@ -653,7 +653,7 @@ private:
             if (std::sscanf(line, "%lx-%lx %7s %lx %*s %*s %4095[^\n]", &lo, &hi, perms, &off, path) < 4) continue;
             std::string p = path;
             while (!p.empty() && p.front() == ' ') p.erase(0, 1);
-            if (p.empty() || p[0] != '/' || p == ldso) continue;
+            if (p.empty() || p[0] != '/' || p == ldso || p == host::exec_stub()) continue;
             if (prog.empty()) {
                 if (off != 0 || p.ends_with(".so") || p.find(".so.") != std::string::npos) continue;
                 prog = p;

@@ -2,7 +2,7 @@
 # scenario: sysvipc
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 msgget = 1 | msgget IPC_PRIVATE
 msgsnd = 0 | msgsnd type 2
 msgsnd = 0 | msgsnd type 1

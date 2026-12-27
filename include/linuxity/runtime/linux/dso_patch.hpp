@@ -14,9 +14,9 @@
 //   * every `mov $nr,%eax; syscall` (and the other shapes inguest.hpp moves)
 //     has its mov replaced by a jump to a stub;
 //   * the stubs sit in a segment appended to the file, with the start-up
-//     code that maps the handler's region (src/inguest/entry_x86_64.S,
+//     code that maps the handler's region (src/inguest/entry_*.S,
 //     lx_ig_boot) the first time one of them runs;
-//   * the region is always at LX_IG_FIXED_BASE, so the loader's copy and
+//   * the region is always at fixed_base(), so the loader's copy and
 //     libc's find the same one.
 //
 // The copy lives in a cache directory keyed by the original's identity, and
@@ -25,7 +25,9 @@
 // The pages are the page cache's own, shared by every process: no process
 // pays for a patch.
 //
-// WHAT IS A SITE. Found by its bytes, not by disassembly, so only shapes
+// WHAT IS A SITE. On arm64, any `svc #0` whose instruction before it does the
+// same anywhere (movable()). On x86-64, found by its bytes, not by
+// disassembly, so only shapes
 // that can't be the tail of some other instruction are taken:
 //   b8 imm32            mov $nr,%eax with nr a plausible syscall number
 //   4c 89 5c 24 08      mov %r11,8(%rsp)
@@ -40,7 +42,7 @@
 // time, when the trap shows what the instruction really was.
 #pragma once
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 
 #include "linuxity/runtime/linux/inguest_abi.h"
 
@@ -75,10 +77,63 @@ struct Origin {
     std::uint64_t dev{0}, ino{0}, size{0};
 };
 
-inline constexpr std::size_t kStubLen = 104;
 // Which calls rewrite() finds and what it makes of them: raise it when
 // either changes, so copies made before are not used.
-inline constexpr std::uint64_t kRewriter = 1;
+inline constexpr std::uint64_t kRewriter = 2;
+
+// Where a process maps its region.
+[[nodiscard]] inline std::uint64_t fixed_base() {
+#if defined(__x86_64__)
+    return LX_IG_FIXED_BASE;
+#else
+    static const std::uint64_t base = [] {
+        const int here = 0;   // the stack is at the top of the address space
+        const auto top = reinterpret_cast<std::uint64_t>(&here);
+        return top >> 47 ? LX_IG_FIXED_BASE_48 : top >> 46 ? LX_IG_FIXED_BASE_47 : LX_IG_FIXED_BASE_39;
+    }();
+    return base;
+#endif
+}
+
+#if defined(__aarch64__)
+inline constexpr std::size_t kStubLen = 72;
+inline constexpr std::uint16_t kMachine = 183;
+// Libraries are laid out for pages of up to 64 KB, so what is added is too.
+inline constexpr std::uint64_t kAlign = 0x10000;
+inline constexpr std::uint32_t kSvc = 0xd4000001u;   // svc #0
+
+// Does instruction `w` do the same wherever it stands? Moves, arithmetic,
+// bit fields, and loads and stores through a register; nothing that counts
+// from the pc, branches, or pairs up with another instruction.
+[[nodiscard]] inline bool movable(std::uint32_t w) {
+    if ((w & 0x1f800000u) == 0x12800000u) return true;   // movz, movn, movk
+    if ((w & 0x1f800000u) == 0x12000000u) return true;   // and, orr, eor with an immediate
+    if ((w & 0x1f000000u) == 0x11000000u) return true;   // add, sub with an immediate
+    if ((w & 0x1f800000u) == 0x13000000u) return true;   // sign and zero extension, bit fields
+    if ((w & 0x1f000000u) == 0x0a000000u) return true;   // mov, and, orr, eor of registers
+    if ((w & 0x1f000000u) == 0x0b000000u) return true;   // add, sub of registers
+    if ((w & 0x1fe00000u) == 0x1a800000u) return true;   // csel and its kin
+    if ((w & 0x3a000000u) == 0x28000000u) return true;   // ldp, stp
+    if ((w & 0x3b000000u) == 0x39000000u) return true;   // ldr, str [reg, #n]
+    if ((w & 0x3b200000u) == 0x38000000u) return true;   // ldur, stur, pre and post index
+    return false;
+}
+// The number the call at word `at` is made with, where the code just before
+// it says so, else ~0. Only a hint: the stub goes by x8 itself.
+[[nodiscard]] inline std::uint32_t number_before(const unsigned char* code, std::uint64_t at) {
+    for (std::uint64_t k = 1; k <= 8 && k <= at; ++k) {
+        std::uint32_t w;
+        std::memcpy(&w, code + (at - k) * 4, 4);
+        if ((w & 0x7fe0001fu) == 0x52800008u) return (w >> 5) & 0xffffu;   // mov x8|w8, #nr
+        if ((w & 0x7c000000u) == 0x14000000u || (w & 0xfe000000u) == 0xd6000000u) break;   // b, bl, br, ret
+        if ((w & 0x1fu) == 8 && movable(w)) break;                          // x8 from somewhere else
+    }
+    return ~0u;
+}
+#else
+inline constexpr std::size_t kStubLen = 104;
+inline constexpr std::uint16_t kMachine = 62;
+inline constexpr std::uint64_t kAlign = 0x1000;
 // A stub changes no flag before the syscall it may fall back to (the kernel
 // keeps them across a syscall, so the stub does too): it branches on rcx,
 // which a syscall clobbers anyway.
@@ -142,6 +197,7 @@ inline constexpr std::uint64_t kRewriter = 1;
     }
     return true;
 }
+#endif
 
 namespace detail {
 struct Ehdr {
@@ -164,6 +220,101 @@ inline void put32(std::vector<unsigned char>& s, std::size_t at, std::int64_t v)
     std::memcpy(s.data() + at, &x, 4);
 }
 inline bool fits32(std::int64_t v) { return v > -0x7ff00000LL && v < 0x7ff00000LL; }
+
+// A call to send to a stub, as (file offset, address) of the instruction
+// before it, and on x86-64 the bytes between that one and the syscall.
+struct Site { std::uint64_t off, addr; std::size_t gap; };
+
+#if defined(__aarch64__)
+inline void find_sites(const std::vector<unsigned char>& image, const Phdr& p, bool (*wants)(std::uint32_t),
+                       std::vector<Site>& sites) {
+    if ((p.offset | p.vaddr) & 3) return;
+    const unsigned char* d = image.data() + p.offset;
+    std::uint64_t last = 0;
+    for (std::uint64_t i = 1; i < p.filesz / 4; ++i) {
+        std::uint32_t w[2];
+        std::memcpy(w, d + (i - 1) * 4, 8);
+        if (w[1] != kSvc || i - 1 < last || !movable(w[0])) continue;
+        const std::uint32_t nr = number_before(d, i);
+        if (nr != ~0u && wants && !wants(nr)) continue;
+        sites.push_back({p.offset + (i - 1) * 4, p.vaddr + (i - 1) * 4, 0});
+        last = i + 1;
+    }
+}
+
+// The stub at `s` for `site`, whose moved instruction is `moved`. False: some
+// address is out of an instruction's reach.
+[[nodiscard]] inline bool put_stub(unsigned char* c, std::uint64_t s, const Site& site, const unsigned char* moved,
+                                   std::uint64_t state, std::uint64_t boot, std::uint64_t entry_lit) {
+    std::uint32_t w[kStubLen / 4] = {
+        0,             //  0: the moved instruction
+        0xa9bf7bf0u,   //  1: stp x16, x30, [sp, #-16]!
+        0x18000010u,   //  2: ldr w16, state
+        0x51000610u,   //  3: sub w16, w16, #1
+        0x35000110u,   //  4: cbnz w16, 12
+        0x58000010u,   //  5: ldr x16, entry
+        0xd63f0200u,   //  6: blr x16
+        0xb4000070u,   //  7: cbz x16, 10 (not answered)
+        0xa8c17bf0u,   //  8: ldp x16, x30, [sp], #16
+        0x14000000u,   //  9: b after the svc
+        0xa8c17bf0u,   // 10: ldp x16, x30, [sp], #16
+        0x14000000u,   // 11: b to the svc
+        0x10000010u,   // 12: adr x16, state
+        0x94000000u,   // 13: bl boot
+        0x18000010u,   // 14: ldr w16, state
+        0x51000610u,   // 15: sub w16, w16, #1
+        0x34fffeb0u,   // 16: cbz w16, 5
+        0x17fffff9u,   // 17: b 10
+    };
+    std::memcpy(&w[0], moved, 4);
+    bool ok = true;
+    const auto away = [&](std::size_t at, std::uint64_t to) {
+        return static_cast<std::int64_t>(to) - static_cast<std::int64_t>(s + at * 4);
+    };
+    const auto literal = [&](std::size_t at, std::uint64_t to) {       // +-1 MB
+        const std::int64_t d = away(at, to);
+        ok = ok && (d & 3) == 0 && d > -0xffff0 && d < 0xffff0;
+        w[at] |= (static_cast<std::uint32_t>(d / 4) & 0x7ffffu) << 5;
+    };
+    const auto branch = [&](std::size_t at, std::uint64_t to) {        // +-128 MB
+        const std::int64_t d = away(at, to);
+        ok = ok && (d & 3) == 0 && d > -0x7fffff0LL && d < 0x7fffff0LL;
+        w[at] |= static_cast<std::uint32_t>(d / 4) & 0x3ffffffu;
+    };
+    literal(2, state);
+    literal(5, entry_lit);
+    branch(9, site.addr + 8);
+    branch(11, site.addr + 4);
+    literal(12, state);        // (the state word is 4-aligned: adr's low bits are 0)
+    branch(13, boot);
+    literal(14, state);
+    std::memcpy(c, w, sizeof w);
+    return ok;
+}
+inline void put_jump(std::vector<unsigned char>& image, const Site& site, std::uint64_t stub) {
+    const std::int64_t d = (static_cast<std::int64_t>(stub) - static_cast<std::int64_t>(site.addr)) / 4;
+    const std::uint32_t b = 0x14000000u | (static_cast<std::uint32_t>(d) & 0x3ffffffu);
+    std::memcpy(image.data() + site.off, &b, 4);
+}
+#endif
+
+// Give every segment of `image` the zeros it ends in as bytes of the file.
+// A kernel before 6.7 clears the bss of a loader's LAST segment only, and
+// rewrite() adds segments after it. glibc's loader also takes the rest of its
+// last page for memory that reads as zero. False: there is no room for them.
+[[nodiscard]] inline bool bss_to_file(std::vector<unsigned char>& image, std::vector<Phdr>& ph) {
+    for (Phdr& p : ph) {
+        if (p.type != kLoad || p.memsz == p.filesz) continue;
+        const std::uint64_t lo = p.offset + p.filesz;
+        const std::uint64_t hi = p.offset + (up(p.vaddr + p.memsz, kAlign) - p.vaddr);
+        for (const Phdr& q : ph)
+            if (&q != &p && q.type == kLoad && q.offset < hi && q.offset + q.filesz > lo) return false;
+        if (image.size() < hi) image.resize(hi);
+        std::memset(image.data() + lo, 0, hi - lo);
+        p.filesz = p.memsz;
+    }
+    return true;
+}
 }  // namespace detail
 
 // What rewrite() made: `image` is the original with its sites patched (and
@@ -177,17 +328,19 @@ struct Rewritten {
 
 // Rewrite the ELF in `image` in place. `boot` is the start-up code, `loader`
 // says the file is a dynamic loader (its opens are of things it maps), and
-// `wants` which calls are worth a stub (a site that names another is left).
-// False: not a file to rewrite, `image` untouched. True with sites == 0:
+// `wants` which calls are worth a stub (a site that names another is left);
+// `by_kernel`: the kernel itself may map this file, as a program's
+// interpreter. False: not a file to rewrite. True with sites == 0:
 // nothing in it to rewrite, `image` untouched.
 [[nodiscard]] inline bool rewrite(std::vector<unsigned char>& image, std::span<const unsigned char> boot,
-                                  bool loader, bool (*wants)(std::uint32_t), Rewritten& out) {
+                                  bool loader, bool (*wants)(std::uint32_t), Rewritten& out,
+                                  bool by_kernel = false) {
     using namespace detail;
     if (image.size() < sizeof(Ehdr) || boot.empty()) return false;
     Ehdr eh;
     std::memcpy(&eh, image.data(), sizeof eh);
     if (std::memcmp(eh.ident, "\177ELF", 4) != 0 || eh.ident[4] != 2 || eh.ident[5] != 1) return false;
-    if (eh.machine != 62 || (eh.type != 2 && eh.type != 3)) return false;   // x86-64, EXEC or DYN
+    if (eh.machine != kMachine || (eh.type != 2 && eh.type != 3)) return false;   // EXEC or DYN
     if (eh.phentsize != sizeof(Phdr) || eh.phnum == 0 || eh.phnum > 64) return false;
     if (eh.phoff > image.size() || eh.phoff + std::uint64_t{eh.phnum} * sizeof(Phdr) > image.size()) return false;
     std::vector<Phdr> ph(eh.phnum);
@@ -206,12 +359,12 @@ struct Rewritten {
     if (!first || first->offset != 0) return false;
     const std::uint64_t delta = first->vaddr;
 
-    // the sites, as (file offset, address), and the bytes between the moved
-    // instruction and its syscall
-    struct Site { std::uint64_t off, addr; std::size_t gap; };
     std::vector<Site> sites;
     for (const Phdr& p : ph) {
         if (p.type != kLoad || !(p.flags & 1)) continue;
+#if defined(__aarch64__)
+        find_sites(image, p, wants, sites);
+#else
         const unsigned char* d = image.data();
         std::uint64_t at = p.offset + 11, end = p.offset + p.filesz, last = 0;
         while (at + 2 <= end) {
@@ -231,24 +384,47 @@ struct Rewritten {
             sites.push_back({j - 5 - gap, p.vaddr + (j - 5 - gap - p.offset), gap});
             last = j + 2;
         }
+#endif
     }
     out.sites = sites.size();
     if (sites.empty()) return true;
+    if (by_kernel) {
+        if (!bss_to_file(image, ph)) return false;
+        eh.shoff = 0;   // the section table may have stood where the zeros are now
+        eh.shnum = eh.shstrndx = 0;
+    }
 
     // the new segments: [program headers][start-up code][stubs], then one
     // writable page (the state word)
-    const std::uint64_t v = up(std::max(mem_end, image.size() + delta), 0x1000);
+    const std::uint64_t v = up(std::max(mem_end, image.size() + delta), kAlign);
     const std::uint64_t f = v - delta;
     const std::size_t phsz = (ph.size() + 2) * sizeof(Phdr);
     const std::size_t boot_at = up(phsz, 16);
-    const std::size_t stubs_at = up(boot_at + boot.size(), 16);
-    const std::size_t code_len = up(stubs_at + sites.size() * kStubLen, 0x1000);
+    const std::size_t lit_at = up(boot_at + boot.size(), 16);
+    const std::size_t stubs_at = lit_at + (kMachine == 183 ? 16 : 0);
+    const std::size_t code_len = up(stubs_at + sites.size() * kStubLen, kAlign);
     const std::uint64_t state = v + code_len;
     std::vector<unsigned char>& t = out.tail;
     t.assign(code_len + 0x1000, 0xcc);
     std::memset(t.data() + code_len, 0, 0x1000);
+    const std::uint64_t mail = LX_IG_MAIL_MAGIC;
+    std::memcpy(t.data() + code_len + offsetof(lx_ig_mail, magic), &mail, 8);
     std::memcpy(t.data() + boot_at, boot.data(), boot.size());
-    const std::uint64_t entry = LX_IG_FIXED_BASE + LX_IG_ENTRY_OFF;
+#if defined(__aarch64__)
+    const std::uint64_t base = fixed_base();
+    const std::uint64_t entry = base + (loader ? LX_IG_ENTRY_LOADER_OFF : LX_IG_ENTRY_OFF);
+    std::memcpy(t.data() + boot_at + 8, &base, 8);   // the start-up code's own copy of it
+    std::memcpy(t.data() + lit_at, &entry, 8);
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        const std::size_t o = stubs_at + i * kStubLen;
+        if (!put_stub(t.data() + o, v + o, sites[i], image.data() + sites[i].off, state, v + boot_at, v + lit_at))
+            return false;
+        const std::int64_t d = static_cast<std::int64_t>(v + o) - static_cast<std::int64_t>(sites[i].addr);
+        if (d >= 0x7fffff0LL) return false;
+    }
+    for (std::size_t i = 0; i < sites.size(); ++i) put_jump(image, sites[i], v + stubs_at + i * kStubLen);
+#else
+    const std::uint64_t entry = fixed_base() + LX_IG_ENTRY_OFF;
     for (std::size_t i = 0; i < sites.size(); ++i) {
         const std::size_t o = stubs_at + i * kStubLen;
         std::uint64_t s = v + o;                       // the stub's address
@@ -302,11 +478,12 @@ struct Rewritten {
         image[sites[i].off] = 0xe9;
         put32(image, sites[i].off + 1, static_cast<std::int64_t>(s) - static_cast<std::int64_t>(sites[i].addr + 5));
     }
+#endif
     // the program headers, in the new segment
     for (Phdr& p : ph)
         if (p.type == kPhdr) { p.offset = f; p.vaddr = p.paddr = v; p.filesz = p.memsz = phsz; }
-    ph.push_back({kLoad, 5 /*R+X*/, f, v, v, code_len, code_len, 0x1000});
-    ph.push_back({kLoad, 6 /*R+W*/, f + code_len, state, state, 0x1000, 0x1000, 0x1000});
+    ph.push_back({kLoad, 5 /*R+X*/, f, v, v, code_len, code_len, kAlign});
+    ph.push_back({kLoad, 6 /*R+W*/, f + code_len, state, state, 0x1000, 0x1000, kAlign});
     std::memcpy(t.data(), ph.data(), ph.size() * sizeof(Phdr));
     eh.phoff = f;
     eh.phnum = static_cast<std::uint16_t>(ph.size());
@@ -326,6 +503,25 @@ public:
             wants_digest_ ^= wants && wants(nr) ? nr + 1 : 0;
             wants_digest_ *= 1099511628211ULL;
         }
+    }
+
+    // Where a copy starts, and its state word (0: it has none), both as
+    // the file has them.
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> entry_and_state(const std::string& copy) {
+        static std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>> known;
+        if (const auto it = known.find(copy); it != known.end()) return it->second;
+        std::pair<std::uint64_t, std::uint64_t> out{0, 0};
+        const int fd = ::open(copy.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return out;
+        detail::Ehdr eh{};
+        detail::Phdr last{};
+        if (::pread(fd, &eh, sizeof eh, 0) == static_cast<ssize_t>(sizeof eh) && eh.phnum != 0 &&
+            ::pread(fd, &last, sizeof last, static_cast<off_t>(eh.phoff + (eh.phnum - 1u) * sizeof last)) ==
+                static_cast<ssize_t>(sizeof last) &&
+            last.type == detail::kLoad && last.flags == 6 && last.memsz == 0x1000)
+            out = {eh.entry, last.vaddr};
+        ::close(fd);
+        return known[copy] = out;
     }
 
     // The rewritten copy of host file `path` (`st` is its stat): null when
@@ -394,28 +590,43 @@ public:
         if (checked_) return ok_;
         checked_ = true;
         if (const char* off = std::getenv("LINUXITY_NO_DSO_PATCH"); off && *off) return false;
-        if (const char* d = std::getenv("LINUXITY_DSO_CACHE"); d && *d) dir_ = d;
-        else if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x == '/') dir_ = std::string{x} + "/linuxity/dso";
-        else if (const char* h = std::getenv("HOME"); h && *h == '/') dir_ = std::string{h} + "/.cache/linuxity/dso";
-        else return false;
+        if (const char* d = std::getenv("LINUXITY_DSO_CACHE"); d && *d) return ok_ = keeps(d);
+        if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x == '/' && keeps(std::string{x} + "/linuxity/dso"))
+            return ok_ = true;
+        if (const char* h = std::getenv("HOME"); h && *h == '/' && keeps(std::string{h} + "/.cache/linuxity/dso"))
+            return ok_ = true;
+        // Android's adb shell has "/" for a home, which nobody can write
+        if (const char* l = std::getenv("LINUXITY_HOME"); l && *l == '/' && keeps(std::string{l} + "/cache/dso"))
+            return ok_ = true;
+        return false;
+    }
+
+private:
+    // Can copies be kept in `dir`? It is the one used if so.
+    [[nodiscard]] bool keeps(std::string dir) {
+        dir_ = std::move(dir);
         mkdirs(dir_);
-        // a noexec mount would fail every mapping of a copy
-        const std::string probe = dir_ + "/.probe-" + std::to_string(::getpid());
-        const int fd = ::open(probe.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0700);
-        if (fd < 0) return false;
-        bool good = ::ftruncate(fd, 4096) == 0;
+        // a noexec mount would fail every mapping of a copy. (The file
+        // stays: making and removing one cost every start two changes to
+        // the directory on disk.)
+        const std::string probe = dir_ + "/.exec-probe";
+        int fd = ::open(probe.c_str(), O_RDONLY | O_CLOEXEC);
+        bool good = fd >= 0;
+        if (!good) {
+            fd = ::open(probe.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0700);
+            if (fd < 0) return false;
+            good = ::ftruncate(fd, 4096) == 0;
+        }
         if (good) {
             void* m = ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
             good = m != MAP_FAILED;
             if (good) ::munmap(m, 4096);
         }
         ::close(fd);
-        ::unlink(probe.c_str());
         if (good) sweep();
-        return ok_ = good;
+        return good;
     }
 
-private:
     // A copy's own mtime says when it was last of use (to the day): a
     // library that was upgraded, or a linuxity that was, leaves copies
     // nobody will ask for again, and sweep() drops them after a month.
@@ -491,7 +702,7 @@ private:
         mix(st.st_dev); mix(st.st_ino); mix(static_cast<std::uint64_t>(st.st_size));
         mix(static_cast<std::uint64_t>(st.st_mtim.tv_sec)); mix(static_cast<std::uint64_t>(st.st_mtim.tv_nsec));
         mix(static_cast<std::uint64_t>(st.st_ctim.tv_sec)); mix(static_cast<std::uint64_t>(st.st_ctim.tv_nsec));
-        mix(LX_IG_STUB_ABI); mix(LX_IG_FIXED_BASE); mix(loader ? 1 : 0); mix(kStubLen);
+        mix(LX_IG_STUB_ABI); mix(fixed_base()); mix(loader ? 1 : 0); mix(kStubLen);
         return h;
     }
     static bool write_all(int fd, const unsigned char* p, std::size_t n, off_t at) {
@@ -522,7 +733,10 @@ private:
         ::close(in);
         if (got != image.size()) return false;
         Rewritten rw;
-        if (!rewrite(image, boot, loader, wants_, rw)) return true;   // not ours to rewrite: use it as it is
+        // musl's libc is its loader, whichever name it goes by
+        const std::string_view name = base_of(path);
+        const bool by_kernel = loader || name.starts_with("ld") || name.find("musl") != std::string_view::npos;
+        if (!rewrite(image, boot, loader, wants_, rw, by_kernel)) return true;   // not ours to rewrite: use it as it is
         if (rw.sites == 0) {
             const int fd = ::open((dir + ".none").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
             if (fd >= 0) ::close(fd);

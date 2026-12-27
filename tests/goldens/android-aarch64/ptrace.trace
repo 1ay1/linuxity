@@ -2,7 +2,7 @@
 # scenario: ptrace
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 ptrace = -ESRCH | PEEKDATA on an untraced task is ESRCH
 ptrace = -ESRCH | CONT on a missing pid is ESRCH
 ptrace = -EPERM | attaching to yourself is EPERM

@@ -7,6 +7,7 @@
 // The modifier masks below are the standard real-modifier bits every such
 // keymap gets (Shift Lock Control Mod1..Mod5).
 #include "compositor.hpp"
+#include "us_keys.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -137,7 +138,9 @@ protected:
             case WlSeat::Req::get_keyboard:
                 if (auto k = client().create<Keyboard>(a.new_id(0), version())) seat_->add_keyboard(k);
                 break;
-            case WlSeat::Req::get_touch: (void)client().create<Touch>(a.new_id(0), version()); break;
+            case WlSeat::Req::get_touch:
+                if (auto t = client().create<Touch>(a.new_id(0), version())) seat_->add_touch(t);
+                break;
             default: break;
         }
     }
@@ -254,7 +257,8 @@ Seat::~Seat() = default;
 void Seat::bind(Client& c, std::uint32_t version, ObjectId id) {
     auto s = c.create<SeatObj>(id, version, *this);
     if (!s) return;
-    s->send(WlSeat::Ev::capabilities, WlSeat::Capability::pointer | WlSeat::Capability::keyboard);
+    s->send(WlSeat::Ev::capabilities, WlSeat::Capability::pointer | WlSeat::Capability::keyboard |
+                                          (comp_->host().has_touch() ? +WlSeat::Capability::touch : 0u));
     s->send(WlSeat::Ev::name, "seat0");
 }
 
@@ -272,6 +276,15 @@ void Seat::each_keyboard(Client& c, F&& f) {
         if (auto k = w.lock(); k && &k->client() == &c) f(*k);
 }
 
+template <class F>
+void Seat::each_touch(Client& c, F&& f) {
+    std::erase_if(touches_, [](const auto& w) { auto t = w.lock(); return !t || !t->alive(); });
+    for (auto& w : touches_)
+        if (auto t = w.lock(); t && &t->client() == &c) f(*t);
+}
+
+void Seat::add_touch(const std::shared_ptr<Touch>& t) { touches_.push_back(t); }
+
 void Seat::add_pointer(const std::shared_ptr<Pointer>& p) {
     pointers_.push_back(p);
     // already over one of its surfaces: it needs an enter of its own
@@ -288,12 +301,19 @@ wire::Fd Seat::keymap_fd(std::size_t& size) {
         std::string sym = "pc+" + kbinfo_.layout;
         if (!kbinfo_.variant.empty()) sym += "(" + kbinfo_.variant + ")";
         sym += "+inet(evdev)";
+        // the characters the layout has no key for (see type()), on F13 to F24
+        std::string spare;
+        for (std::size_t k = 0; k < spare_.size(); ++k) {
+            char line[64];
+            std::snprintf(line, sizeof line, " key <FK%zu> { [ U%04X ] };", 13 + k, static_cast<unsigned>(spare_[k]));
+            spare += line;
+        }
         keymap_text_ =
             "xkb_keymap {\n"
             "  xkb_keycodes { include \"evdev+aliases(qwerty)\" };\n"
             "  xkb_types    { include \"complete\" };\n"
             "  xkb_compat   { include \"complete\" };\n"
-            "  xkb_symbols  { include \"" + sym + "\" };\n"
+            "  xkb_symbols  { include \"" + sym + "\"" + spare + " };\n"
             "  xkb_geometry { include \"pc(pc105)\" };\n"
             "};\n";
     }
@@ -322,6 +342,10 @@ void Seat::add_keyboard(const std::shared_ptr<Keyboard>& k) {
 
 void Seat::keyboard_changed() {
     keymap_text_.clear();
+    send_keymap();
+}
+
+void Seat::send_keymap() {
     std::erase_if(keyboards_, [](const auto& w) { auto k = w.lock(); return !k || !k->alive(); });
     for (auto& w : keyboards_) {
         auto k = w.lock();
@@ -438,6 +462,73 @@ void Seat::pointer_scroll(ShellSurface&, const ScrollEvent& e, std::uint32_t t) 
         }
         p.send(WlPointer::Ev::frame);
     });
+}
+
+// -- touch --------------------------------------------------------------------------
+
+bool Seat::takes_touch(Client& c) {
+    bool any = false;
+    each_touch(c, [&](Touch&) { any = true; });
+    return any;
+}
+
+void Seat::touch_down(ShellSurface& win, std::int32_t id, double vx, double vy, std::uint32_t t) {
+    if (!popups_.empty() && !in_popup_chain(&win)) dismiss_popups();
+    double lx = 0, ly = 0;
+    Surface* hit = win.pick(vx, vy, lx, ly);
+    if (!hit) return;
+    std::erase_if(fingers_, [id](const Finger& f) { return f.id == id; });
+    fingers_.push_back({id, hit->self(), win.self()});
+    const std::uint32_t serial = comp_->server().next_serial();
+    press_serial_ = serial;
+    each_touch(hit->client(), [&](Touch& c) {
+        c.send(WlTouch::Ev::down, serial, t, wire::Object{hit->id()}, id, wire::Fixed::from(lx), wire::Fixed::from(ly));
+    });
+    touched_.push_back(&hit->client());
+}
+
+void Seat::touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t) {
+    const auto f = std::ranges::find(fingers_, id, &Finger::id);
+    if (f == fingers_.end()) return;
+    auto s = f->on.lock();
+    auto w = f->win.lock();
+    if (!s || !s->alive() || !w || !w->alive()) return;
+    const auto o = w->origin_of(s.get());
+    if (!o) return;
+    each_touch(s->client(), [&](Touch& c) {
+        c.send(WlTouch::Ev::motion, t, id, wire::Fixed::from(vx - o->x), wire::Fixed::from(vy - o->y));
+    });
+    touched_.push_back(&s->client());
+}
+
+void Seat::touch_up(std::int32_t id, std::uint32_t t) {
+    const auto f = std::ranges::find(fingers_, id, &Finger::id);
+    if (f == fingers_.end()) return;
+    auto s = f->on.lock();
+    fingers_.erase(f);
+    if (!s || !s->alive()) return;
+    const std::uint32_t serial = comp_->server().next_serial();
+    each_touch(s->client(), [&](Touch& c) { c.send(WlTouch::Ev::up, serial, t, id); });
+    touched_.push_back(&s->client());
+}
+
+// (called in the same turn of the loop as what it ends, so the clients in
+// touched_ are still there)
+void Seat::touch_frame() {
+    auto to = std::exchange(touched_, {});
+    std::ranges::sort(to);
+    to.erase(std::unique(to.begin(), to.end()), to.end());
+    for (Client* c : to) each_touch(*c, [](Touch& t) { t.send(WlTouch::Ev::frame); });
+}
+
+void Seat::touch_cancel() {
+    std::vector<Client*> to;
+    for (const Finger& f : std::exchange(fingers_, {}))
+        if (auto s = f.on.lock(); s && s->alive()) to.push_back(&s->client());
+    touched_.clear();
+    std::ranges::sort(to);
+    to.erase(std::unique(to.begin(), to.end()), to.end());
+    for (Client* c : to) each_touch(*c, [](Touch& t) { t.send(WlTouch::Ev::cancel); });
 }
 
 // -- cursor -------------------------------------------------------------------------
@@ -589,6 +680,55 @@ void Seat::modifiers(Modifiers m) {
     send_modifiers();
 }
 
+namespace {
+// UTF-8 to code points; what isn't UTF-8 is skipped
+[[nodiscard]] std::vector<char32_t> code_points(std::string_view s) {
+    std::vector<char32_t> out;
+    for (std::size_t k = 0; k < s.size();) {
+        const auto b = static_cast<unsigned char>(s[k]);
+        const std::size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 0;
+        if (!n || k + n > s.size()) { ++k; continue; }
+        char32_t c = n == 1 ? b : b & (0x7fu >> n);
+        for (std::size_t j = 1; j < n; ++j) c = (c << 6) | (static_cast<unsigned char>(s[k + j]) & 0x3fu);
+        out.push_back(c);
+        k += n;
+    }
+    return out;
+}
+constexpr std::uint32_t KEY_F13 = 183;
+constexpr std::size_t kSpareKeys = 12;   // F13 to F24, which no phone or laptop has
+}  // namespace
+
+void Seat::type(std::string_view utf8) {
+    const Modifiers held = mods_;
+    for (const char32_t c : code_points(utf8)) {
+        const std::uint32_t t = comp_->server().now_ms();
+        std::uint32_t code = 0;
+        Modifiers want{.caps_lock = false, .num_lock = held.num_lock};
+        if (const auto k = us_key(c)) {
+            code = k->code;
+            want.shift = k->shift;
+        } else {
+            auto at = std::ranges::find(spare_, c);
+            if (at == spare_.end()) {
+                if (spare_.size() < kSpareKeys) {
+                    spare_.push_back(c);
+                    at = std::prev(spare_.end());
+                } else {
+                    at = spare_.begin() + static_cast<std::ptrdiff_t>(next_spare_++ % kSpareKeys);
+                    *at = c;
+                }
+                keyboard_changed();
+            }
+            code = KEY_F13 + static_cast<std::uint32_t>(at - spare_.begin());
+        }
+        modifiers(want);
+        key(code, true, t);
+        key(code, false, t);
+    }
+    modifiers(held);
+}
+
 void Seat::release_all() {
     // We lost the platform's focus: releases won't reach us. Let the
     // focused client know nothing is held, so it stops repeating.
@@ -714,6 +854,7 @@ void Seat::unmapped(Surface* s) {
 }
 
 void Seat::forget(Surface* s) {
+    std::erase_if(fingers_, [s](const Finger& f) { auto on = f.on.lock(); return !on || on.get() == s; });
     if (ptr_focus_.lock().get() == s) { ptr_focus_.reset(); buttons_down_ = 0; }
     if (kb_focus_.lock().get() == s) kb_focus_.reset();
     if (cursor_surface_.lock().get() == s) cursor_surface_.reset();

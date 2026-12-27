@@ -309,6 +309,36 @@ fallback (also auto-selected when the host lacks `CONFIG_SECCOMP_FILTER`).
 > needless stop. When in doubt, include it — except the six bootstrap-fragile
 > ones above.
 
+### 7a. io_uring
+
+A ring's work never passes through a system call a tracer could rewrite: the
+kernel reads entries from memory it shares with the program. Refusing io_uring
+was the answer for a long time. Now (`runtime/linux/uring.inc`) the rings are
+the host's own, and only `io_uring_enter` *with something to submit* stops (the
+filter looks at `to_submit`; a wait for completions runs free). At that stop
+linuxity, which holds the ring too (a descriptor taken with `pidfd_getfd`, the
+submission side mapped), looks through what is about to go in:
+
+- what names only descriptors (read, write, accept, recv, poll, timeout...) is
+  left as it is, for the kernel;
+- what stands for a call the dispatcher serves (openat, statx, renameat,
+  unlinkat, a bind to a unix path...) is **made by the task as that call**, from
+  the same instruction: registers changed at the stop, the usual dispatch, and
+  then the entry rewritten into a no-op that completes with exactly the call's
+  result (`IORING_NOP_INJECT_RESULT`). The task is put back on its
+  `io_uring_enter`, which submits the no-op with the rest. Entries queued ahead
+  of such a one are submitted first, by an `io_uring_enter` of their own, so
+  everything starts in the order it was queued;
+- a close is the kernel's, with the descriptor's notes dropped as it goes in;
+  a connect to a unix path is the kernel's too, its address replaced by the one
+  the dispatcher would give the call.
+
+`IORING_SETUP_SQPOLL` would have a kernel thread take entries with no stop at
+all, so such a ring is made without one and reads as a ring whose thread is
+asleep: its owner's wake-up call is the submission. The whole of it costs a
+program that uses no ring nothing, and one that does a stop per submitting
+`io_uring_enter`.
+
 ---
 
 ## 8. The filesystem namespace

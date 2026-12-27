@@ -521,7 +521,7 @@ void Surface::apply(SurfaceState& st) {
         if (*st.viewport != viewport_) ++generation_;
         viewport_ = std::move(*st.viewport);
     }
-    for (auto& f : st.frames) comp_->queue_frame(std::move(f));
+    for (auto& f : st.frames) comp_->queue_frame(std::move(f), *this);
     // the surface size: the viewport's destination, else its crop, else
     // the buffer at its scale
     if (!content_) size_ = {};

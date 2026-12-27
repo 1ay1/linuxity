@@ -4,11 +4,15 @@
 // $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY. Which compositor that is depends on the
 // host, and that decision lives here and nowhere else:
 //
-//   1. the host already runs one (a Linux desktop: $WAYLAND_DISPLAY) --
+//   1. an app that runs linuxity shows the windows itself, and names its
+//      socket in $LINUXITY_DISPLAY_SOCKET (the Android app: the compositor
+//      is in its process, where the windows are). It may come and go; the
+//      name stays;
+//   2. the host already runs one (a Linux desktop: $WAYLAND_DISPLAY) --
 //      the guest joins it, like any native app;
-//   2. otherwise linuxity-display, our own compositor, which shows guest
+//   3. otherwise linuxity-display, our own compositor, which shows guest
 //      windows as native host windows (macOS today; the same binary with a
-//      different host backend on Android and Windows). It is started on
+//      different host backend on Windows). It is started on
 //      demand, once per user, and stays: several environments share it --
 //      the way a desktop session has one compositor -- and a shell that
 //      outlived an idle exit would have no compositor to come back to.
@@ -118,7 +122,7 @@ namespace detail {
     }
     if (!socket_live(path)) return std::nullopt;
     const auto slash = path.rfind('/');
-    return Attachment{path.substr(0, slash), path.substr(slash + 1), "host"};
+    return Attachment{path.substr(0, slash), path.substr(slash + 1), "host", {}};
 }
 
 // The user's private root for display and runtime state (0700: no other
@@ -257,6 +261,11 @@ namespace detail {
         why = host::tmp_path("linuxity-display-" + std::to_string(::getuid())) + " is not ours";
         return std::nullopt;
     }
+    if (const char* s = std::getenv("LINUXITY_DISPLAY_SOCKET"); s && *s == '/') {
+        const std::string path = s;
+        const auto slash = path.rfind('/');
+        return Attachment{path.substr(0, slash), path.substr(slash + 1), "linuxity-display", root};
+    }
     if (auto h = detail::host_compositor()) {
         h->runtime_root = root;
         return h;
@@ -293,8 +302,10 @@ inline void apply_hints(const Attachment& a, std::vector<std::string>& env);
 // unresolvable, and realpath($XDG_RUNTIME_DIR) would fail). wayland-0 there
 // is a hard link to the compositor's socket (relinked by a compositor that
 // restarts). Where a link can't be made (the host compositor's socket on
-// another filesystem), the socket's directory is mounted at kGuestDisplay
-// and WAYLAND_DISPLAY names it by absolute path, which libwayland accepts.
+// another filesystem) or would go stale (the compositor of an app that
+// embeds us, which has no relinking), the socket's directory is mounted at
+// kGuestDisplay and WAYLAND_DISPLAY names it by absolute path, which
+// libwayland accepts.
 inline void setup(Options& o, std::vector<std::string>& env, std::uint32_t guest_uid, std::string& why) {
     auto bind = [&o](const std::string& host, const std::string& guest) {
         o.binds.emplace_back(host, guest);
@@ -337,7 +348,7 @@ inline void setup(Options& o, std::vector<std::string>& env, std::uint32_t guest
     if (!a) return;
     const std::string socket = a->host_dir + "/" + a->socket_name;
     bool linked = false;
-    if (!user_dir.empty()) {
+    if (!user_dir.empty() && !std::getenv("LINUXITY_DISPLAY_SOCKET")) {
         const std::string link = user_dir + "/" + a->socket_name;
         (void)::unlink(link.c_str());
         linked = ::link(socket.c_str(), link.c_str()) == 0;
@@ -348,6 +359,7 @@ inline void setup(Options& o, std::vector<std::string>& env, std::uint32_t guest
         bind(a->host_dir, kGuestDisplay);
         set("WAYLAND_DISPLAY", std::string{kGuestDisplay} + "/" + a->socket_name);
     }
+    o.own_display = a->source == "linuxity-display";
     apply_hints(*a, env);
 }
 
@@ -376,10 +388,12 @@ inline void apply_hints(const Attachment& a, std::vector<std::string>& env) {
     for (const auto& kv : env)
         if (kv.starts_with("LIBGL_ALWAYS_SOFTWARE=") || kv.starts_with("GALLIUM_DRIVER=")) chosen = true;
     if (!chosen) env.push_back("LIBGL_ALWAYS_SOFTWARE=1");
+#if defined(__APPLE__)
     // llvmpipe rasterizes on one thread per core. With 4+ threads GTK4
     // apps crash at renderer start-up on the macOS backend (a multi-vCPU
     // race still being chased; 1-2 threads never do), so cap it until then.
     set("LP_NUM_THREADS", "2");
+#endif
 }
 
 #else

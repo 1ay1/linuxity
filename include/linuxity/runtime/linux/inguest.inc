@@ -13,8 +13,11 @@ public:
         const auto code = inguest::blob();
         if (!ig_own_.open(host::tmp_base(), code.data(), code.size())) return;
         ig_table_ = &ig_own_;
+        ig_own_.set_fork_ok(!sys.processes_limited());
+        if (!host_pids_) ig_own_.set_pid_top(static_cast<std::uint32_t>(next_gpid_ - 1));
         ig_own_.set_tty_requests(static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets)),
-                                 static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets2)));
+                                 static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets2)),
+                                 static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tiocgwinsz)));
         auto& fs = k.files();
         fs.set_on_clean_dir([this](std::string_view d, bool in_upper) { if (ig_live_) ig_own_.add_dir(d, in_upper); });
         fs.set_on_fd_change([this](std::int32_t pid, int fd, bool held) { ig_fd_held(pid, fd, held); });
@@ -36,26 +39,56 @@ public:
         }
         const bool off = sys.landlock_active() || sys.fanotify_active() || fs.meta().any_flags() || fs.has_private_mounts() ||
                          fs.any_chroot() || ig_own_.exc_crowded();
-        if (off != ig_off_) {
-            ig_off_ = off;
-            ig_own_.set_enabled(!off);
-            ig_live_ = !off;
+        const bool resumed = !off && ig_off_;
+        if (off && !ig_off_) {
+            ig_off_ = true;
+            ig_own_.set_enabled(false);
+            ig_live_ = false;
         }
         if (off) { ig_meta_log_.clear(); ig_wo_log_.clear(); return; }
-        if (fs.layout_version() != ig_layout_seen_ ||
+        // (nothing was kept up while it was off: a file removed under a
+        // fanotify watch was there again once the watch was gone)
+        if (resumed || fs.layout_version() != ig_layout_seen_ ||
             fs.links().version() != ig_links_seen_ ||
-            sys.sock_placeholder_count() != ig_socks_seen_) {
+            sys.sock_placeholder_count() != ig_socks_seen_ || ig_own_.own_stale()) {
             ig_rebuild(k, sys);
             return;
         }
-        for (const auto& p : ig_meta_log_) ig_own_.add_leaf(p);
-        for (const auto& p : ig_wo_log_) ig_own_.add_whiteout(p);
-        if (!ig_wo_log_.empty() || fs.dirs_version() != ig_dirs_seen_) {
+        for (const auto& p : ig_meta_log_) ig_note_record(fs, p);
+        for (const auto& p : ig_wo_log_) {
+            if (fs.is_whiteout(p)) ig_own_.add_whiteout(p);
+            else ig_own_.drop_whiteout(p);
+        }
+        // (a chmod or chown of a directory changes who may walk it)
+        if (!ig_wo_log_.empty() || !ig_meta_log_.empty() || fs.dirs_version() != ig_dirs_seen_) {
             ig_own_.bump_dirs();
             ig_dirs_seen_ = fs.dirs_version();
         }
         ig_meta_log_.clear();
         ig_wo_log_.clear();
+    }
+
+    // Put on record what the blob made and removed (lx_ig_name): a new file's
+    // owner, and that a removed one's record is gone.
+    template <class K>
+    void ig_take_names(K& k) {
+        if (!ig_table_ || !ig_own_.names_waiting()) return;
+        auto& fs = k.files();
+        const kernel::MetaStore::Batch batch{fs.meta()};
+        ig_own_.take_names([&](const std::string& p, bool made, std::uint32_t uid, std::uint32_t gid, bool sure) {
+            if (!sure) {   // killed over it: is it there?
+                const auto pc = fs.classify(p, /*for_write=*/false, /*follow=*/false);
+                struct ::stat st{};
+                if ((!pc.host_path.empty() && ::lstat(pc.host_path.c_str(), &st) == 0) != made) return;
+            }
+            const std::size_t logged = ig_meta_log_.size();
+            fs.meta().forget(p);
+            if (made && (uid || gid)) fs.meta().set_owner(p, uid, gid);
+            if (!ig_live_) return;
+            ig_note_record(fs, p);
+            // (in the table now; and it changes nobody's way to anywhere)
+            if (ig_meta_log_.size() > logged) ig_meta_log_.resize(logged);
+        });
     }
 
     // Before the dispatcher looks at a trapped call: apply the fd changes
@@ -67,6 +100,8 @@ public:
     template <class K>
     void ig_before_dispatch(K& k) {
         if (!ig_table_) return;
+        ig_take_names(k);
+        if (ig_mailed_n_) ig_mail_read(host_tgid_of(cur_));
         const std::uint32_t sum = ig_own_.evsum();
         if (sum == ig_evsum_seen_) return;
         ig_evsum_seen_ = sum;
@@ -95,19 +130,24 @@ public:
         if (!ig_table_) return false;
         ig_sync(k, sys);
         const abi::Sysno sc = abi::decode(kTraceeArch, ar.nr);
-#if defined(__x86_64__)
         tasks_[cur_].loader_open = false;
         // a rewritten library's start-up code has mapped a region
         if (sc == abi::Sysno::ioctl && static_cast<std::uint32_t>(ar.arg[1]) == LX_IG_ATTACH_CMD &&
             static_cast<std::int32_t>(ar.arg[0]) == -1)
             return ig_attach(k, sys, ar.arg[2]);
-#endif
+        // the blob's wait returned a process the shared map had no room for
+        if (sc == abi::Sysno::ioctl && static_cast<std::uint32_t>(ar.arg[1]) == LX_IG_PID_CMD &&
+            static_cast<std::int32_t>(ar.arg[0]) == -1) {
+            (void)resume(gpid_of(static_cast<::pid_t>(static_cast<std::int32_t>(ar.arg[2]))));
+            return true;
+        }
         if (!inguest::handled(sc)) return false;
+        // (a call made in place of an io_uring_enter: the site is that call's)
+        if (!tasks_[cur_].uring.empty()) return false;
         const ::pid_t tg = host_tgid_of(cur_);
         auto it = ig_regions_.find(tg);
         if (it == ig_regions_.end()) ig_note_cwd_of(k, tg);
         else ig_note_privileged(it->second, sys.caller_privileged());
-#if defined(__x86_64__)
         // An open the blob left to us, from a rewritten loader: what it
         // opens it maps, so it gets the rewritten copy (see redirect()).
         if (it != ig_regions_.end() && it->second.self && it->second.base &&
@@ -120,7 +160,6 @@ public:
                 tasks_[cur_].loader_open = true;
             }
         }
-#endif
         return ig_try_patch(ar, pc, k, sys);
     }
 
@@ -138,6 +177,7 @@ public:
         // makes, the blob's included (see ig_barred).
         if ((sc == S2::seccomp && ar.arg[0] <= 1) || (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/))
             if (ig_filtered_.insert(tg).second) ig_bar_changed(tg);
+        if (sc == S2::unshare || sc == S2::setns) ig_note_ns();
         if (ig_regions_.empty()) return;
         if (sc == S2::prlimit64 && ar.arg[2] != 0) {   // (its pid is the host's by now)
             const auto who = static_cast<::pid_t>(static_cast<std::int32_t>(ar.arg[0]));
@@ -149,7 +189,12 @@ public:
         // is mapped: a chdir in between left the blob in the old directory.
         if (sc == S2::chdir || sc == S2::fchdir || sc == S2::chroot) ig_note_cwd_of(k, tg);
         if (!it->second.base) return;
+        // (an exec's page goes with its image, or stays as it is)
+        if (sc == S2::execve || sc == S2::execveat) return;
         ig_note_ident(it->second, sc, sys);
+        // (PR_SET_MM may name another file as the program)
+        if (sc == S2::chroot || (sc == S2::prctl && ar.arg[0] == 35 /*PR_SET_MM*/))
+            (void)ig_put(cur_, ig_proc_field(it->second.base, offsetof(lx_ig_proc, exe_len)), std::uint32_t{0});
         if (!it->second.held_ok) ig_seed_held(k, it->second, tg);
         if (sc == S2::dup2 || sc == S2::dup3) { ig_mark_bound(it->second, static_cast<int>(ar.arg[1])); ig_clear_fd(it->second, static_cast<int>(ar.arg[1])); }
         else if (sc == S2::getdents64 || sc == S2::lseek) ig_note_stream(k, it->second, static_cast<int>(ar.arg[0]));
@@ -191,11 +236,15 @@ public:
             ig_take_union(k, tg, base, static_cast<int>(ar.arg[0]));
             return;
         }
-        for (std::uint32_t i = 0; i < LX_IG_UNIONS; ++i) {
-            std::int32_t fd1 = 0;
-            if (ig_get(cur_, base + LX_IG_UNION_OFF + i * sizeof(lx_ig_union) + offsetof(lx_ig_union, fd), fd1) && fd1 > 0)
-                ig_take_union(k, tg, base, fd1 - 1);
-        }
+        std::array<std::int32_t, LX_IG_UNIONS> fds{};
+        std::array<::iovec, LX_IG_UNIONS> at{};
+        for (std::uint32_t i = 0; i < LX_IG_UNIONS; ++i)
+            at[i] = {reinterpret_cast<void*>(base + LX_IG_UNION_OFF + i * sizeof(lx_ig_union) + offsetof(lx_ig_union, fd)),
+                     sizeof fds[i]};
+        ::iovec l{fds.data(), sizeof fds};
+        if (::process_vm_readv(cur_, &l, 1, at.data(), at.size(), 0) != static_cast<::ssize_t>(sizeof fds)) return;
+        for (const std::int32_t fd1 : fds)
+            if (fd1 > 0) ig_take_union(k, tg, base, fd1 - 1);
     }
 
     // A trapped open or dup just made fd `fd` for guest path `gp`: write what
@@ -228,9 +277,7 @@ public:
     // A SIGSEGV/SIGBUS in the blob's guarded copy: resume at its fault
     // return (which makes the call fall back) instead of delivering it.
     [[nodiscard]] bool ig_fixup_fault(::pid_t w) {
-#if defined(__x86_64__)
         if (ig_dso_state_ == 1 && ig_fixup_probe(w)) return true;
-#endif
         if (ig_regions_.empty()) return false;
         Regs r{};
         if (!Regs::fetch(w, r)) return false;
@@ -247,9 +294,11 @@ public:
     // exec replaced the image: its region and patches are gone. A vfork
     // parent that shared its memory owns it alone again.
     void ig_forget(::pid_t tg) {
+        ig_no_wait_.erase(tg);
         auto it = ig_regions_.find(tg);
         if (it == ig_regions_.end()) return;
         const inguest::Region gone = std::move(it->second);
+        if (gone.mail) --ig_mailed_n_;
         ig_regions_.erase(it);
         std::erase(ig_slot_tgs_[ig_slot(tg)], tg);
         if (gone.shared && gone.parent_tg) ig_unshare(gone.parent_tg);
@@ -265,7 +314,8 @@ public:
     // CLONE_VM) child shares the parent's memory instead, so the map is the
     // parent's and neither may change fds in the guest until the child
     // execs or exits.
-    void ig_inherit(::pid_t parent_tg, ::pid_t child_tg) {
+    void ig_inherit(::pid_t parent_tg, ::pid_t child_tg, bool new_ns = false) {
+        if (new_ns) ig_note_ns();
         // a seccomp filter is the child's too (and stays through exec)
         if (child_tg != parent_tg && ig_filtered_.count(parent_tg)) ig_filtered_.insert(child_tg);
         auto it = ig_regions_.find(parent_tg);
@@ -285,30 +335,43 @@ public:
                 // no one changes fds in the guest now; the parent's map stays
                 ig_set_owner(child_tg, it->second.base, 0);
             } else {
-                // the child's own copy of the proc page names the child
-                ig_set_owner(child_tg, it->second.base, child_tg);
+                // The child's own copy of the process page is about the child,
+                // all of it told in one go.
+                const std::int32_t owner = child_tg;
                 // (a tracer of the parent's is not the child's)
-                (void)ig_put(child_tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, disabled)),
-                             std::uint32_t{ig_barred(child_tg) ? 1u : 0u});
-                // ...and not yet who it is: its first trapped call says
-                (void)ig_put(child_tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, ids_ok)), std::uint32_t{0});
-                ig_region(child_tg).ident = {};
+                const std::uint32_t disabled = ig_barred(child_tg) ? 1u : 0u;
+                // It is who its parent was, by a pid of its own. With pid
+                // namespaces about, its first trapped call says instead.
+                auto who = it->second.ident;
+                if (who[0] && !ig_ns_used_ && static_cast<std::int32_t>(who[1]) == gpid_of(parent_tg))
+                    who[1] = static_cast<std::uint32_t>(gpid_of(child_tg));
+                else
+                    who = {};
                 // nor which fd numbers the supervisor holds anything for:
                 // its table is made (from its parent's) at its first call
-                (void)ig_put(child_tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, held_ok)), std::uint32_t{0});
-                ig_region(child_tg).held_ok = false;
+                const std::uint32_t held_ok = 0;
                 // the child's ring is a copy of the parent's: anything the
                 // parent logged but we hadn't applied was applied to the
                 // parent's table, which the child's table copies at its
                 // first call (set_current_pid); start the child's ring empty
-                ig_reset_ring(child_tg, it->second.base);
+                const std::uint32_t ev_rd = ig_child_ring_;
+                const std::uint64_t pb = ig_proc_field(it->second.base, 0);
+                const auto src = [](const auto& v) { return ::iovec{const_cast<void*>(static_cast<const void*>(&v)), sizeof v}; };
+                const auto dst = [pb](std::size_t off, std::size_t n) { return ::iovec{reinterpret_cast<void*>(pb + off), n}; };
+                const ::iovec from[] = {src(owner), src(disabled), src(who), src(held_ok), src(ev_rd)};
+                const ::iovec to[] = {dst(offsetof(lx_ig_proc, owner), sizeof owner), dst(offsetof(lx_ig_proc, disabled), sizeof disabled),
+                                      dst(offsetof(lx_ig_proc, ids_ok), sizeof who), dst(offsetof(lx_ig_proc, held_ok), sizeof held_ok),
+                                      dst(offsetof(lx_ig_proc, ev_rd), sizeof ev_rd)};
+                const bool told = ::process_vm_writev(child_tg, from, std::size(from), to, std::size(to), 0) ==
+                                  static_cast<::ssize_t>(sizeof owner + sizeof disabled + sizeof who + sizeof held_ok + sizeof ev_rd);
+                ig_region(child_tg).ident = told ? who : decltype(who){};
+                ig_region(child_tg).held_ok = false;
             }
         }
         // a child starts in its parent's directory
         if (ig_table_) ig_table_->copy_cwd(parent_tg, child_tg);
     }
 
-#if defined(__x86_64__)
     // -- libraries rewritten ahead of time (dso_patch.hpp) --------------------
 
     // The rewritten copy to map in place of host file `host`, or null: it
@@ -421,12 +484,12 @@ private:
     }
 
     // The start-up code's one read of memory that may not be readable (see
-    // entry_x86_64.S): make it read a zero.
+    // src/inguest/entry_*.S): make it read a zero.
     [[nodiscard]] bool ig_fixup_probe(::pid_t w) {
         siginfo_t si{};
         if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return false;
         if (reinterpret_cast<std::uint64_t>(si.si_addr) !=
-            LX_IG_FIXED_BASE + LX_IG_PROC_OFF + offsetof(lx_ig_proc, ready))
+            dso::fixed_base() + LX_IG_PROC_OFF + offsetof(lx_ig_proc, ready))
             return false;
         Regs r{};
         if (!Regs::fetch(w, r)) return false;
@@ -435,8 +498,13 @@ private:
         unsigned char have[16]{};
         if (L.boot_probe + sizeof have > b.size() || !ig_peek(w, r.pc(), have, sizeof have)) return false;
         if (std::memcmp(have, b.data() + L.boot_probe, sizeof have) != 0) return false;
+#if defined(__x86_64__)
         r.r.r11 = 0;
         r.set_pc(r.pc() + 3);   // mov (%r11),%r11
+#else
+        r.r.regs[9] = 0;
+        r.set_pc(r.pc() + 4);   // ldar x9, [x9]
+#endif
         return r.store(w);
     }
 
@@ -446,7 +514,7 @@ private:
     template <class K, class S>
     bool ig_attach(K& k, S& sys, std::uint64_t base) {
         const auto answer = [&](int e) { (void)resume(-static_cast<std::int64_t>(e)); return true; };
-        if (base != LX_IG_FIXED_BASE || !ig_table_ || !ig_table_->has_code() || !seccomp_ || !inguest::layout().ok)
+        if (base != dso::fixed_base() || !ig_table_ || !ig_table_->has_code() || !seccomp_ || !inguest::layout().ok)
             return answer(EBADF);
         struct { std::uint64_t key[2]; char path[sizeof(lx_ig_proc{}.boot_table)]; } boot{};
         const std::string& tpath = ig_table_->path();
@@ -467,10 +535,76 @@ private:
         if (ig_debug()) std::fprintf(stderr, "[fp] %d mapped its own region\n", cur_);
         return answer(0);
     }
-public:
-#endif
 
+public:
+    // w forked by itself, and is stopped at it: catch up with its fds.
+    template <class K>
+    void ig_forked(::pid_t w, K& k) {
+        const ::pid_t keep = std::exchange(cur_, w);
+        ig_before_dispatch(k);
+        cur_ = keep;
+    }
+    // w has just exec'd (and is stopped at it), its loader our copy: leave
+    // it what its process page is to hold, so that its start-up code needn't
+    // stop to ask (struct lx_ig_mail). Where that can't be, it asks.
+    template <class K, class S>
+    void ig_mail(::pid_t w, K& k, S& sys) {
+        const auto how = ig_exec_copy_.find(w);
+        if (how == ig_exec_copy_.end()) return;
+        const std::string copy = std::move(how->second);
+        ig_exec_copy_.erase(how);
+        const std::string& tpath = ig_table_ ? ig_table_->path() : copy;
+        lx_ig_proc* const page = reinterpret_cast<lx_ig_proc*>(ig_mail_.proc);
+        if (!ig_table_ || !ig_table_->has_code() || !seccomp_ || !inguest::layout().ok || ig_off_ ||
+            tpath.size() >= sizeof page->boot_table || host_tgid_of(w) != w || ig_barred(w))
+            return;
+        const auto [entry, state] = dso::Cache::entry_and_state(copy);
+        Regs r{};
+        if (!state || !Regs::fetch(w, r)) return;
+        const std::uint64_t at = (image_pc_ ? image_pc_ : r.pc()) - entry + state;
+        struct { std::uint32_t state, pad; std::uint64_t magic; } there{};
+        if (!ig_get(w, at, there) || there.state != 0 || there.magic != LX_IG_MAIL_MAGIC) return;
+        const ::pid_t keep = std::exchange(cur_, w);
+        ig_sync(k, sys);
+        const std::uint64_t base = dso::fixed_base();
+        std::memset(&ig_mail_, 0, sizeof ig_mail_);
+        ig_mail_.magic = LX_IG_MAIL_MAGIC;
+        ig_mail_.base = base;
+        ig_mailing_ = true;
+        ig_mail_full_ = false;
+        ig_note_cwd_of(k, w);
+        page->boot_key[0] = inguest::key().k[0];
+        page->boot_key[1] = inguest::key().k[1];
+        std::memcpy(page->boot_table, tpath.data(), tpath.size());
+        inguest::Region& reg = ig_region(w);
+        ig_adopt(reg, w, base, k, sys);
+        reg.self = true;
+        ig_note_ident(reg, abi::Sysno::ioctl, sys);
+        ig_mailing_ = false;
+        ::iovec l{&ig_mail_, offsetof(lx_ig_mail, fds) + ig_mail_.n_fds * sizeof(lx_ig_fd)};
+        ::iovec to{reinterpret_cast<void*>(at), l.iov_len};
+        if (ig_mail_full_ || ::process_vm_writev(w, &l, 1, &to, 1, 0) != static_cast<ssize_t>(l.iov_len)) {
+            ig_forget(w);
+        } else {
+            reg.mail = at;
+            ++ig_mailed_n_;
+        }
+        cur_ = keep;
+    }
 private:
+    // tg's first stop since: its start-up code has taken what was left, or
+    // hasn't run yet, and will ask when it does (much can change till then).
+    void ig_mail_read(::pid_t tg) {
+        const auto it = ig_regions_.find(tg);
+        if (it == ig_regions_.end() || !it->second.mail) return;
+        const std::uint64_t at = std::exchange(it->second.mail, 0);
+        --ig_mailed_n_;
+        std::uint32_t state = 0;
+        if (ig_get(tg, at, state) && state == 1) return;
+        (void)ig_put(tg, at + offsetof(lx_ig_mail, base), std::uint64_t{0});
+        ig_forget(tg);
+    }
+
     static constexpr std::uint32_t kIgThreshold = 3;
 public:
     // Processes that make every call the plain way, with the blob out of it:
@@ -497,8 +631,48 @@ public:
         (void)ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, disabled)),
                      std::uint32_t{ig_barred(tg) ? 1u : 0u});
     }
-    void ig_tracing_changed(::pid_t tg) { ig_bar_changed(tg); }
+    void ig_tracing_changed(::pid_t tg) {
+        ig_bar_changed(tg);
+        for (const auto& [tid, tr] : gtr_) ig_bar_wait(tr.tracer);
+    }
+    // tg's wait4 is ours from now on (see lx_ig_proc.no_wait)
+    void ig_bar_wait(::pid_t tg) {
+        if (!ig_no_wait_.insert(tg).second) return;
+        if (const auto it = ig_regions_.find(tg); it != ig_regions_.end() && it->second.base)
+            (void)ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, no_wait)), std::uint32_t{1});
+    }
+    // A SIGCHLD for w, whose waits are ours now: one the blob has it in (or is
+    // about to make) was from before that, and would sleep through what a
+    // tracer is told. Send it round by the trap.
+    void ig_wait_to_trap(::pid_t w) {
+        const ::pid_t tg = host_tgid_of(w);
+        if (!ig_no_wait_.count(tg)) return;
+        const auto it = ig_regions_.find(tg);
+        Regs r{};
+        if (it == ig_regions_.end() || !it->second.base || !Regs::fetch(w, r)) return;
+        const auto& L = inguest::layout();
+        const std::uint64_t pc = r.pc() - it->second.base;
+        if (pc < L.wait_start || pc > L.wait_done) return;
+        const auto ret = static_cast<std::int64_t>(r.ret());
+        if (pc == L.wait_done && !(ret <= -512 && ret >= -516)) return;   // it has its answer
+        r.set_pc(it->second.base + L.wait_bail);
+        r.skip_call();   // (nor does the kernel make the call again)
+        (void)r.store(w);
+    }
+    [[nodiscard]] bool ig_wait_barred(::pid_t tg) {
+        if (ig_no_wait_.count(tg)) return true;
+        for (const auto& [tid, tr] : gtr_) if (tr.tracer == tg) return true;
+        return false;
+    }
+    std::unordered_set<::pid_t> ig_no_wait_;
+    std::uint32_t ig_child_ring_{0};   // set by ig_shares_memory
+    void ig_note_ns() {
+        if (ig_ns_used_) return;
+        ig_ns_used_ = true;
+        if (ig_table_) ig_table_->set_pid_ns();
+    }
     std::unordered_set<::pid_t> ig_filtered_;
+    bool ig_ns_used_{false};   // some process made or joined a namespace
 private:
     static constexpr std::uint32_t kIgMapAfter = 24;
     static constexpr std::size_t kIgMaxSites = 512;
@@ -544,6 +718,8 @@ private:
 
     template <class T>
     bool ig_put(::pid_t w, std::uint64_t at, const T& v) {
+        if (ig_mailing_) return ig_mail_put(at, &v, sizeof v);
+        if (ig_mailed_n_) ig_mail_too(w, at, &v, sizeof v);
         ::iovec l{const_cast<T*>(&v), sizeof v}, r{reinterpret_cast<void*>(at), sizeof v};
         return ::process_vm_writev(w, &l, 1, &r, 1, 0) == static_cast<ssize_t>(sizeof v);
     }
@@ -554,13 +730,30 @@ private:
     }
     static std::uint64_t ig_proc_field(std::uint64_t base, std::size_t off) { return base + LX_IG_PROC_OFF + off; }
 
+    // Into what is being written for a new image (ig_mail).
+    bool ig_mail_put(std::uint64_t at, const void* v, std::size_t n) {
+        const std::uint64_t off = at - ig_proc_field(dso::fixed_base(), 0);
+        if (off > sizeof ig_mail_.proc || n > sizeof ig_mail_.proc - off) return !(ig_mail_full_ = true);
+        std::memcpy(ig_mail_.proc + off, v, n);
+        return true;
+    }
+    // A change to the process page of a process that may not have taken what
+    // was left for it: there first, then where it goes.
+    void ig_mail_too(::pid_t tg, std::uint64_t at, const void* v, std::size_t n) {
+        const auto it = ig_regions_.find(tg);
+        if (it == ig_regions_.end() || !it->second.mail) return;
+        const std::uint64_t off = at - ig_proc_field(it->second.base, 0);
+        if (off > sizeof ig_mail_.proc || n > sizeof ig_mail_.proc - off) return;
+        ::iovec l{const_cast<void*>(v), n}, r{reinterpret_cast<void*>(it->second.mail + offsetof(lx_ig_mail, proc) + off), n};
+        (void)::process_vm_writev(tg, &l, 1, &r, 1, 0);
+    }
+    lx_ig_mail ig_mail_{};
+    bool ig_mailing_{false}, ig_mail_full_{false};
+    std::size_t ig_mailed_n_{0};                              // regions whose mail is unread, as far as we know
+    std::unordered_map<::pid_t, std::string> ig_exec_copy_;   // the loader an exec under way starts
+
     void ig_set_owner(::pid_t w, std::uint64_t base, ::pid_t owner) {
         (void)ig_put(w, ig_proc_field(base, offsetof(lx_ig_proc, owner)), static_cast<std::int32_t>(owner));
-    }
-    void ig_reset_ring(::pid_t w, std::uint64_t base) {
-        std::uint32_t wr = 0;
-        if (ig_get(w, ig_proc_field(base, offsetof(lx_ig_proc, ev_wr)), wr))
-            (void)ig_put(w, ig_proc_field(base, offsetof(lx_ig_proc, ev_rd)), wr);
     }
     // The child shares the parent's memory if a write through one shows in
     // the other.
@@ -568,9 +761,12 @@ private:
         const std::uint64_t at = ig_proc_field(base, offsetof(lx_ig_proc, probe));
         const std::uint64_t token = (static_cast<std::uint64_t>(child) << 32) ^ ++ig_probe_seq_;
         if (!ig_put(cur_, at, token)) return true;   // can't tell: assume shared
-        std::uint64_t seen = 0;
-        if (!ig_get(child, at, seen)) return true;
-        return seen == token;
+        // (and where the child's copy of the event ring ends)
+        struct { std::uint32_t ev_wr, loader_open; std::uint64_t probe; } seen{};
+        static_assert(offsetof(lx_ig_proc, probe) == offsetof(lx_ig_proc, ev_wr) + 8);
+        if (!ig_get(child, ig_proc_field(base, offsetof(lx_ig_proc, ev_wr)), seen)) return true;
+        ig_child_ring_ = seen.ev_wr;
+        return seen.probe == token;
     }
     std::uint64_t ig_probe_seq_{0};
     std::vector<lx_ig_ev> ig_evs_;               // ig_drain's copy of the ring
@@ -653,12 +849,12 @@ private:
     template <class S>
     void ig_note_ident(inguest::Region& reg, abi::Sysno sc, S& sys) {
         if constexpr (requires { sys.caller_ident(); }) {
-            std::array<std::uint32_t, 6> now{};
+            std::array<std::uint32_t, 8> now{};
             using S2 = abi::Sysno;
             const bool moving = sc == S2::unshare || sc == S2::setns || sc == S2::execve || sc == S2::execveat;
             if (reg.owner && !moving)
                 if (const auto c = sys.caller_ident())
-                    now = {1u, static_cast<std::uint32_t>(c->pid), c->uid, c->euid, c->gid, c->egid};
+                    now = {1u, static_cast<std::uint32_t>(c->pid), c->uid, c->euid, c->gid, c->egid, c->fsuid, c->fsgid};
             if (now == reg.ident) return;
             if (ig_put(cur_, ig_proc_field(reg.base, offsetof(lx_ig_proc, ids_ok)), now)) reg.ident = now;
         }
@@ -667,6 +863,13 @@ private:
     // Seqlock write of one entry into the current task's memory.
     void ig_write_fd(std::uint64_t base, int fd, lx_ig_fd e) {
         if (fd < 0 || fd >= static_cast<int>(LX_IG_FDS)) return;
+        if (ig_mailing_) {
+            if (ig_mail_.n_fds == LX_IG_MAIL_FDS) { ig_mail_full_ = true; return; }
+            e.flags |= LX_IG_FD_BYSUP;
+            e.seq = static_cast<std::uint32_t>(fd);
+            ig_mail_.fds[ig_mail_.n_fds++] = e;
+            return;
+        }
         const std::uint64_t at = base + LX_IG_FDMAP_OFF + static_cast<std::uint64_t>(fd) * sizeof(lx_ig_fd);
         std::uint32_t seq = 0;
         if (!ig_get(cur_, at, seq)) return;
@@ -697,6 +900,15 @@ private:
     }
     void ig_clear_fd(inguest::Region& reg, int fd) {
         if (reg.base) ig_write_fd(reg.base, fd, lx_ig_fd{});
+    }
+    // The current task's descriptor `fd` is being closed by the kernel with
+    // no call for it (an io_uring entry): as for a trapped close.
+    void ig_fd_closed(int fd) {
+        if (ig_regions_.empty() || fd < 0 || fd >= static_cast<int>(LX_IG_FDS)) return;
+        const auto it = ig_regions_.find(host_tgid_of(cur_));
+        if (it == ig_regions_.end() || !it->second.base) return;
+        ig_mark_bound(it->second, fd);
+        ig_clear_fd(it->second, fd);
     }
     void ig_clear_range(inguest::Region& reg, std::uint64_t lo, std::uint64_t hi) {
         if (!reg.base) return;
@@ -730,11 +942,9 @@ private:
             return e;
         }
         e.kind = LX_IG_FD_HOST;
-#if defined(__x86_64__)
         if (S_ISREG(st.st_mode) && ig_dso_.original_of(static_cast<std::uint64_t>(st.st_dev),
                                                       static_cast<std::uint64_t>(st.st_ino)))
             e.flags |= LX_IG_FD_COPY;
-#endif
         e.len = static_cast<std::uint16_t>(gp.size());
         // opened in the upper layer: the host path the classify picked
         if (const auto up = fs.upper_path_of(gp); !up.empty()) {
@@ -899,6 +1109,20 @@ private:
         else ig_own_.set_cwd(tg, {});
     }
 
+    // What is on record for guest path `p` now: an owner and a mode the
+    // handler can read, or something (a device, a link count, inode flags)
+    // only the dispatcher answers.
+    template <class F>
+    void ig_note_record(F& fs, const std::string& p) {
+        using R = kernel::MetaRecord;
+        const R* r = fs.meta().peek(p);
+        const unsigned have = r ? r->have : 0u;
+        const bool simple = (have & ~static_cast<unsigned>(R::kMode | R::kUid | R::kGid)) == 0;
+        if (!simple || !ig_own_.set_own(p, have & R::kUid ? r->uid : 0u, have & R::kGid ? r->gid : 0u,
+                                        have & R::kMode ? r->mode : LX_IG_OWN_HOST_MODE))
+            ig_own_.add_leaf(p);
+    }
+
     // Everything from scratch: mounts, exceptions, dirs.
     template <class K, class S>
     void ig_rebuild(K& k, S& sys) {
@@ -914,8 +1138,9 @@ private:
         });
         if (!describable) ms.clear();
         ig_own_.set_mounts(ms);
+        ig_own_.set_host_owners(fs.host_owners());
         ig_own_.clear_exc_begin();
-        fs.meta().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
+        fs.meta().for_each_path([&](const std::string& p) { ig_note_record(fs, p); });
         fs.for_each_whiteout([&](const std::string& p) { ig_own_.add_whiteout(p); });
         fs.links().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
         sys.for_each_sock_placeholder([&](const std::string& p) { ig_own_.add_leaf(p); });
@@ -939,7 +1164,7 @@ private:
     [[nodiscard]] bool ig_try_patch(const abi::Regs& ar, std::uint64_t pc, K& k, S& sys) {
         if (!ig_on()) return ig_skip("off", pc);
         Task& t = tasks_[cur_];
-        if (t.refused) return false;
+        if (t.banned) return false;
         const ::pid_t tg = host_tgid_of(cur_);
         if (ig_barred(tg)) return false;
         inguest::Region& reg = ig_region(tg);
@@ -1107,9 +1332,14 @@ private:
             }
             base = static_cast<std::uint64_t>(rets[0]);
             const auto fd = static_cast<std::uint64_t>(rets[1]);
+#if !defined(__ANDROID__)
+            // No huge page for it: the blob written below would otherwise have
+            // the kernel clear two megabytes first (see entry_x86_64.S).
+            (void)ig_run1(Sn::madvise, {base, sz, 15 /*MADV_NOHUGEPAGE*/, 0, 0, 0});
+#endif
             const std::int64_t m = ig_run1(Sn::mmap, {base + LX_IG_TABLE_OFF, LX_IG_TABLE_SIZE, PROT_READ,
                                                       MAP_SHARED | MAP_FIXED, fd, 0});
-            const std::int64_t s = ig_run1(Sn::mmap, {base + LX_IG_STATS_OFF, 0x1000, PROT_READ | PROT_WRITE,
+            const std::int64_t s = ig_run1(Sn::mmap, {base + LX_IG_STATS_OFF, LX_IG_STATS_SIZE, PROT_READ | PROT_WRITE,
                                                       MAP_SHARED | MAP_FIXED, fd, LX_IG_TABLE_SIZE});
             (void)ig_run1(Sn::close, {fd, 0, 0, 0, 0, 0});
             good = m == static_cast<std::int64_t>(base + LX_IG_TABLE_OFF) &&
@@ -1126,7 +1356,7 @@ private:
             good = ig_run1(Sn::mprotect, {base, LX_IG_CODE_MAX, PROT_READ | PROT_EXEC, 0, 0, 0}) == 0 &&
                    ig_run1(Sn::mprotect, {base + LX_IG_PROC_OFF + LX_IG_PROC_SIZE,
                                           LX_IG_FDMAP_OFF - LX_IG_PROC_OFF - LX_IG_PROC_SIZE, PROT_NONE, 0, 0, 0}) == 0 &&
-                   ig_run1(Sn::mprotect, {base + LX_IG_STACKS_OFF - 0x1000, 0x1000, PROT_NONE, 0, 0, 0}) == 0;
+                   ig_run1(Sn::mprotect, {base + LX_IG_STACKS_OFF - LX_IG_GUARD_SIZE, LX_IG_GUARD_SIZE, PROT_NONE, 0, 0, 0}) == 0;
         }
         if (!good) {
             (void)ig_run1(Sn::munmap, {base, sz, 0, 0, 0, 0});
@@ -1149,12 +1379,22 @@ private:
         ig_note_privileged(reg, sys.caller_privileged());
         reg.limits = 0;
         ig_note_limits(tg, sys);
+        if constexpr (requires { sys.caller_exe(); }) {
+            const std::string exe = sys.caller_exe();
+            struct { std::uint32_t len, pad; char path[sizeof(lx_ig_proc{}.exe)]; } at{};
+            if (exe.size() <= sizeof at.path) {
+                at.len = static_cast<std::uint32_t>(exe.size());
+                std::memcpy(at.path, exe.data(), exe.size());
+            }
+            (void)ig_put(cur_, ig_proc_field(base, offsetof(lx_ig_proc, exe_len)), at);
+        }
         // what the dispatcher already knows of this process's fds
         const std::int32_t gp = gpid_of(tg);
         k.files().for_each_fd_path_in(gp, [&](int fd, const std::string& p) {
             if (fd >= 0 && fd < static_cast<int>(LX_IG_FDS)) ig_write_fd(base, fd, ig_entry_for(k, fd, p, gp));
         });
         ig_seed_held(k, reg, tg);
+        if (ig_wait_barred(tg)) (void)ig_put(cur_, ig_proc_field(base, offsetof(lx_ig_proc, no_wait)), std::uint32_t{1});
     }
 
     // One call in the current task; its raw return.

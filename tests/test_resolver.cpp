@@ -95,6 +95,9 @@ int main() {
         const std::string guest = temp_resolv("nameserver 172.16.0.1\n");
 
         // env beats everything
+        check(all_loopback({"127.0.0.53"}) && all_loopback({"127.0.0.1", "::1"}) && !all_loopback({"127.0.0.53", "1.1.1.1"}) &&
+                  !all_loopback({}) && !all_loopback({"192.168.0.1"}),
+              "a resolver that is the machine itself is told from one that is not");
         auto c = choose_nameservers("1.2.3.4", host.c_str(), guest);
         check(c.origin == ResolverOrigin::env && c.servers[0] == "1.2.3.4",
               "env wins");

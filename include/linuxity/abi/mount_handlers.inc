@@ -141,7 +141,15 @@ private:
         Regs at = r;
         at.arg[0] = dirfd;
         std::string abs = resolve_raw(at, raw, /*at=*/true, follow);
-        if (follow) {
+        // /proc/self/fd/N is the file open there (bubblewrap mounts by it)
+        if (const int held = follow ? magic_fd_of(abs) : -1; held >= 0) {
+            const std::string_view p = fs.path_of_fd(held);
+            if (p.empty()) return err<std::string>(Errno::enoent);
+            // ...unless that is itself such a link, held by O_PATH|O_NOFOLLOW:
+            // nothing mounts on those (they go when the fd does)
+            if (magic_fd_of(std::string{p}) >= 0) return err<std::string>(Errno::enoent);
+            abs = std::string{p};
+        } else if (follow) {
             abs = fs.canonical(abs);
         } else if (const auto slash = abs.rfind('/'); slash != std::string::npos && slash != 0) {
             const std::string dir = fs.canonical(abs.substr(0, slash));
@@ -406,10 +414,20 @@ private:
     // more than the name being registered; only making the filesystem
     // looks for its device.
     [[nodiscard]] bool listed_fs_type(std::string_view type) {
-        const auto vf = k_.files().produce("/proc/filesystems");
-        if (!vf || type.empty() || type.find_first_of("\t\n") != std::string_view::npos) return false;
-        const std::string_view all{reinterpret_cast<const char*>(vf->bytes.data()), vf->bytes.size()};
+        if (type.empty() || type.find_first_of("\t\n") != std::string_view::npos) return false;
         const std::string line = "\t" + std::string{type} + "\n";
+#if defined(__linux__)
+        // (on Linux the file the guest reads is the host kernel's own list)
+        if (std::FILE* f = host::fopen_cloexec("/proc/filesystems", "r")) {
+            std::string all(8192, '\0');
+            all.resize(std::fread(all.data(), 1, all.size(), f));
+            std::fclose(f);
+            if (all.find(line) != std::string::npos) return true;
+        }
+#endif
+        const auto vf = k_.files().produce("/proc/filesystems");
+        if (!vf) return false;
+        const std::string_view all{reinterpret_cast<const char*>(vf->bytes.data()), vf->bytes.size()};
         return all.find(line) != std::string_view::npos;
     }
 

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
+#include <utility>
 
 namespace lx::display {
 
@@ -101,8 +103,12 @@ std::int32_t Compositor::max_scale() const noexcept {
 
 // -- frames ------------------------------------------------------------------------
 
-void Compositor::queue_frame(std::shared_ptr<Callback> cb) {
-    frames_.push_back(cb);
+void Compositor::queue_frame(std::shared_ptr<Callback> cb, Surface& of) {
+    frames_.push_back({cb, of.self()});
+    start_ticker();
+}
+
+void Compositor::start_ticker() {
     if (ticker_) return;
     std::int32_t mhz = 60000;
     for (const auto& o : outputs_) mhz = std::max(mhz, o.refresh_mhz);
@@ -114,9 +120,23 @@ void Compositor::tick() {
     auto due = std::move(frames_);
     frames_.clear();
     const std::uint32_t t = server_->now_ms();
-    for (auto& w : due)
-        if (auto cb = w.lock(); cb && cb->alive()) cb->fire(t);
+    for (auto& f : due) {
+        auto cb = f.cb.lock();
+        if (!cb || !cb->alive()) continue;
+        if (ShellSurface* w = window_of(f.of.lock().get()); w && w->window() && !w->window()->visible()) {
+            hidden_frames_.push_back(std::move(f));
+            continue;
+        }
+        cb->fire(t);
+    }
     if (frames_.empty()) ticker_.reset();   // idle: no wakeups
+}
+
+void Compositor::host_windows_shown() {
+    if (hidden_frames_.empty()) return;
+    // tick() puts back those that still are
+    std::ranges::move(std::exchange(hidden_frames_, {}), std::back_inserter(frames_));
+    start_ticker();
 }
 
 // -- windows -------------------------------------------------------------------------

@@ -130,6 +130,10 @@ struct VirtualFile {
     // the process's (its effective uid/gid), which is how ps and top learn
     // whose a process is. Global ids; the reader's namespace maps them.
     std::optional<std::uint32_t> uid, gid;
+
+    // Listed, but its contents can't be had: mode 0400, and an open or a
+    // read-access check says EACCES.
+    bool refused{false};
 };
 
 // The filesystem namespace. Backends register two kinds of mounts:
@@ -192,6 +196,7 @@ public:
             if (fsnotify_emulated_) fsnotify_.attach(upper + "/" + std::string{fsnotify::kDirLeaf});
             whiteout_journal_ = upper + "/.linuxity-whiteout";
             whiteout_tail_.set_path(whiteout_journal_);
+            if (is_root_) JournalTail::mend(whiteout_journal_);
             const std::size_t wl = load_whiteouts();
             if (is_root_ && wl > 1024 && wl > whiteouts_.size() * 4) rewrite_whiteouts();
             if (is_root_) repair_pacman_db(upper);
@@ -237,7 +242,19 @@ public:
     // The shadow permission/ownership store (per-path mode/uid/gid overlay).
     // The dispatcher records guest chmod/chown here and overlays it back onto
     // host stat results, so a uid-0 world round-trips coherently.
-    [[nodiscard]] MetaStore& meta() noexcept { return meta_; }
+    [[nodiscard]] MetaStore& meta() {
+        if (keyed_for_ != this) {
+            meta_.set_key([this](const std::string& p) { return record_key(p); });
+            keyed_for_ = this;
+        }
+        return meta_;
+    }
+    // Whose is a file with no owner on record? Root's: the guest is root over
+    // a world linuxity owns. But a bare run (no rootfs) as the host user it
+    // really is lives among that user's own files, and there the host's
+    // answer is the right one: its home is its own, /etc is root's.
+    void set_host_owners(bool on) noexcept { host_owners_ = on; }
+    [[nodiscard]] bool host_owners() const noexcept { return host_owners_; }
     [[nodiscard]] const MetaStore& meta() const noexcept { return meta_; }
 
     // Emulated hardlinks (see link_table.hpp). classify() resolves aliases,
@@ -336,6 +353,35 @@ public:
     // chdir/fchdir/getcwd and every relative-path absolutize act on the RIGHT
     // process's cwd. A pid with no record inherits the tree default "/".
     void set_current_pid(std::int32_t pid) const noexcept { cur_pid_ = pid; }
+    // Between calls the supervisor works for itself: with init's cwd, root and
+    // fds, in the initial mount namespace -- not those of whoever made the
+    // last call, who may be in a chroot or a mount namespace of its own. And
+    // afterwards everything is as it was: the stop the trap takes next may be
+    // the END of that same call (an open's new fd is noted then, for the
+    // current pid), and set_current_pid(init, 0) would also have made init
+    // "the task that ran last", whose cwd and fds a task with no known parent
+    // starts with. Both happened: /proc/self/fd/3 of a fresh memfd was ENOENT.
+    class AsInit {
+    public:
+        AsInit(const FileNamespace& f, std::int32_t init)
+            : f_{f}, pid_{f.cur_pid_}, root_{f.cur_root_}, ns_{f.mt_.selected()} {
+            f.cur_pid_ = init;
+            if (!f.roots_.empty() || !f.cur_root_.empty()) f.cur_root_ = f.root_of(init);
+            f.mt_.select(0);
+        }
+        ~AsInit() {
+            f_.cur_pid_ = pid_;
+            f_.cur_root_ = std::move(root_);
+            f_.mt_.select(ns_);
+        }
+        AsInit(const AsInit&) = delete;
+        AsInit& operator=(const AsInit&) = delete;
+    private:
+        const FileNamespace& f_;
+        std::int32_t pid_;
+        std::string root_;
+        std::uint64_t ns_;
+    };
     // Move pid `from`'s cwd and fd table to `to` (init gets its host pid).
     void rekey_pid(std::int32_t from, std::int32_t to) {
         if (from == to) return;
@@ -626,13 +672,11 @@ public:
 #else
         const PathClass lc = classify(abs, false, /*follow=*/false);
         if (lc.realm != Realm2::host_backed || lc.host_path.empty()) return {};
-        char tgt[PATH_MAX];
-        const ::ssize_t n = ::readlink(lc.host_path.c_str(), tgt, sizeof tgt - 1);
-        if (n <= 0) return {};   // not a symlink
-        const std::string_view t{tgt, static_cast<std::size_t>(n)};
+        std::string t;
+        if (probe(lc.host_path.c_str(), t) != Probe::symlink || t.empty()) return {};
         std::string next = t.front() == '/'
-            ? cur_root_ + std::string{t}
-            : abs.substr(0, abs.rfind('/')) + "/" + std::string{t};
+            ? cur_root_ + t
+            : abs.substr(0, abs.rfind('/')) + "/" + t;
         next = resolve_dotdot(next, depth + 1);
         const std::string deeper = physical_if_symlink(next, depth + 1);
         return deeper.empty() ? next : deeper;
@@ -695,7 +739,7 @@ public:
     class ReadPin {
     public:
         explicit ReadPin(const FileNamespace& f) : f_(f) { ++f_.pins_; }
-        ~ReadPin() { if (--f_.pins_ == 0) f_.pinned_.clear(); }
+        ~ReadPin() { if (--f_.pins_ == 0) { f_.pinned_.clear(); f_.probed_.clear(); } }
         ReadPin(const ReadPin&) = delete;
         ReadPin& operator=(const ReadPin&) = delete;
     private:
@@ -795,6 +839,7 @@ public:
         // too: left to the host, `ln -s /etc /tmp/x` made /tmp/x/passwd the
         // HOST's passwd. Only the parent dirs: the last component is the
         // caller's business (O_NOFOLLOW, unlink, rename all differ).
+        bool parents_in_upper = true;
         if (depth < 8) {
             // Directories rarely become symlinks, so each answer is kept
             // until the guest writes anything or a mount changes (a write
@@ -821,11 +866,11 @@ public:
                     target = it->second.second;
                     in_upper = it->second.third;
                 } else {
-                    p = m->upper.empty() ? Probe::absent : probe_link(join_host(m->upper, sub).c_str(), target);
+                    p = m->upper.empty() ? Probe::absent : probe(join_host(m->upper, sub).c_str(), target);
                     in_upper = p != Probe::absent;
                     if (p == Probe::absent) {
                         if (!m->upper.empty() && !whiteouts_.empty() && is_whiteout(guest)) p = Probe::notdir;   // stop here
-                        else p = probe_link(join_host(m->host_base, sub).c_str(), target);
+                        else p = probe(join_host(m->host_base, sub).c_str(), target);
                     }
                     if (dirlink_cache_.size() > 65536) dirlink_cache_.clear();
                     dirlink_cache_.emplace(std::move(key), DirProbe{p, target, in_upper});
@@ -840,6 +885,7 @@ public:
                 }
                 ++end;
             }
+            parents_in_upper = parent_in_upper;
             // every directory on the way is a real one: the in-guest handler
             // may answer for names in the leaf's parent
             if (clean && on_clean_dir_ && depth == 0) {
@@ -898,6 +944,10 @@ public:
                     mirror_parents_from_lower(up, lo, &widened);
                 else
                     copy_up(up, lo, &widened);
+                // The walk above cached the parents as they were, absent from
+                // upper; they are there now. Kept, that said a name just made
+                // in one didn't exist: `mkdir -p /var/a/b` failed on its own a.
+                if (!parents_in_upper) { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
                 for (const auto& [tail, real] : widened)
                     if (tail <= abs.size())
                         meta_.set_mode(std::string{abs.substr(0, abs.size() - tail)}, real);
@@ -918,7 +968,7 @@ public:
             // is usually non-empty -- plus a third `readlink` inside
             // follow_symlink on the path we just stat'd.
             std::string target;
-            const Probe up_probe = probe_link(up.c_str(), target);
+            const Probe up_probe = probe(up.c_str(), target);
             // A whited-out path that hasn't been re-created in the upper
             // reads back as absent -- the lower file was "removed" in the
             // overlay view even though the pristine rootfs still holds it.
@@ -1035,6 +1085,23 @@ public:
         if (::fstat(fd, &st) != 0) return static_cast<Errno>(errno);
         struct ::stat dt{};
         if (::lstat(dst.c_str(), &dt) == 0) return Errno::eexist;
+        // A file opened only for writing, or O_PATH (systemd-hwdb names its
+        // hwdb.bin through one), can't be read through that fd (EBADF), so
+        // open the same file again for reading, which takes a read bit its
+        // mode may not have.
+        struct Again { int f{-1}; ~Again() { if (f >= 0) ::close(f); } } again;
+#if defined(__linux__)
+        if (const int fl = ::fcntl(fd, F_GETFL); (fl & O_PATH) || (fl & O_ACCMODE) == O_WRONLY) {
+            const std::string self = "/proc/self/fd/" + std::to_string(fd);
+            const bool closed = !(st.st_mode & 0400);
+            if (closed) (void)::chmod(self.c_str(), (st.st_mode & 07777) | 0400);
+            again.f = ::open(self.c_str(), O_RDONLY | O_CLOEXEC);
+            const int e = errno;
+            if (closed) (void)::chmod(self.c_str(), st.st_mode & 07777);
+            if (again.f < 0) return static_cast<Errno>(e);
+            fd = again.f;
+        }
+#endif
         const int out = ::open(dst.c_str(),
                                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                                st.st_mode & 07777);
@@ -1073,6 +1140,14 @@ public:
     }
     // An fd whose use makes no fanotify events (one an event handed out).
     void set_fd_quiet(int fd) { auto& t = fds(); t.quiet.insert(fd); fd_changed(cur_pid_, t, fd); }
+    // ...of process `pid`, which has a table: a mark is all that is kept for
+    // the fd, so every close and dup of it is ours to see (an io_uring ring).
+    void set_fd_quiet_in(std::int32_t pid, int fd) {
+        const auto t = fd_tables_.find(pid);
+        if (t == fd_tables_.end()) return;
+        t->second.quiet.insert(fd);
+        fd_changed(pid, t->second, fd);
+    }
     [[nodiscard]] bool fd_quiet(int fd) const { return fds().quiet.count(fd) != 0; }
     // How many landlock layers the caller had when it opened `fd` (0 if it
     // had none, or we never saw the open). The file keeps those rights.
@@ -1576,7 +1651,7 @@ public:
                 return join_guest(old_at, p.size() == in.size() ? std::string{"/"} : p.substr(in.size()));
             return join_guest(old_at, p);
         };
-        if (const Errno e = changed(mt_.pivot(new_root, put_old, in.empty() ? "/" : in, renamed)); e != Errno::ok)
+        if (const Errno e = changed(mt_.pivot(new_root, put_old, in.empty() ? "/" : in)); e != Errno::ok)
             return e;
         for (const std::int32_t pid : pids) {
             if (auto it = cwds_.find(pid); it != cwds_.end()) it->second = renamed(it->second);
@@ -1648,13 +1723,41 @@ private:
     Errno changed(Errno e) {
         if (e != Errno::ok) return e;
         ++layout_version_;
-        if (!meta_.has_key()) meta_.set_key([this](const std::string& p) { return record_key(p); });
         return e;
     }
-    // The name a file's recorded mode and owner are kept under. One reached
+    // `abs` with the links in its DIRECTORY part resolved; the name itself
+    // stays, link or not (lchown(2) is about the link).
+    [[nodiscard]] std::string in_real_dir(const std::string& abs) const {
+        const std::size_t cut = abs.rfind('/');
+        if (cut == 0 || cut == std::string::npos) return abs;
+        const std::string dir = abs.substr(0, cut);
+        // as physlink_cache_, whose answers this is made of
+        if (!cur_root_.empty() || !roots_.empty() || has_private_mounts()) return joined(canonical(dir), abs, cut);
+        if (realdir_ver_ != dirs_version_ || realdir_layout_ != layout_version_) {
+            realdir_cache_.clear();
+            realdir_ver_ = dirs_version_;
+            realdir_layout_ = layout_version_;
+        }
+        auto it = realdir_cache_.find(dir);
+        if (it == realdir_cache_.end()) {
+            std::string real = canonical(dir);
+            if (realdir_cache_.size() > 16384) realdir_cache_.clear();
+            it = realdir_cache_.emplace(dir, std::move(real)).first;
+        }
+        return it->second == dir ? abs : joined(it->second, abs, cut);
+    }
+    [[nodiscard]] static std::string joined(const std::string& dir, const std::string& abs, std::size_t cut) {
+        return (dir == "/" ? std::string{} : dir) + abs.substr(cut);
+    }
+    // The name a file's recorded mode and owner are kept under: its own, in
+    // the directory it is really in. (Kept under the name it was reached by,
+    // a chown of /lib/x, where /lib is a link, was lost on /usr/lib/x, and rm
+    // through the link left the owner to the next file of that name.) One reached
     // through a mount the guest made is named as linuxity's own mounts name
     // it (a bind of the rootfs), or by its scratch dir (a tmpfs).
-    [[nodiscard]] std::string record_key(const std::string& abs) const {
+    [[nodiscard]] std::string record_key(const std::string& name) const {
+        if (name.empty() || name.front() != '/') return name;   // a scratch key already
+        const std::string abs = in_real_dir(name);
         const Mount* m = deepest(abs);
         if (!m || !m->guest || m->producer) return abs;
         const std::string host = Table::join(m->host_base, Table::below(abs, m->prefix));
@@ -1799,7 +1902,7 @@ private:
             // its target, so the loop skips a readlink as well as an lstat.
             if (up.empty()) { host = std::move(lo); continue; }
             std::string next;
-            switch (probe_link(up.c_str(), next)) {
+            switch (probe(up.c_str(), next)) {
                 case Probe::symlink:
                     host = std::move(up);
                     pre = std::move(next);
@@ -1935,6 +2038,16 @@ private:
         if (n >= 0) { out.assign(buf, static_cast<std::size_t>(n)); return Probe::symlink; }
         if (errno == EINVAL) return Probe::present;
         return errno == ENOTDIR ? Probe::notdir : Probe::absent;
+    }
+
+    // The same, asked once per name while a ReadPin lives.
+    Probe probe(const char* path, std::string& out) const {
+        if (pins_ == 0) return probe_link(path, out);
+        for (const auto& p : probed_)
+            if (p.path == path) { out = p.target; return p.is; }
+        const Probe is = probe_link(path, out);
+        probed_.push_back({path, is == Probe::symlink ? out : std::string{}, is});
+        return is;
     }
 
     static bool is_dir(const char* path) {
@@ -2248,6 +2361,8 @@ private:
     // see ReadPin
     struct Pinned { std::string abs; bool follow; WriteIntent wi; PathClass pc; };
     mutable std::vector<Pinned> pinned_;
+    struct Probed { std::string path, target; Probe is; };
+    mutable std::vector<Probed> probed_;
     mutable int pins_{0};
 public:
     // -- hooks for the in-guest handler -----------------------------------
@@ -2309,6 +2424,10 @@ private:
     std::function<void(std::int32_t, int, bool)> on_fd_change_;
     mutable std::uint64_t layout_version_{0};
     mutable std::uint64_t dirs_version_{0};
+    bool host_owners_{false};
+    const void* keyed_for_{nullptr};   // whose record_key meta_ calls
+    mutable std::unordered_map<std::string, std::string> realdir_cache_;
+    mutable std::uint64_t realdir_ver_{0}, realdir_layout_{0};
     std::vector<std::string>* whiteout_log_{nullptr};
     // Per-process current directory (see set_current_pid/inherit_cwd). cur_pid_
     // is mutable so a const cwd()/absolutize path can select the active pid.
@@ -2385,7 +2504,9 @@ public:
     // create in the upper wins over an earlier whiteout at read time). We
     // append a clearing marker so a cross-run replay stays exact.
     void clear_whiteout(const std::string& guest_path) const {
-        if (whiteouts_.erase(guest_path) && !whiteout_journal_.empty()) {
+        if (whiteouts_.erase(guest_path) == 0) return;
+        if (whiteout_log_) whiteout_log_->push_back(guest_path);
+        if (!whiteout_journal_.empty()) {
             if (std::FILE* fp = std::fopen(whiteout_journal_.c_str(), "a")) {
                 std::fputc('!', fp);            // '!' prefix = un-whiteout
                 std::fputs(guest_path.c_str(), fp);
@@ -2424,7 +2545,7 @@ private:
         std::FILE* fp = std::fopen(tmp.c_str(), "w");
         if (!fp) return;
         for (const auto& w : whiteouts_) std::fprintf(fp, "%s\n", w.c_str());
-        if (std::fclose(fp) == 0) host::rename(tmp.c_str(), whiteout_journal_.c_str());
+        if (host::close_synced(fp)) host::rename(tmp.c_str(), whiteout_journal_.c_str());
         else std::remove(tmp.c_str());
         whiteout_tail_.adopt();
     }

@@ -48,8 +48,13 @@ std::shared_ptr<std::string> mount_guest_files(K& k, const Options& o, bool quie
     // and all. Opt out with network.manage-dns=false or LINUXITY_NO_DNS=1.
     if (o.manage_dns && !std::getenv("LINUXITY_NO_DNS")) {
         const auto gpc = k.files().classify("/etc/resolv.conf");
-        const std::string guest_resolv =
+        std::string guest_resolv =
             gpc.realm == kernel::Realm2::host_backed ? gpc.host_path : std::string{};
+        // (one that came with the image and names only the machine it was
+        // built on is none; one written here since, naming a resolver that
+        // runs in the environment, is the user's and stays)
+        if (guest_resolv.starts_with(o.root + "/") && kernel::all_loopback(kernel::nameservers_from_file(guest_resolv.c_str())))
+            guest_resolv.clear();
         std::string dns_spec;
         for (const auto& s : o.dns) dns_spec += (dns_spec.empty() ? "" : ",") + s;
         const auto choice = kernel::choose_nameservers(

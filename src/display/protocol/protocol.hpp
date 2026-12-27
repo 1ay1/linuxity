@@ -58,6 +58,27 @@ struct WpFractionalScaleV1 {
     struct Ev { enum : std::uint16_t { preferred_scale }; };
 };
 
+// zwp_idle_inhibit_manager_v1 v1 (idle-inhibit-unstable-v1.xml)
+struct ZwpIdleInhibitManagerV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, create_inhibitor }; };
+};
+
+// zwp_idle_inhibitor_v1 v1 (idle-inhibit-unstable-v1.xml)
+struct ZwpIdleInhibitorV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy }; };
+};
+
+// linuxity_x11_v1 v1 (linuxity-x11.xml)
+struct LinuxityX11V1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, describe }; };
+};
+
 // zwp_pointer_constraints_v1 v1 (pointer-constraints-unstable-v1.xml)
 struct ZwpPointerConstraintsV1 {
     static const wire::Interface iface;
@@ -158,6 +179,24 @@ struct ZwpRelativePointerV1 {
     static constexpr std::uint32_t version = 1;
     struct Req { enum : std::uint16_t { destroy }; };
     struct Ev { enum : std::uint16_t { relative_motion }; };
+};
+
+// org_kde_kwin_server_decoration_manager v1 (server-decoration.xml)
+struct OrgKdeKwinServerDecorationManager {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { create }; };
+    struct Ev { enum : std::uint16_t { default_mode }; };
+    enum class Mode : std::uint32_t { None = 0, Client = 1, Server = 2 };
+};
+
+// org_kde_kwin_server_decoration v1 (server-decoration.xml)
+struct OrgKdeKwinServerDecoration {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { release, request_mode }; };
+    struct Ev { enum : std::uint16_t { mode }; };
+    enum class Mode : std::uint32_t { None = 0, Client = 1, Server = 2 };
 };
 
 // wp_single_pixel_buffer_manager_v1 v1 (single-pixel-buffer-v1.xml)

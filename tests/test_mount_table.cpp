@@ -135,13 +135,22 @@ int main() {
         CHECK(host_of(t, "/new/f") == "/h/d/f");
         t.clone_ns(0, 3);
         t.select(3);
-        const auto renamed = [](const std::string& p) { return p; };
-        CHECK(t.pivot("/new", "/new", "/", renamed) == Errno::ok);
+        CHECK(t.pivot("/new", "/new", "/") == Errno::ok);
         CHECK(host_of(t, "/f") == "/h/root/f");         // the old root is on top
         CHECK(t.unmount("/", true) == Errno::ok);
         CHECK(host_of(t, "/f") == "/h/d/f" && host_of(t, "/dev/x") == "/h/d/dev/x");
         t.select(0);
         CHECK(host_of(t, "/f") == "/h/root/f");
+    }
+    {   // pivot_root to what is mounted over another mount (bubblewrap, on a /tmp of its own)
+        Table t;
+        boot(t);
+        t.clone_ns(0, 3);
+        t.select(3);
+        CHECK(mount(t, "/tmp", "/h/tmp") == Errno::ok && mount(t, "/tmp", "/h/box") == Errno::ok);
+        CHECK(t.pivot("/tmp", "/tmp/old", "/") == Errno::ok);
+        CHECK(host_of(t, "/f") == "/h/box/f" && host_of(t, "/old/f") == "/h/root/f");
+        CHECK(host_of(t, "/old/tmp/f") == "/h/tmp/f" && host_of(t, "/old/dev/x") == "/h/dev/x");
     }
     if (fails == 0) std::puts("mount_table: cover, beneath, bind, propagation, detach and pivot as the kernel has them");
     return fails ? 1 : 0;

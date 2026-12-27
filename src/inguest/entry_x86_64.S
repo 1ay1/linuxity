@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 2
+    .long 8                                 // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -12,6 +12,9 @@ lx_ig_header:
     .long lx_ig_boot - lx_ig_header
     .long lx_ig_boot_end - lx_ig_header
     .long lx_ig_boot_probe - lx_ig_header
+    .long lx_ig_wait_start - lx_ig_header
+    .long lx_ig_wait_done - lx_ig_header
+    .long lx_ig_wait_bail - lx_ig_header
 // LX_IG_ENTRY_OFF: where a rewritten library's stub calls, whatever else moves
     .org 0x40
     jmp lx_ig_common_f
@@ -39,6 +42,27 @@ lx_ig_gate:
     mov 8(%r12), %r9
     syscall
     pop %r12
+    ret
+
+// long lx_ig_wait(long who, long status, long options, long rusage,
+//                 const uint64_t key[2], const uint32_t* no_wait)
+// (LX_IG_FALLBACK when no_wait says so, up to the very syscall: see
+// lx_ig_header.wait_start.)
+    .globl lx_ig_wait
+lx_ig_wait:
+    mov %r9, %rax
+    mov %rcx, %r10
+    mov 8(%r8), %r9
+    mov 0(%r8), %r8
+lx_ig_wait_start:
+    cmpl $0, (%rax)
+    jne lx_ig_wait_bail
+    mov $61, %eax
+    syscall
+lx_ig_wait_done:
+    ret
+lx_ig_wait_bail:
+    movabs $0x8000000000000000, %rax
     ret
 
 // long lx_ig_on_stack(long (*fn)(void*), void* arg, void* top)
@@ -103,17 +127,13 @@ lx_ig_common_f:
 // Neither routine touches the stack before its ret.
 lx_ig_guard_start:
 // long lx_ig_copy(void* dst, const void* src, unsigned long n): 0
+// (one instruction for the lot: a stat result or a buffer of directory
+// entries a byte at a time was most of what such a call cost here)
     .globl lx_ig_copy
 lx_ig_copy:
-    test %rdx, %rdx
-    jz 2f
-1:  movb (%rsi), %al
-    movb %al, (%rdi)
-    inc %rsi
-    inc %rdi
-    dec %rdx
-    jnz 1b
-2:  xor %eax, %eax
+    mov %rdx, %rcx
+    rep movsb
+    xor %eax, %eax
     ret
 // long lx_ig_strcpy(char* dst, const char* src, unsigned long max):
 // the length without the NUL, or max if there is no NUL in max bytes
@@ -163,7 +183,7 @@ lx_ig_boot:
     // the region; EEXIST when another library of this process has mapped it
     mov $9, %eax
     mov %r12, %rdi
-    mov $0x1d2000, %esi                     // LX_IG_REGION_SIZE
+    mov $0x380000, %esi                     // LX_IG_REGION_SIZE
     mov $3, %edx
     mov $0x100022, %r10d                    // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
     mov $-1, %r8
@@ -177,13 +197,13 @@ lx_ig_boot:
     ja 8f
     // somewhere else (a kernel that doesn't know the flag): not ours to use
     mov %rax, %rdi
-    mov $0x1d2000, %esi
+    mov $0x380000, %esi
     mov $11, %eax
     syscall
     jmp 8f
 1:  // something is there. Ours, and whole? If it can't be read at all the
     // supervisor answers the fault by making this load a zero.
-    lea 0x8028(%r12), %r11                  // proc.ready
+    lea 0x10028(%r12), %r11                  // proc.ready
 lx_ig_boot_probe:
     mov (%r11), %r11
     movabs $0x59444145524c584c, %rcx        // LX_IG_READY
@@ -191,7 +211,37 @@ lx_ig_boot_probe:
     jne 8f
     movl $1, (%rbx)
     jmp 9f
-2:  // ours: have the supervisor fill in the process page
+2:  // ours. No huge page for it: with those on for everything, the first
+    // write below had the kernel clear two megabytes for the few pages a
+    // process touches here, a quarter of the time a small program takes to
+    // start. (EINVAL from a kernel without them.)
+    mov $28, %eax                           // madvise
+    mov %r12, %rdi
+    mov $0x380000, %esi
+    mov $15, %edx                           // MADV_NOHUGEPAGE
+    syscall
+    // What goes in the process page was left with us at the exec
+    // (struct lx_ig_mail, which the state word starts) ...
+    cmp %r12, 16(%rbx)
+    jne 4f
+    lea 0x10000(%r12), %rdi                 // LX_IG_PROC_OFF
+    lea 32(%rbx), %rsi
+    mov $704, %ecx                          // LX_IG_MAIL_PROC
+    cld
+    rep movsb
+    mov 24(%rbx), %edx
+3:  test %edx, %edx
+    jz 5f
+    mov (%rsi), %eax
+    shl $8, %rax
+    lea 0x20000(%r12,%rax), %rdi            // LX_IG_FDMAP_OFF
+    mov %rdi, %r10
+    mov $256, %ecx
+    rep movsb
+    movl $2, (%r10)
+    dec %edx
+    jmp 3b
+4:  // ... or have the supervisor fill it in
     mov $16, %eax
     mov $0xffffffff, %edi
     mov $0x6c780001, %esi                   // LX_IG_ATTACH_CMD
@@ -199,81 +249,81 @@ lx_ig_boot_probe:
     syscall
     test %rax, %rax
     jnz 7f
-    // the table file, opened with the key
+5:  // the table file, opened with the key
     mov $257, %eax
     mov $-100, %rdi
-    lea 0x8040(%r12), %rsi                  // proc.boot_table
+    lea 0x10040(%r12), %rsi                  // proc.boot_table
     mov $0x80002, %edx                      // O_RDWR | O_CLOEXEC
     xor %r10d, %r10d
-    mov 0x8030(%r12), %r8                   // proc.boot_key
-    mov 0x8038(%r12), %r9
+    mov 0x10030(%r12), %r8                   // proc.boot_key
+    mov 0x10038(%r12), %r9
     syscall
     test %rax, %rax
     js 7f
     mov %rax, %r13
     // the table
     mov $9, %eax
-    lea 0x91000(%r12), %rdi                 // LX_IG_TABLE_OFF
-    mov $0x140000, %esi                     // LX_IG_TABLE_SIZE
+    lea 0xb0000(%r12), %rdi                 // LX_IG_TABLE_OFF
+    mov $0x2c0000, %esi                     // LX_IG_TABLE_SIZE
     mov $1, %edx
     mov $0x11, %r10d                        // SHARED | FIXED
     mov %r13, %r8
     xor %r9d, %r9d
     syscall
-    lea 0x91000(%r12), %rcx
+    lea 0xb0000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the counters
     mov $9, %eax
-    lea 0x1d1000(%r12), %rdi                // LX_IG_STATS_OFF
-    mov $0x1000, %esi
+    lea 0x370000(%r12), %rdi                // LX_IG_STATS_OFF
+    mov $0x10000, %esi                      // LX_IG_STATS_SIZE
     mov $3, %edx
     mov $0x11, %r10d
     mov %r13, %r8
-    mov $0x140000, %r9d
+    mov $0x2c0000, %r9d
     syscall
-    lea 0x1d1000(%r12), %rcx
+    lea 0x370000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the blob's code
     mov $9, %eax
     mov %r12, %rdi
-    mov $0x8000, %esi                       // LX_IG_CODE_MAX
+    mov $0x10000, %esi                      // LX_IG_CODE_MAX
     mov $5, %edx
     mov $0x12, %r10d                        // PRIVATE | FIXED
     mov %r13, %r8
-    mov $0x141000, %r9d                     // LX_IG_BLOB_FILE_OFF
+    mov $0x2d0000, %r9d                     // LX_IG_BLOB_FILE_OFF
     syscall
     cmp %r12, %rax
     jne 6f
     // the guard pages after the process page and below the stacks
     mov $10, %eax
-    lea 0xd000(%r12), %rdi
-    mov $0x3000, %esi
+    lea 0x18000(%r12), %rdi
+    mov $0x8000, %esi
     xor %edx, %edx
     syscall
     mov $10, %eax
-    lea 0x50000(%r12), %rdi
-    mov $0x1000, %esi
+    lea 0x60000(%r12), %rdi
+    mov $0x10000, %esi
     xor %edx, %edx
     syscall
     mov $3, %eax
     mov %r13, %rdi
-    mov 0x8030(%r12), %r8
-    mov 0x8038(%r12), %r9
+    mov 0x10030(%r12), %r8
+    mov 0x10038(%r12), %r9
     syscall
     movabs $0x59444145524c584c, %rcx
-    mov %rcx, 0x8028(%r12)
+    mov %rcx, 0x10028(%r12)
     movl $1, (%rbx)
     jmp 9f
 6:  mov $3, %eax
     mov %r13, %rdi
-    mov 0x8030(%r12), %r8
-    mov 0x8038(%r12), %r9
+    mov 0x10030(%r12), %r8
+    mov 0x10038(%r12), %r9
     syscall
 7:  mov $11, %eax
     mov %r12, %rdi
-    mov $0x1d2000, %esi
+    mov $0x380000, %esi
     syscall
 8:  movl $2, (%rbx)
 9:  pop %r13

@@ -64,7 +64,7 @@ set(LX_LIVE_TESTS
     run_open_procfs run_mutate run_dev run_socket run_daemon run_shebang
     run_tty_jobcontrol run_ttyname run_termios2 run_trap_insn run_pid_namespace run_seccomp run_meta run_bind
     run_foreign_exec run_untranslated run_empty_path run_rewinddir run_fd_reuse run_proc_self run_proc_link run_path_escape
-    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_chroot run_sysv_perms run_thread_tid run_kernel_tids run_fanotify run_root_calls run_bpf run_fairness run_wait_by_name run_pidns run_ns_rules run_closed_dirs)
+    run_orphan_confined run_link_emulation run_root_access run_instance run_managed_etc run_user_perms run_chroot run_sysv_perms run_thread_tid run_kernel_tids run_fanotify run_root_calls run_bpf run_fairness run_wait_by_name run_pidns run_ns_rules run_closed_dirs run_uring)
 
 # ---- differential conformance -------------------------------------------
 #
@@ -166,6 +166,20 @@ foreach(t IN LISTS LX_TESTS)
     target_link_libraries(test_${t} PRIVATE linuxity_core)
     add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+if(TARGET test_run_uring)
+    target_compile_definitions(test_run_uring PRIVATE LX_URING_SRC="${CMAKE_CURRENT_SOURCE_DIR}/run_uring_guest.c")
+endif()
+# kills, a full disk, deletes and damaged backups (tests/env_robust.sh)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET linuxity)
+    add_test(NAME env_robust COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/env_robust.sh $<TARGET_FILE:linuxity>)
+    set_tests_properties(env_robust PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # asked to start by several at once, after a kill, while stopping (tests/env_start.sh)
+    add_test(NAME env_start COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/env_start.sh $<TARGET_FILE:linuxity>)
+    set_tests_properties(env_start PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
+if(TARGET test_env_config)
+    target_link_libraries(test_env_config PRIVATE z linuxity_xz)   # env/backup.hpp, env/archive.hpp
+endif()
 # drives the real binary (new, start, lx, stop)
 if(TARGET test_run_instance AND TARGET linuxity)
     add_dependencies(test_run_instance linuxity)
@@ -223,11 +237,23 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     # LINUXITY_TEST_ROOT at one, or they skip.
     # names: what a dynamic program is told about itself (argv[0], comm, exe)
     # rewritten: rewritten libraries, followed links and ids don't show
-    foreach(t diff change stress union names rewritten)
+    # owners: other people's files, for every kind of caller
+    # removed: names that go and come back, and many short-lived processes
+    # made: files made, changed and removed without a trap
+    # xattrs: attributes the host keeps under another name, or not at all
+    foreach(t diff change stress union names rewritten owners removed made noexec xattrs)
         add_test(NAME inguest_${t}
                  COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; u=$(mktemp -d); bash ${CMAKE_CURRENT_SOURCE_DIR}/inguest/${t}.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\" $u; r=$?; rm -rf $u; exit $r")
         set_tests_properties(inguest_${t} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+    # tasks kept on the supervisor's CPU are let go again, and never show
+    add_test(NAME colocate
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/colocate.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(colocate PROPERTIES SKIP_RETURN_CODE 77)
+    # mount propagation, every step against the kernel's own in a user namespace
+    add_test(NAME mount_prop
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(mount_prop PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # The macOS hypervisor backend. Needs the Hypervisor framework and -- because

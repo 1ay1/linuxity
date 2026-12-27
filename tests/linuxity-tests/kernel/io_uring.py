@@ -1,10 +1,10 @@
 """io_uring: set up real rings and push work through them.
 
 Sandboxes often refuse io_uring (Docker's default seccomp, Android's SELinux,
-linuxity -- io_uring work never passes through a syscall a tracer can see,
-so it would bypass path translation). Refusing is fine; what matters is
-refusing with ENOSYS/EPERM so liburing users fall back to plain syscalls,
-and never half-working.
+linuxity before it looked through what a ring is given: io_uring work never
+passes through a syscall a tracer can rewrite). Refusing is fine; what
+matters is refusing with ENOSYS/EPERM so liburing users fall back to plain
+syscalls, and never half-working.
 """
 import ctypes
 import errno

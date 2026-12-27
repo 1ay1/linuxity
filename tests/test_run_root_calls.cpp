@@ -22,6 +22,7 @@ static const char* kSrc = R"(
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/msg.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -107,6 +108,23 @@ static int mounts(void) {
   struct statx sy;
   OK(34, mount("/m", "/n", 0, MS_BIND, 0) == 0 && statx(AT_FDCWD, "/n", 0, 0x4000, &sy) == 0);
   OK(34, sy.stx_mnt_id != sx.stx_mnt_id);
+  /* on the file an fd holds, by its name in /proc (bubblewrap's way); never
+     on such a name itself, which is gone with the fd */
+  char by[64];
+  syscall(SYS_close_range, 3, ~0u, 0);           /* (whatever the test's own runner left open) */
+  OK(35, close(open("/m/a", O_CREAT | O_WRONLY, 0600)) == 0 && close(open("/m/b", O_CREAT | O_WRONLY, 0600)) == 0);
+  int held = open("/m/a", O_RDONLY);
+  snprintf(by, sizeof by, "/proc/self/fd/%d", held);
+  int name = open(by, O_PATH | O_NOFOLLOW);
+  OK(35, held >= 0 && name >= 0);
+  snprintf(by, sizeof by, "/proc/self/fd/%d", name);
+  ERR(36, mount("/m/b", by, 0, MS_BIND, 0), ENOENT);
+  snprintf(by, sizeof by, "/proc/%d/fd/%d", getpid(), name);
+  ERR(36, mount("/m/b", by, 0, MS_BIND, 0), ENOENT);
+  snprintf(by, sizeof by, "/proc/self/fd/%d", held);
+  OK(37, mount("/m/b", by, 0, MS_BIND, 0) == 0 && umount("/m/a") == 0);
+  close(name);
+  close(held);
   return 0;
 }
 
@@ -162,9 +180,21 @@ static int views(void) {
   OK(60, mknod("/node", S_IFCHR | 0600, makedev(1, 3)) == 0);
   ERR(60, setxattr("/node", "user.t", "1", 1, 0), EPERM);
   ERR(60, getxattr("/node", "user.t", 0, 0), ENODATA);
-  ERR(61, access("/proc/sys/kernel/msgmni", W_OK), EACCES);
-  ERR(61, open("/proc/sys/kernel/msgmni", O_WRONLY), EACCES);
-  OK(61, access("/proc/sys/kernel/msgmni", R_OK) == 0 && access("/proc/sys/kernel/hostname", W_OK) == 0);
+  ERR(61, access("/proc/sys/kernel/shmmni", W_OK), EACCES);
+  ERR(61, open("/proc/sys/kernel/shmmni", O_WRONLY), EACCES);
+  OK(61, access("/proc/sys/kernel/shmmni", R_OK) == 0 && access("/proc/sys/kernel/hostname", W_OK) == 0);
+  /* msgmni is root's to lower, and then holds */
+  {
+    int fd = open("/proc/sys/kernel/msgmni", O_WRONLY);
+    OK(66, access("/proc/sys/kernel/msgmni", W_OK) == 0 && fd >= 0 && write(fd, "2\n", 2) == 2 && close(fd) == 0);
+    int a = msgget(IPC_PRIVATE, 0600), b = msgget(IPC_PRIVATE, 0600);
+    OK(66, a >= 0 && b >= 0);
+    ERR(66, msgget(IPC_PRIVATE, 0600), ENOSPC);
+    OK(66, msgctl(a, IPC_RMID, 0) == 0 && msgctl(b, IPC_RMID, 0) == 0);
+    char v[16] = {0};
+    fd = open("/proc/sys/kernel/msgmni", O_RDONLY);
+    OK(66, fd >= 0 && read(fd, v, sizeof v - 1) == 2 && v[0] == '2' && close(fd) == 0);
+  }
   mkdir("/u", 0755);
   OK(62, chdir("/u") == 0 && mount("none", "/u", "tmpfs", 0, 0) == 0);
   OK(62, umount("/u") == 0);
@@ -178,6 +208,83 @@ static int views(void) {
   OK(64, name_to_handle_at(AT_FDCWD, "/hf", &fh.h, &mount_id, 0) == 0);
   ERR(65, open_by_handle_at(p[0], &fh.h, O_RDONLY), ESTALE);
   OK(65, open_by_handle_at(AT_FDCWD, &fh.h, O_RDONLY) >= 0);
+  /* security.* is root's to set (the host keeps it under another name), and
+     reads back under its own: by path, in the list, and on a link */
+  char xb[256];
+  if (setxattr("/hf", "security.t", "12", 2, 0) != 0 && errno == ENOTSUP) return 0;   /* (a host without attributes) */
+  OK(66, getxattr("/hf", "security.t", xb, sizeof xb) == 2 && !memcmp(xb, "12", 2));
+  long n = listxattr("/hf", xb, sizeof xb);
+  int seen = 0;
+  for (long i = 0; i < n; i += (long)strlen(xb + i) + 1) seen += !strcmp(xb + i, "security.t");
+  OK(66, seen == 1 && listxattr("/hf", 0, 0) == n);
+  OK(67, symlink("/hf", "/hl") == 0 && lsetxattr("/hl", "security.l", "1", 1, 0) == 0);
+  OK(67, lgetxattr("/hl", "security.l", xb, sizeof xb) == 1 && llistxattr("/hl", xb, sizeof xb) == 11 && !strcmp(xb, "security.l"));
+  ERR(68, lgetxattr("/hl", "security.t", xb, sizeof xb), ENODATA);
+  /* a POSIX ACL is kept and read back; the group bits are its mask, chmod
+     writes into it, one that says no more than a mode is none, and one out
+     of order is refused */
+  struct { unsigned ver; struct { unsigned short tag, perm; unsigned id; } e[5]; } acl = {2,
+      {{1, 6, ~0u}, {2, 7, 1234}, {4, 4, ~0u}, {0x10, 5, ~0u}, {0x20, 4, ~0u}}}, back;
+  struct stat st;
+  const char* an = "system.posix_acl_access";
+  ERR(70, getxattr("/hf", an, &back, sizeof back), ENODATA);
+  OK(70, setxattr("/hf", an, &acl, sizeof acl, 0) == 0);
+  OK(71, getxattr("/hf", an, &back, sizeof back) == sizeof acl && !memcmp(&acl, &back, sizeof acl));
+  OK(71, stat("/hf", &st) == 0 && (st.st_mode & 0777) == 0654);
+  n = listxattr("/hf", xb, sizeof xb);
+  for (seen = 0, n = n < 0 ? 0 : n; n > 0; ) { long l = (long)strlen(xb) + 1; seen += !strcmp(xb, an); memmove(xb, xb + l, (size_t)(n -= l)); }
+  OK(72, seen == 1);
+  OK(73, chmod("/hf", 0640) == 0 && getxattr("/hf", an, &back, sizeof back) == sizeof acl);
+  OK(73, back.e[0].perm == 6 && back.e[1].perm == 7 && back.e[2].perm == 4 && back.e[3].perm == 4 && back.e[4].perm == 0);
+  acl.e[1] = acl.e[2]; acl.e[2] = acl.e[4]; acl.e[0].perm = 7;
+  OK(74, setxattr("/hf", an, &acl, 4 + 3 * 8, 0) == 0);
+  ERR(74, getxattr("/hf", an, &back, sizeof back), ENODATA);
+  OK(74, stat("/hf", &st) == 0 && (st.st_mode & 0777) == 0744);
+  acl.e[0].tag = 4;
+  ERR(75, setxattr("/hf", an, &acl, 4 + 3 * 8, 0), EINVAL);
+  ERR(75, setxattr("/hf", "system.posix_acl_default", &acl, 4 + 3 * 8, 0), EINVAL);
+  OK(76, removexattr("/hf", an) == 0);
+  return 0;
+}
+
+/* fs.protected_symlinks and protected_hardlinks, between the guest's own
+   users: a link another user left in a sticky directory anyone may write is
+   followed by nobody but that user, root included, unless it is the
+   directory owner's; and nobody makes a second name for a file that is not
+   theirs and that they couldn't read and write anyway. */
+static int links(void) {
+  char on = '0';
+  int fd = open("/proc/sys/fs/protected_symlinks", O_RDONLY);
+  if (fd >= 0) { if (read(fd, &on, 1) != 1) on = '0'; close(fd); }
+  if (on == '0') return 0;
+  OK(80, mkdir("/st", 0755) == 0 && chmod("/st", 01777) == 0);
+  OK(80, close(open("/st/f", O_CREAT | O_WRONLY, 0600)) == 0);
+  OK(80, symlink("/st/f", "/st/l") == 0 && lchown("/st/l", 1000, 1000) == 0);
+  ERR(81, open("/st/l", O_RDONLY), EACCES);
+  struct stat st;
+  ERR(81, stat("/st/l", &st), EACCES);
+  OK(81, lstat("/st/l", &st) == 0 && S_ISLNK(st.st_mode));
+  OK(82, lchown("/st/l", 0, 0) == 0 && (fd = open("/st/l", O_RDONLY)) >= 0 && close(fd) == 0);
+  OK(82, chmod("/st", 0777) == 0 && lchown("/st/l", 1000, 1000) == 0);
+  OK(82, (fd = open("/st/l", O_RDONLY)) >= 0 && close(fd) == 0);
+  for (int pass = 0; pass < 2; ++pass) {
+    /* first a file of root's the user can't touch, then one anyone may write */
+    OK(83, chmod("/st/f", pass ? 0666 : 0600) == 0);
+    pid_t p = fork();
+    OK(83, p >= 0);
+    if (p == 0) {
+      if (setgid(1000) != 0 || setuid(1000) != 0) _exit(1);
+      const int r = link("/st/f", pass ? "/st/h1" : "/st/h0");
+      if (pass ? r != 0 : (r != -1 || errno != EPERM)) _exit(2);
+      if (!pass) {
+        const int f = open("/st/own", O_CREAT | O_WRONLY, 0600);
+        if (f < 0 || close(f) != 0 || link("/st/own", "/st/own2") != 0) _exit(3);
+      }
+      _exit(0);
+    }
+    int ws = 0;
+    OK(84 + pass, waitpid(p, &ws, 0) == p && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+  }
   return 0;
 }
 
@@ -188,6 +295,7 @@ int main(void) {
   if (!e) e = packet();
   if (!e) e = counter();
   if (!e) e = views();
+  if (!e) e = links();
   return e ? e : 77;
 }
 )";
@@ -205,7 +313,7 @@ int main() {
     if (*r == 77) { std::puts("run_root_calls: chattr flags, keyrings, mount facts, packet sockets, counters and the guest's own view of its files work, exit=77"); return 0; }
     std::printf("run_root_calls: FAILED: %s (exit=%d)\n",
                 *r < 20 ? "chattr flags" : *r < 30 ? "keyrings" : *r < 40 ? "mount facts" : *r < 50 ? "packet sockets"
-                : *r < 60 ? "counters" : "the guest's view (device xattrs, sysctl access, busy mounts, handles)", *r);
+                : *r < 60 ? "counters" : "the guest's view (device xattrs, sysctl access, busy mounts, handles, security.* attributes, ACLs, protected links)", *r);
     return 1;
 #endif
 }

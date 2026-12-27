@@ -2,7 +2,7 @@
 # scenario: jitwx
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 mmap = -ENOSYS | arm64 __ARM_NR_cacheflush answers the same as the host
 mmap = 1 | mmap an anonymous RW page for code
 mprotect = 0 | mprotect the code page W -> X

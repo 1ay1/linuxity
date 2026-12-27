@@ -2,7 +2,7 @@
 # scenario: dirseek-proc
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 openat = 3 | /proc
 getdents64 = 1 | first batch is non-empty
 lseek = 1 | cursor advanced after a read

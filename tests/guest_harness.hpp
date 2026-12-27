@@ -80,6 +80,24 @@ inline void remove_tree(const GuestTree& g) {
     std::system(cmd.c_str());
 }
 
+// A guest that didn't build is a skip only on a host that can't build any.
+// Where an empty program does, the test's own source is wrong: say what gcc
+// says and fail, or the test goes on "passing" without ever running.
+inline void broken_guest(const char* test_name, const std::string& cmd, const std::string& csrc,
+                         const GuestTree& g, const char* flags = "-static -O2") {
+    const std::string probe = "echo 'int main(void){return 0;}' | gcc " + std::string{flags} +
+                              " -x c -o " + csrc + ".probe - 2>/dev/null";
+    const bool can = std::system(probe.c_str()) == 0;
+    std::remove((csrc + ".probe").c_str());
+    if (!can) return;
+    std::printf("%s: FAIL its guest program doesn't compile\n", test_name);
+    std::fflush(stdout);
+    (void)!std::system((cmd + " 2>&1").c_str());
+    std::remove(csrc.c_str());
+    remove_tree(g);
+    std::exit(1);
+}
+
 // Compile `src` into the guest tree at `g.exec`. Returns false if the host
 // cannot produce a static binary, having already printed the skip reason --
 // so a caller writes `if (!compile_guest(...)) return 0;`.
@@ -101,8 +119,9 @@ inline void remove_tree(const GuestTree& g) {
         std::fclose(f);
     }
     const std::string cmd = "gcc -static -O2 -o " + g.root + g.exec + " " +
-                            csrc + " 2>/dev/null";
-    const int rc = std::system(cmd.c_str());
+                            csrc;
+    const int rc = std::system((cmd + " 2>/dev/null").c_str());
+    if (rc != 0) broken_guest(test_name, cmd, csrc, g);
     std::remove(csrc.c_str());          // always, even on failure
     if (rc != 0) {
         std::printf("%s: skipped (no static glibc / gcc)\n", test_name);
@@ -140,8 +159,9 @@ inline void remove_tree(const GuestTree& g) {
         std::fclose(f);
     }
     const std::string cmd = "gcc " + std::string{flags} + " -o " + g.root +
-                            guest_path + " " + csrc + " 2>/dev/null";
-    const int rc = std::system(cmd.c_str());
+                            guest_path + " " + csrc;
+    const int rc = std::system((cmd + " 2>/dev/null").c_str());
+    if (rc != 0) broken_guest(test_name, cmd, csrc, g, flags);
     std::remove(csrc.c_str());
     if (rc != 0) {
         std::printf("%s: skipped (cannot build %s)\n", test_name,

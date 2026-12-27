@@ -22,52 +22,67 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 2u
+#define LX_IG_VERSION 8u
 
 /* Offsets from the region base (= the blob's first byte). */
-#define LX_IG_CODE_MAX    0x8000ULL    /* r-x */
-#define LX_IG_PROC_OFF    0x8000ULL    /* rw, 0x5000 (the event ring); then a guard */
-#define LX_IG_PROC_SIZE   0x5000ULL
-#define LX_IG_FDMAP_OFF   0x10000ULL   /* rw: fd -> what it is, by fd number */
+/* every part starts on 64 KB: the kernel maps and protects whole pages, and
+   those are 16 KB on newer Android phones, up to 64 KB on arm64 servers */
+#define LX_IG_CODE_MAX    0x10000ULL   /* r-x */
+#define LX_IG_PROC_OFF    0x10000ULL   /* rw (with the event ring); then a guard */
+#define LX_IG_PROC_SIZE   0x8000ULL
+#define LX_IG_FDMAP_OFF   0x20000ULL   /* rw: fd -> what it is, by fd number */
 #define LX_IG_FDS         1024u
 #define LX_IG_FD_PATH     224u
-#define LX_IG_STACKS_OFF  0x51000ULL   /* rw; the page before it is a guard */
+#define LX_IG_STACKS_OFF  0x70000ULL   /* rw; GUARD_SIZE before it is no access */
+#define LX_IG_GUARD_SIZE  0x10000ULL
 #define LX_IG_STACKS      4u
 #define LX_IG_STACK_SIZE  0x8000ULL
-#define LX_IG_UNION_OFF   0x71000ULL   /* rw: merged-directory listings in progress */
+#define LX_IG_UNION_OFF   0x90000ULL   /* rw: merged-directory listings in progress */
 #define LX_IG_UNIONS      16u
 #define LX_IG_BLOOM_BYTES 2048u
-#define LX_IG_VDIR_OFF    0x80000ULL   /* rw: dirs this process verified itself */
+#define LX_IG_VDIR_OFF    0xa0000ULL   /* rw: dirs this process verified itself */
 #define LX_IG_VDIRS       1024u
-#define LX_IG_TABLE_OFF   0x91000ULL   /* r--, MAP_SHARED */
-#define LX_IG_TABLE_SIZE  0x140000ULL
-#define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED, one page */
-#define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + 0x1000ULL)
+#define LX_IG_TABLE_OFF   0xb0000ULL   /* r--, MAP_SHARED */
+#define LX_IG_TABLE_SIZE  0x2c0000ULL
+#define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED */
+#define LX_IG_STATS_SIZE  0x10000ULL
+#define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + LX_IG_STATS_SIZE)
 /* The table file: the table, the stats page, then the blob's code, so a
    process can map all three itself. */
-#define LX_IG_BLOB_FILE_OFF (LX_IG_TABLE_SIZE + 0x1000ULL)
+#define LX_IG_BLOB_FILE_OFF (LX_IG_TABLE_SIZE + LX_IG_STATS_SIZE)
 
 /* A library linuxity rewrote ahead of time (runtime/linux/dso_patch.hpp)
    has its syscall sites already jumping to stubs of its own, and those map
    the region themselves at the process's first call: always here, so every
    such library in the process finds the same one without asking. High in
    the part of the address space every sanitizer leaves to the program, far
-   below where mmap hands out addresses. x86-64 only. */
+   below where mmap hands out addresses. */
 #if defined(__x86_64__)
 #define LX_IG_FIXED_BASE  0x7e9000000000ULL
+#else
+/* arm64 kernels are built for one of several address space sizes (39 bits on
+   most phones, 47 or 48 on most else): dso::fixed_base() picks by the host */
+#define LX_IG_FIXED_BASE_39 0x3e90000000ULL
+#define LX_IG_FIXED_BASE_47 0x7e9000000000ULL
+#define LX_IG_FIXED_BASE_48 0xfe9000000000ULL
 #endif
 /* What a rewritten library's stub calls: a jump at this offset of the blob,
-   which stays put from one build to the next. ecx carries the site's flags. */
+   which stays put from one build to the next. ecx carries the site's flags
+   on x86-64; on arm64 a loader's stub calls the next instruction instead. */
 #define LX_IG_ENTRY_OFF   0x40ULL
+#define LX_IG_ENTRY_LOADER_OFF 0x44ULL   /* arm64 */
 #define LX_IG_SITE_LOADER 1u    /* the site is in the dynamic loader: what it
                                    opens, it maps, so it gets the rewritten copy */
 /* ioctl(-1, LX_IG_ATTACH_CMD, base): "I mapped a region at base, fill in its
    process page". Answered by the supervisor; the host kernel says EBADF. */
 #define LX_IG_ATTACH_CMD  0x6c780001u
+/* ioctl(-1, LX_IG_PID_CMD, host pid): the guest pid of a process a wait of
+   ours returned, when stats.pids has no room for it. */
+#define LX_IG_PID_CMD     0x6c780002u
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    2u
+#define LX_IG_STUB_ABI    6u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -80,12 +95,16 @@
 #define LX_IG_DIR_SLOTS  32768u
 #define LX_IG_EXC_SLOTS  65536u
 #define LX_IG_PROBES     32u
+#define LX_IG_OWN_SLOTS  65536u  /* files with an owner or mode on record */
 #define LX_IG_EXC_BLOOM_WORDS 512u   /* 4 KB */
 #define LX_IG_CWD_SLOTS  256u    /* processes whose cwd the blob knows */
 #define LX_IG_CWD_MAX    256u    /* longer cwds: relative paths fall back */
-#define LX_IG_EVENTS     64u     /* fd events a process can hold unapplied */
+#define LX_IG_EVENTS     128u    /* fd events a process can hold unapplied */
 #define LX_IG_SUBSTS     512u    /* files with a rewritten copy (or known to need none) */
 #define LX_IG_SUBST_PATH 160u
+#define LX_IG_PIDS       2048u
+#define LX_IG_WAITED     64u
+#define LX_IG_NAMES      64u     /* files made and removed, not yet on record */
 
 /* The handler's "run the real syscall" answer. */
 #define LX_IG_FALLBACK   (-0x7fffffffffffffffLL - 1)
@@ -139,6 +158,18 @@ struct lx_ig_subst {
     char path[LX_IG_SUBST_PATH];
 };
 
+/* What the supervisor has on record for a guest path (a chown, a chmod the
+   host inode didn't take): the owner, and the mode where one is recorded.
+   Written under table.seq. hash 0: free. A record that went away stays as
+   root's with the host's mode, which is what no record means. */
+#define LX_IG_OWN_HOST_MODE 0xffffffffu
+struct lx_ig_own {
+    uint64_t hash;
+    uint32_t uid, gid;
+    uint32_t mode;     /* 07777 bits, or HOST_MODE: the inode's own */
+    uint32_t pad;
+};
+
 struct lx_ig_table {
     uint64_t magic;
     uint32_t version;
@@ -148,8 +179,18 @@ struct lx_ig_table {
     uint32_t n_mounts;
     uint32_t off_ops;  /* debug: ops the blob must leave to the trap (bit per op) */
     uint64_t key[2];   /* goes in the blob's syscalls' args 4 and 5 */
+    uint32_t host_owners;  /* a file with no owner on record is the host's, not root's */
+    uint32_t pid_ns;       /* pid namespaces are about: a pid is not one number to all */
+    uint32_t fork_ok; /* nothing counts processes: a fork is the host's to allow */
+    /* the host forbids these two, which every program calls as it starts
+       (Android's app filter does): ENOSYS, as the supervisor answers */
+    uint32_t no_robust_list, no_rseq;
+    uint32_t winsz_req;    /* the ioctl request for a terminal's size (0: none) */
     uint32_t tty_req[2]; /* the ioctl requests that ask "is this a terminal"
                             (abi/wire/fcntl.hpp names them; 0: none) */
+    uint32_t pid_top;    /* the highest guest pid given out so far (0: not kept): a
+                            higher one is nobody's */
+    uint32_t pad0;
     /* every exc hash sets bit (h & mask) and (h >> 32 & mask): a path no
        exception can match is ruled out without touching exc[] */
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
@@ -158,6 +199,7 @@ struct lx_ig_table {
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
     struct lx_ig_subst subst[LX_IG_SUBSTS];
+    struct lx_ig_own own[LX_IG_OWN_SLOTS];
 };
 
 /* An fd the blob changed, for the supervisor to replay into its table in
@@ -198,6 +240,7 @@ struct lx_ig_proc {
     uint32_t ids_ok;
     int32_t  pid;
     uint32_t uid, euid, gid, egid;
+    uint32_t fsuid, fsgid;   /* whom file permissions are judged for */
     /* While held_ok: bit fd of held[] is set when the supervisor's own
        table has anything for fd number `fd` of the owner (a path, a
        listing, ...). A number with its bit clear and no entry in the fd map
@@ -210,6 +253,13 @@ struct lx_ig_proc {
        child shares this page and has limits of its own. */
     uint32_t own_limits;
     uint64_t held[LX_IG_FDS / 64];
+    /* What /proc/self/exe leads to (0 bytes: ask the supervisor). The same
+       for as long as the image is, and exec drops this page with it. */
+    uint32_t exe_len, pad2;
+    char     exe[256];
+    /* Its wait4 is the supervisor's: it has threads (glibc's cancellation
+       looks at the pc a call blocks at), or traces another process. */
+    uint32_t no_wait, pad3;
     struct lx_ig_ev ev[LX_IG_EVENTS];
 };
 
@@ -244,6 +294,24 @@ struct lx_ig_fd {
     char path[LX_IG_FD_PATH];
 };
 
+/* The writable page of a rewritten library. The loader's of a new image is
+   where the supervisor, stopped with the process at its exec, leaves what
+   the process page is to hold: the start-up code copies it in, and needn't
+   ask (LX_IG_ATTACH_CMD). `base` is written last and names the region; 0:
+   nothing was left. */
+#define LX_IG_MAIL_MAGIC  0x4c49414d5846584cULL
+#define LX_IG_MAIL_PROC   704u     /* bytes of lx_ig_proc, all that is before ev[] */
+#define LX_IG_MAIL_FDS    13u
+struct lx_ig_mail {
+    uint32_t state;    /* of the start-up code: 0 new, 1 there, 2 never, 3 at it */
+    uint32_t pad;
+    uint64_t magic;    /* the file has it: this is such a page */
+    uint64_t base;
+    uint32_t n_fds, pad2;
+    unsigned char proc[LX_IG_MAIL_PROC];
+    struct lx_ig_fd fds[LX_IG_MAIL_FDS];   /* seq: the fd number each is for */
+};
+
 /* A merged (upper + lower) directory listing the blob is serving, at
    base + LX_IG_UNION_OFF. It produces exactly the entries, order, inodes
    and d_off cookies the supervisor's own union would, so either side can
@@ -263,12 +331,33 @@ struct lx_ig_union {
 
 /* Shared by every process, at base + LX_IG_STATS_OFF (the page after the
    table in the same file, mapped writable). */
+/* A name the blob made or removed. The supervisor puts it on record (whose a
+   new file is; that a removed one's record is gone) before it handles any
+   trapped call; until then a stat finds the owner here, by inode. `state` is
+   index << 2 | LX_IG_NAME_*, 0 for a slot nobody has. */
+enum { LX_IG_NAME_BUSY = 1, LX_IG_NAME_DONE = 2, LX_IG_NAME_NOOP = 3 };
+enum { LX_IG_NAME_MADE = 1, LX_IG_NAME_GONE = 2 };
+struct lx_ig_name {
+    uint32_t state;
+    uint16_t op, len;
+    uint64_t dev, ino;
+    uint32_t uid, gid;
+    char     path[LX_IG_FD_PATH];
+};
 struct lx_ig_stats {
     uint64_t hits;      /* calls answered in the guest */
     uint32_t evsum;     /* bumped with any ev[] */
     uint32_t pad;
     uint32_t ev[LX_IG_CWD_SLOTS];   /* bumped when a process (by tgid) logs an fd event */
     uint32_t gate[512];  /* debug (table.off_ops bit 31): host calls the blob made, by nr */
+    /* Guest processes by host pid (host << 32 | guest) and by guest pid
+       (guest << 32 | host), at the pid's own index and on for PROBES slots.
+       Written by the supervisor. One that isn't here is asked about. */
+    uint64_t pids[LX_IG_PIDS], gpids[LX_IG_PIDS];
+    uint32_t waited_wr, pad2;            /* guest pids the blob's waits returned */
+    int32_t  waited[LX_IG_WAITED];
+    uint32_t names_wr, names_rd;         /* names[]: taken (blob), on record (supervisor) */
+    struct lx_ig_name names[LX_IG_NAMES];
 };
 
 /* At offset 0 of the blob; offsets are from the blob start. */
@@ -282,6 +371,10 @@ struct lx_ig_header {
     uint32_t boot;         /* [boot, boot_end): the start-up code a rewritten */
     uint32_t boot_end;     /* library carries; self-contained */
     uint32_t boot_probe;   /* its one read that may fault (see ig_fixup_fault) */
+    /* The blob's wait4: from wait_start until the kernel has it, a process
+       told to leave its waits to the supervisor (no_wait) goes to wait_bail
+       instead; wait_done is right after the syscall instruction. */
+    uint32_t wait_start, wait_done, wait_bail;
 };
 
 /* static_cast under C++ so the header stays clean with -Wold-style-cast. */

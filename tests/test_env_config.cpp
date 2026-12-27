@@ -6,11 +6,16 @@
 #include "linuxity/env/config.hpp"
 #include "linuxity/env/json_read.hpp"
 #include "linuxity/env/passwd.hpp"
+#include "linuxity/env/backup.hpp"
+#include "linuxity/env/catalog.hpp"
+#include "linuxity/env/digest.hpp"
 #include "linuxity/env/store.hpp"
+#include "linuxity/kernel/journal_tail.hpp"
 #include "linuxity/env/vibe_edit.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <unistd.h>
 
@@ -212,6 +217,107 @@ void test_store() {
     (void)remove_tree(rootfs);
 }
 
+// Nothing an environment holds is gone before what replaces it is there.
+void test_store_keeps() {
+    const std::string home = "/tmp/lx-test-keep-" + std::to_string(::getpid());
+    (void)remove_tree(home);
+    Store s{home};
+    const std::string st = s.staging("box");
+    (void)mkdirs(st + "/rootfs/etc");
+    (void)mkdirs(st + "/upper");
+    (void)write_file_atomic(st + "/rootfs/etc/os-release", "PRETTY_NAME=Test\n");
+    (void)write_file_atomic(st + "/env.vibe", Store::template_text("box", "rootfs"));
+    check(!s.has("box") && s.names().empty(), "an environment being made isn't one yet");
+    check(s.publish(st, "box").empty() && s.has("box"), "published whole");
+    const std::string upper = s.default_upper("box");
+
+    (void)write_file_atomic(upper + "/work", "mine");
+    check(s.reset("box", "before-reset").empty() && !exists(upper + "/work"), "reset");
+    check(slurp(s.snapshots_dir("box") + "/before-reset/work").value_or("") == "mine", "reset --keep keeps the changes as a snapshot");
+    (void)write_file_atomic(upper + "/later", "x");
+    check(s.restore("box", "before-reset", "before-restore").empty(), "restore");
+    check(slurp(upper + "/work").value_or("") == "mine" && exists(s.snapshots_dir("box") + "/before-restore/later"),
+          "restore --keep keeps what it replaced");
+
+    // killed between the two renames of a swap: the old state is found again
+    check(::rename(upper.c_str(), (upper + ".before").c_str()) == 0, "(set up a swap cut short)");
+    check(s.load("box").ok() && slurp(upper + "/work").value_or("") == "mine", "a swap cut short is undone");
+
+    // the trash
+    check(s.to_trash("box").empty() && !s.has("box") && s.trash().size() == 1, "deleted to the trash");
+    const std::string id = s.trash().empty() ? "" : s.trash()[0].id;
+    check(!s.untrash("../x", "").empty() && !s.untrash(id, "a/b").empty(), "bad trash names are refused");
+    check(s.untrash(id, "back").empty() && s.has("back") && s.trash().empty(), "and had back, under another name");
+    check(slurp(s.default_upper("back") + "/work").value_or("") == "mine", "with everything in it");
+    check(s.to_trash("back").empty(), "(deleted again)");
+    s.sweep(0);
+    check(s.trash().size() == 1, "the trash keeps what is newer than asked");
+    s.sweep(std::numeric_limits<std::int64_t>::max());
+    check(s.trash().empty(), "and lets go of what is older");
+
+    // a making that died, and a settings file that is gone
+    (void)mkdirs(s.envs_dir() + "/.dead.making.999999999/rootfs");
+    (void)mkdirs(s.dir("found") + "/rootfs/etc");
+    s.sweep(0);
+    s.mend();
+    check(!exists(s.envs_dir() + "/.dead.making.999999999"), "what a killed `new` left is swept");
+    check(s.has("found") && s.load("found").ok(), "an environment without settings gets them back");
+
+    // a backup: whole, checked, and noticed when it isn't
+    (void)mkdirs(s.default_upper("found"));
+    (void)write_file_atomic(s.default_upper("found") + "/kept", "v");
+    (void)mkdirs(s.dir("found") + "/rootfs/usr/" + std::string(120, 'n'));
+    check(::symlink("os-release", (s.dir("found") + "/rootfs/etc/link").c_str()) == 0, "(a symlink)");
+    const std::string file = home + "/b.lxb";
+    int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const auto w = backup::write(s, "found", fd);
+    ::close(fd);
+    check(w.error.empty() && w.entries > 5, "backup written");
+    check(backup::check(file).error.empty() && backup::check(file).name == "found", "and found whole");
+    {   // unpacked and summed in one pass over it (a backup is many gzip members)
+        Sha256 sum;
+        archive::Watch watch;
+        std::uint64_t read = 0, size = 0, calls = 0;
+        watch.tap = [&](const char* p, std::size_t n) { sum.update(p, n); };
+        watch.progress = [&](std::uint64_t, std::uint64_t r, std::uint64_t sz, std::uint64_t) { read = r; size = sz; ++calls; };
+        const auto r = archive::extract(file, home + "/unpacked", {}, {}, {}, &watch);
+        check(r.error.empty() && r.ended && watch.tapped && sum.hex() == file_digest(file, "sha256"), "the digest taken while unpacking is the file's");
+        check(calls > 0 && size > 0 && read == size && r.bytes > 0, "and its progress ends at the file's size");
+        check(slurp(home + "/unpacked/upper/kept").value_or("") == "v", "with the files there");
+        (void)remove_tree(home + "/unpacked");
+    }
+    const auto got = backup::recover(s, file, "again", false);
+    check(got.error.empty() && slurp(s.default_upper("again") + "/kept").value_or("") == "v" &&
+              is_dir(s.dir("again") + "/rootfs/usr/" + std::string(120, 'n')) && exists(s.dir("again") + "/rootfs/etc/link") &&
+              s.load("again").config.name == "again", "recovered under a new name, long names and links too");
+    check(!backup::recover(s, file, "again", false).error.empty(), "never over an environment that is there");
+    check(backup::recover(s, file, "again", true).name == "again-2" && s.has("again-2") && s.remove("again-2").empty(), "unless asked for the next free name");
+    const std::string all = slurp(file).value_or("");
+    for (const std::size_t cut : {all.size() - 1, all.size() - 40, all.size() / 2, std::size_t{100}}) {
+        (void)write_file_atomic(file, all.substr(0, cut));
+        check(!backup::check(file).error.empty() && !backup::recover(s, file, "half", false).error.empty() && !exists(s.dir("half")),
+              "a backup cut short is refused, and leaves nothing");
+    }
+    std::string bad = all;
+    bad[bad.size() / 2] = static_cast<char>(bad[bad.size() / 2] ^ 0x40);
+    (void)write_file_atomic(file, bad);
+    check(!backup::check(file).error.empty() && !backup::recover(s, file, "half", false).error.empty() && !exists(s.dir("half")),
+          "so is one with a flipped bit");
+    (void)write_file_atomic(file, "hello");
+    check(!backup::recover(s, file, "half", false).error.empty(), "and what is no backup at all");
+    check(list_dir(s.envs_dir()) == std::vector<std::string>({".trash", "again", "found"}), "nothing half-made is left behind");
+
+    // a journal's torn end
+    const std::string j = home + "/journal";
+    (void)write_file_atomic(j, "/a\n/b\n/usr/li");
+    lx::kernel::JournalTail::mend(j);
+    check(slurp(j).value_or("") == "/a\n/b\n", "half a line at a journal's end is cut off");
+    (void)write_file_atomic(j, std::string{"/a\n"} + std::string(64, '\0'));
+    lx::kernel::JournalTail::mend(j);
+    check(slurp(j).value_or("") == "/a\n", "and the zeroes of a power cut");
+    (void)remove_tree(home);
+}
+
 void test_schema() {
     const auto v = parse_json(schema_json());
     check(v.has_value(), "schema is valid json");
@@ -221,9 +327,52 @@ void test_schema() {
     check(c && c->get("system") && c->get("system")->str("hostname") == "x", "config as json");
 }
 
+// The catalog: where today's build of an image is, and its checksum among
+// the forms publishers list them in.
+void test_catalog() {
+    using namespace lx::env;
+    const std::string lxc = "alpine;edge;arm64;default;20261225_13:00;/images/alpine/edge/arm64/default/20261225_13:00/\n"
+                            "debian;trixie;amd64;default;20261225_05:24;/images/debian/trixie/amd64/default/20261225_05:24/\n"
+                            "debian;trixie;arm64;cloud;20261225_05:24;/images/debian/trixie/arm64/cloud/20261225_05:24/\n"
+                            "debian;trixie;arm64;default;20261225_05:24;/images/debian/trixie/arm64/default/20261225_05:24/\n";
+    check(pick_build(lxc, "debian;trixie;arm64;default;") == "/images/debian/trixie/arm64/default/20261225_05:24/", "a build in a list of them");
+    check(pick_build(lxc, "debian;sid;arm64;default;").empty(), "a build that isn't listed");
+    check(pick_build("# Latest as of Sun\n20261220T234601Z/stage3-arm64-openrc-20261220T234601Z.tar.xz 247971820\n", "stage3-arm64-openrc-") ==
+              "20261220T234601Z/stage3-arm64-openrc-20261220T234601Z.tar.xz", "a build named with its size after it");
+    check(pick_build("2a8f  chimera-linux-aarch64-ROOTFS-20261103-bootstrap.tar.gz\na15c  chimera-linux-aarch64-ROOTFS-20261103-full.tar.gz\n",
+                     "chimera-linux-aarch64-ROOTFS-") == "chimera-linux-aarch64-ROOTFS-20261103-bootstrap.tar.gz", "a build in a list of checksums");
+    check(pick_build("x;y;/images/../../etc/\n", "x;y;").empty() && pick_build("x;y;/a/$(id)/\n", "x;y;").empty(), "a name that would lead elsewhere is refused");
+    check(with_build("https://h{}rootfs.tar.xz", "/a/b/") == "https://h/a/b/rootfs.tar.xz", "the build in an address");
+
+    const std::string h64(64, 'a'), other(64, 'b');
+    check(checksum_in(h64 + "\n", "f.tar") == h64, "a checksum alone");
+    check(checksum_in("D41D8CD98F00B204E9800998ECF8427E  whatever\n", "f.tar") == "d41d8cd98f00b204e9800998ecf8427e", "the one line of a file's own checksum");
+    check(checksum_in(other + "  rootfs.squashfs\n" + h64 + "  rootfs.tar.xz\n", "rootfs.tar.xz") == h64, "sha256sum's list");
+    check(checksum_in(other + " *a.tar.gz\n" + h64 + " *b.tar.gz\n", "b.tar.gz") == h64, "sha256sum's list, binary marks");
+    check(checksum_in("# f.wsl: 1 bytes\nSHA256 (other.wsl) = " + other + "\nSHA256 (f.wsl) = " + h64 + "\n", "f.wsl") == h64, "BSD's form");
+    check(checksum_in("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n# SHA256 HASH\n" + h64 + "  s.tar.xz\n-----BEGIN PGP SIGNATURE-----\nabc\n", "s.tar.xz") == h64,
+          "a signed list");
+    check(checksum_in(other + "  a\n" + other + "  b\n", "c").empty() && checksum_in("<html>not found</html>\n", "c").empty(), "a list without the file gives nothing");
+
+    // every image: an address, a way to check it, a name to keep it under that is its own
+    std::vector<std::string> names;
+    for (const auto& i : kImages) {
+        const std::string id = std::string{i.distro} + ":" + std::string{i.version} + " " + std::string{i.arch};
+        check(i.url.starts_with("https://") && (!i.checksum.empty() || !i.checksum_url.empty()), ("an address and a checksum: " + id).c_str());
+        check(i.index.empty() == (i.url.find("{}") == std::string_view::npos) && i.index.empty() == i.pick.empty(), ("an index where the address has a gap: " + id).c_str());
+        check(!i.setup.empty() && i.size_mb > 0 && !i.title.empty() && !i.note.empty(), ("the rest of it: " + id).c_str());
+        if (i.arch == kHostArch) names.push_back(image_file_name(i));
+    }
+    for (std::size_t a2 = 0; a2 < names.size(); ++a2)
+        for (std::size_t b2 = a2 + 1; b2 < names.size(); ++b2) check(names[a2] != names[b2], ("two images kept under one name: " + names[a2]).c_str());
+    check(find_image("ubuntu") && find_image("ubuntu")->version == "24.04" && find_image("ubuntu:26.04") && find_image("debian:12") && !find_image("debian:99"),
+          "an image by its distribution, or that and a version");
+}
+
 }  // namespace
 
 int main() {
+    test_catalog();
     test_parse_full();
     test_defaults();
     test_errors();
@@ -231,6 +380,7 @@ int main() {
     test_passwd();
     test_json_read();
     test_store();
+    test_store_keeps();
     test_schema();
     if (failures) {
         std::fprintf(stderr, "env_config: %d failure(s)\n", failures);

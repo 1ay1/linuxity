@@ -1,9 +1,9 @@
 // linuxity/host/tmpdir.hpp
 //
 // Where the runtime keeps its own scratch (private /tmp, ephemeral upper,
-// shm fallback, temp virtual files). /tmp where it is writable; otherwise
-// $LINUXITY_TMPDIR or $TMPDIR. An Android app has no writable /tmp at all,
-// so it passes its cache dir.
+// shm fallback, temp virtual files). $LINUXITY_TMPDIR or $TMPDIR where one is
+// set and writable; otherwise /tmp. An Android app has no writable /tmp at
+// all, so it passes a directory in its own files.
 #pragma once
 
 #include <cstdlib>

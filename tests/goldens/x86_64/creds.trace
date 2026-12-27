@@ -2,7 +2,7 @@
 # scenario: creds
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 getuid = 1 | uid is valid
 geteuid = 1 | euid is valid
 getgid = 1 | gid is valid

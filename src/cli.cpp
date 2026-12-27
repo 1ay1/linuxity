@@ -10,6 +10,7 @@
 // Re-runs of ourselves use hidden verbs that main.cpp handles: `__up ENV`
 // (the instance) and `__run ENV FLAGS -- CMD` (a one-off foreground run).
 #include "linuxity/env/archive.hpp"
+#include "linuxity/env/backup.hpp"
 #include "linuxity/env/catalog.hpp"
 #include "linuxity/env/config.hpp"
 #include "linuxity/env/control.hpp"
@@ -30,6 +31,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -45,7 +47,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -150,6 +154,7 @@ struct Conn {
     // Set instead of fd where this host runs no background instances: a
     // session is then a foreground run of this environment (run_session).
     std::string foreground_env;
+    std::string name;       // the environment it is a connection to
     ~Conn() { if (fd >= 0) ::close(fd); }
 };
 
@@ -166,6 +171,7 @@ bool connect_env(const std::string& name, Conn& c) {
     c.fd = control::connect_to(s.socket_path(name));
     if (c.fd < 0) return false;
     c.in.reset(c.fd);
+    c.name = name;
     return true;
 }
 
@@ -189,9 +195,35 @@ bool ensure_up(const std::string& name, Conn& c) {
         ::_exit(127);
     }
     int st = 0;
-    ::waitpid(pid, &st, 0);
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return false;
-    return connect_env(name, c);
+    // (it listens by now; a moment's patience costs nothing where it does,
+    // and is the difference where its backlog was full for an instant)
+    for (int k = 0; k < 200; ++k) {
+        if (connect_env(name, c)) return true;
+        ::usleep(10000);
+    }
+    fail(name + " started but does not answer");
+    return false;
+}
+
+// The first thing asked of an instance just connected to. One that was on
+// its way down took the connection and never answered: that used to be
+// "lost the connection to the instance" for whoever asked at that moment.
+// It is waited out (it holds its lock until it is gone), started again, and
+// asked once more.
+std::optional<JValue> request_up(Conn& c, const std::string& line, const std::vector<int>& fds = {}) {
+    auto r = request(c, line, fds);
+    if (r || c.fd < 0 || c.name.empty()) return r;
+    const std::string name = c.name;
+    ::close(c.fd);
+    c.fd = -1;
+    if (const int lk = ::open((Store{}.run_dir(name) + "/lock").c_str(), O_RDONLY | O_CLOEXEC); lk >= 0) {
+        for (int k = 0; k < 4000 && ::flock(lk, LOCK_SH | LOCK_NB) != 0; ++k) ::usleep(2500);
+        ::close(lk);
+    }
+    if (!ensure_up(name, c)) return std::nullopt;
+    return request(c, line, fds);
 }
 
 bool need_running(const std::string& name, Conn& c) {
@@ -313,13 +345,13 @@ int run_session(Conn& c, std::vector<std::string> argv, const std::string& user,
         if (::tcgetattr(0, &t) == 0) (void)::tcsetattr(slave, TCSANOW, &t);
         fds = {slave};
         j.kv("fds", 1);
-        const auto r = request(c, j.end().take(), fds);
+        const auto r = request_up(c, j.end().take(), fds);
         ::close(slave);
         if (print_reply(r)) { ::close(master); return 1; }
     } else {
         fds = {in_fd, out_fd, 2};
         j.kv("fds", 3);
-        if (print_reply(request(c, j.end().take(), fds))) return 1;
+        if (print_reply(request_up(c, j.end().take(), fds))) return 1;
     }
 
     // wait for {"event":"exit"}; relay the terminal meanwhile
@@ -342,7 +374,17 @@ int run_session(Conn& c, std::vector<std::string> argv, const std::string& user,
     }
     bool stdin_open = tty;
     int code = 255;
-    for (;;) {
+    // A program that is over at once (`true`, a command not found) has its
+    // exit on the way before the reply to the spawn is read here, and the
+    // two come in one read: the event is in the reader already, where a
+    // poll() of the socket never sees it. That was `lx` waiting for ever,
+    // now and then, on a busy machine. What is read is looked at first.
+    bool over = false;
+    for (std::string line; c.in.next(line);) {
+        const auto ev = parse_json(line);
+        if (ev && ev->str("event") == "exit") { code = static_cast<int>(ev->num("code")); over = true; }
+    }
+    while (!over) {
         ::pollfd p[4] = {{c.fd, POLLIN, 0}, {master, POLLIN, 0},
                          {stdin_open ? 0 : -1, POLLIN, 0}, {sfd, POLLIN, 0}};
         if (::poll(p, 4, -1) < 0) { if (errno == EINTR) continue; break; }
@@ -529,15 +571,30 @@ int cmd_svc(int argc, char** argv) {
     return 0;
 }
 
-int cmd_down(int argc, char** argv) {
-    if (argc < 3) return fail("usage: linuxity stop <env>");
+// Stop a running environment and wait until it is gone. False: it wasn't running.
+bool stop_instance(const std::string& name, bool* refused = nullptr) {
     Conn c;
-    if (!connect_env(argv[2], c)) { std::printf("%s is not running\n", argv[2]); return 0; }
-    if (print_reply(request(c, R"({"op":"down"})"))) return 1;
-    // the instance closes the socket once it is gone
+    if (!connect_env(name, c)) return false;
+    const bool no = print_reply(request(c, R"({"op":"down"})"));
+    if (refused) *refused = no;
+    if (no) return true;
+    // it closes the socket as it goes, and is gone when it has let go of its
+    // lock: only then does the next `lx` start a new one instead of finding
+    // this one "already running"
     std::string line;
     while (c.in.read_line(line)) {}
-    return 0;
+    if (const int fd = ::open((Store{}.run_dir(name) + "/lock").c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+        for (int k = 0; k < 2000 && ::flock(fd, LOCK_SH | LOCK_NB) != 0; ++k) ::usleep(2500);
+        ::close(fd);
+    }
+    return true;
+}
+
+int cmd_down(int argc, char** argv) {
+    if (argc < 3) return fail("usage: linuxity stop <env>");
+    bool refused = false;
+    if (!stop_instance(argv[2], &refused)) { std::printf("%s is not running\n", argv[2]); return 0; }
+    return refused ? 1 : 0;
 }
 
 int cmd_logs(int argc, char** argv) {
@@ -752,10 +809,16 @@ elif command -v adduser >/dev/null 2>&1; then
   adduser -D -s "$LX_SHELL" "$U"
   created=1
 else
-  say "the image has neither useradd nor adduser"; exit 1
+  # the smallest images come without the tools that make users
+  say "installing the tools that make users (shadow)"
+  lx_pkg_install shadow >/dev/null 2>&1 || lx_pkg_install shadow-utils >/dev/null 2>&1 || true
+  command -v useradd >/dev/null 2>&1 || { say "the image has neither useradd nor adduser, and they could not be installed"; exit 1; }
+  useradd -m -U -s "$LX_SHELL" "$U" 2>/dev/null || useradd -m -g "$U" -s "$LX_SHELL" "$U"
+  created=1
 fi
 
-H=$(awk -F: -v u="$U" '$1==u{print $6}' /etc/passwd)
+# (its home, as /etc/passwd has it; in sh: not every image has awk)
+H=$(while IFS=: read -r n _ _ _ _ h _; do if [ "$n" = "$U" ]; then printf '%s\n' "$h"; break; fi; done < /etc/passwd)
 if [ -n "$H" ] && [ ! -d "$H" ]; then mkdir -p "$H"; fi
 [ -n "$H" ] && chown "$U" "$H" && chmod 0700 "$H"
 
@@ -765,12 +828,32 @@ elif [ "$created" = 1 ]; then
   passwd -d "$U" >/dev/null 2>&1 || true
 fi
 
-if [ "$LX_SUDO" = 1 ]; then
-  if ! command -v sudo >/dev/null 2>&1; then
-    say "installing sudo"
-    lx_pkg_install sudo || { say "sudo could not be installed"; exit 1; }
+if [ "$LX_SUDO" = 1 ] && ! command -v sudo >/dev/null 2>&1 && ! command -v doas >/dev/null 2>&1 && command -v emerge >/dev/null 2>&1; then
+  # Gentoo builds it from source, after fetching its recipes: minutes, and the user's to start
+  say "no sudo in a Gentoo image, and building it takes a while: as root (lx -u root), \`emerge-webrsync && emerge app-admin/sudo\`, then \`linuxity user add $U\` again"
+  LX_SUDO=0
+  how=none
+fi
+if [ "$LX_SUDO" = 1 ] && ! command -v sudo >/dev/null 2>&1 && ! command -v doas >/dev/null 2>&1; then
+  say "installing sudo"
+  # (a distribution without sudo has doas: Chimera)
+  lx_pkg_install sudo 2>/dev/null || lx_pkg_install opendoas || { say "neither sudo nor doas could be installed"; exit 1; }
+fi
+if [ "$LX_SUDO" = 1 ] && ! command -v sudo >/dev/null 2>&1; then
+  command -v doas >/dev/null 2>&1 || { say "sudo is not installed and could not be installed"; exit 1; }
+  # doas: one line for the user in /etc/doas.conf, in place of any we wrote before
+  f=/etc/doas.conf
+  if [ -n "$LX_PASSWORD" ]; then rule="permit persist $U"; else rule="permit nopass $U"; fi
+  { [ ! -f "$f" ] || grep -v "^permit [a-z]* $U\$" "$f" || true; printf '%s\n' "$rule"; } > "$f.new"
+  chown root:root "$f.new"
+  chmod 0600 "$f.new"
+  mv -f "$f.new" "$f"
+  if [ -z "$LX_PASSWORD" ]; then
+    if command -v su >/dev/null 2>&1; then su -s /bin/sh -c 'doas -n true' "$U"; else doas -u "$U" doas -n true; fi ||
+      { say "doas does not work for $U"; exit 1; }
   fi
-  command -v sudo >/dev/null 2>&1 || { say "sudo is not installed and could not be installed"; exit 1; }
+  how=doas
+elif [ "$LX_SUDO" = 1 ]; then
 
   for g in wheel sudo; do
     if grep -q "^$g:" /etc/group; then
@@ -803,9 +886,15 @@ $U ALL=(ALL:ALL) ALL"
     { chmod u+w /etc/sudoers; printf '@includedir /etc/sudoers.d\n' >> /etc/sudoers; chmod 0440 /etc/sudoers; }
   # prove it, as the user, without asking for anything
   if [ -z "$LX_PASSWORD" ]; then
-    su -s /bin/sh -c 'sudo -n true' "$U" || { say "sudo does not work for $U"; exit 1; }
+    # (as the user: with su, or runuser, or sudo itself where an image has neither)
+    if command -v su >/dev/null 2>&1; then su -s /bin/sh -c 'sudo -n true' "$U"
+    elif command -v runuser >/dev/null 2>&1; then runuser -u "$U" -- sudo -n true
+    else sudo -n -u "$U" sudo -n true
+    fi || { say "sudo does not work for $U"; exit 1; }
   fi
 fi
+# (how the user gets to be root, for what linuxity says of it: sudo, else)
+case "${how:-}" in doas) exit 10 ;; none) exit 11 ;; esac
 )SH";
 
 [[nodiscard]] bool valid_user_name(std::string_view n) {
@@ -882,15 +971,18 @@ int cmd_adduser(const Store& s, const std::string& name, int argc, char** argv) 
                                {{"LX_USER", user}, {"LX_SHELL", shell}, {"LX_PASSWORD", password},
                                 {"LX_SUDO", sudo ? "1" : "0"}, {"PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}},
                                false);
-    if (rc != 0) return fail("setting up " + user + " failed");
+    if (rc != 0 && rc != 10 && rc != 11) return fail("setting up " + user + " failed");
 
     if (make_default) {
         const auto cur = slurp(s.config_path(name)).value_or("");
         const auto next = vibe_edit::set(cur, "login.user", vibe_edit::string_text(user));
         if (!next || save_config(s, name, *next) != 0) return fail("created " + user + " but couldn't make it the default");
     }
-    std::printf("%s is ready in %s%s%s\n", user.c_str(), name.c_str(),
-                sudo ? (password.empty() ? ", with passwordless sudo" : ", with sudo") : "",
+    // (a distribution without sudo has doas: Chimera; Gentoo has neither until it is built)
+    const char* const root_by = rc == 10 ? "doas" : "sudo";
+    const std::string how = !sudo ? "" : rc == 11 ? ", without sudo yet"
+                          : std::string{password.empty() ? ", with passwordless " : ", with "} + root_by;
+    std::printf("%s is ready in %s%s%s\n", user.c_str(), name.c_str(), how.c_str(),
                 make_default ? ", and new shells log in as it" : "");
     return 0;
 }
@@ -1013,20 +1105,67 @@ bool download(const std::string& url, const std::string& to) {
 
 void say(const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); }
 
+// How a making is checked and told. With `lines` (--progress, for a program
+// that shows it) there is a "step NAME" line as each part begins and
+// "progress DONE TOTAL" lines within it; either way each part ends with a
+// line that says what it did and how long it took.
+struct Making {
+    std::string algo, expect;     // the image's digest, if it has to be this one
+    bool lines{false};
+    std::uint64_t size{0};        // of what is piped in, when the sender said (--size)
+    void step(const char* name) const { if (lines) std::fprintf(stderr, "step %s\n", name); }
+};
+constexpr const char* kBadChecksum = "the image doesn't match its checksum (a broken or tampered download); try again";
+
+[[nodiscard]] double seconds_since(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+[[nodiscard]] std::string took(std::chrono::steady_clock::time_point t) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f s", seconds_since(t));
+    return b;
+}
+
 // Unpack an image into a new environment `name`: the rootfs lives inside the
 // env (so `rm` takes it too) and the image's owners and modes go into the
-// metadata journal, kept as image.meta so `reset` restores them.
+// metadata journal, kept as image.meta so `reset` restores them. `pending` is
+// noted as what is left to do (see finish_env). The image is checked against
+// its digest as it is read, in the same pass (`file` may be "-", stdin, as it
+// downloads); nothing of one that doesn't match is kept.
 std::string unpack_into_env(const Store& s, const std::string& name, const std::string& file,
-                            const std::string& strip, bool auto_strip) {
-    const std::string tmp = s.envs_dir() + "/." + name + ".unpacking";
-    (void)remove_tree(tmp);
+                            const std::string& strip, bool auto_strip, const std::string& pending = {},
+                            const Making& mk = {}) {
+    const std::string staged = s.staging(name), tmp = staged + "/rootfs";
     if (!mkdirs(s.envs_dir())) return "cannot create " + s.envs_dir();
+    s.sweep(0);   // what a making that was killed left
+    (void)remove_tree(staged);
+    if (!mkdirs(staged)) return "cannot create " + staged + ": " + std::strerror(errno);
     const bool tty = ::isatty(2);
-    auto r = archive::extract(file, tmp, strip, [tty](std::uint64_t n) {
-        if (tty) std::fprintf(stderr, "\runpacking... %llu files", static_cast<unsigned long long>(n));
-    });
-    if (tty) std::fprintf(stderr, "\r\x1b[K");
-    if (!r.error.empty()) { (void)remove_tree(tmp); return r.error; }
+    const auto began = std::chrono::steady_clock::now();
+    mk.step("unpack");
+    Sha256 sha;
+    Md5 md5;
+    archive::Watch watch;
+    const bool md = mk.algo == "md5";
+    if (!mk.expect.empty()) watch.tap = [&](const char* p, std::size_t n) { if (md) md5.update(p, n); else sha.update(p, n); };
+    watch.progress = [&](std::uint64_t n, std::uint64_t read, std::uint64_t size, std::uint64_t written) {
+        if (size == 0) size = mk.size;
+        if (mk.lines)
+            std::fprintf(stderr, "progress %llu %llu %llu %llu\n", static_cast<unsigned long long>(read),
+                         static_cast<unsigned long long>(size), static_cast<unsigned long long>(n), static_cast<unsigned long long>(written));
+        else if (tty)
+            std::fprintf(stderr, "\runpacking... %llu files, %s", static_cast<unsigned long long>(n), human_bytes(written).c_str());
+    };
+    auto r = archive::extract(file, tmp, strip, {}, {}, &watch);
+    if (tty && !mk.lines) std::fprintf(stderr, "\r\x1b[K");
+    if (!r.error.empty()) { (void)remove_tree(staged); return r.error; }
+    if (!mk.expect.empty()) {
+        std::string want = mk.expect;
+        for (auto& ch : want) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        // (xz and zstd read the file themselves: then it is read once more)
+        const std::string got = watch.tapped ? (md ? md5.hex() : sha.hex()) : file_digest(file, mk.algo);
+        if (got != want) { (void)remove_tree(staged); return kBadChecksum; }
+    }
     // an imported tarball may wrap everything in one directory
     if (auto_strip && !exists(tmp + "/etc")) {
         const auto top = list_dir(tmp);
@@ -1042,25 +1181,32 @@ std::string unpack_into_env(const Store& s, const std::string& name, const std::
         }
     }
     if (!exists(tmp + "/etc") || !(exists(tmp + "/bin") || exists(tmp + "/usr/bin"))) {
-        (void)remove_tree(tmp);
+        (void)remove_tree(staged);
         return "that doesn't look like a Linux root filesystem (no /etc or /bin)";
     }
-    if (const auto e = s.create(name, tmp); !e.empty()) { (void)remove_tree(tmp); return e; }
-    const std::string rootfs = s.dir(name) + "/rootfs";
-    if (::rename(tmp.c_str(), rootfs.c_str()) != 0) return std::string{"cannot move the rootfs: "} + std::strerror(errno);
-    const auto cur = slurp(s.config_path(name)).value_or("");
-    if (const auto next = vibe_edit::set(cur, "rootfs", "rootfs")) (void)write_file_atomic(s.config_path(name), *next);
-
-    lx::kernel::MetaStore meta;
-    meta.attach(s.default_upper(name));
-    for (const auto& m : r.meta) {
-        if (m.uid || m.gid) meta.set_owner(m.path, m.uid, m.gid);
-        struct ::stat st{};
-        const bool have = ::lstat((rootfs + m.path).c_str(), &st) == 0;
-        meta.set_mode(m.path, m.mode, have ? static_cast<std::uint32_t>(st.st_mode) : 0xffffffffu);
+    const std::string upper = staged + "/upper";
+    if (!mkdirs(upper) || !mkdirs(staged + "/logs")) { (void)remove_tree(staged); return std::string{"cannot make it: "} + std::strerror(errno); }
+    {
+        lx::kernel::MetaStore meta;
+        meta.attach(upper);
+        const lx::kernel::MetaStore::Batch all{meta};   // thousands of records, one write
+        for (const auto& m : r.meta) {
+            if (m.uid || m.gid) meta.set_owner(m.path, m.uid, m.gid);
+            struct ::stat st{};
+            const bool have = ::lstat((tmp + m.path).c_str(), &st) == 0;
+            meta.set_mode(m.path, m.mode, have ? static_cast<std::uint32_t>(st.st_mode) : 0xffffffffu);
+        }
     }
-    if (const auto j = slurp(s.default_upper(name) + "/.linuxity-meta"))
-        (void)write_file_atomic(s.dir(name) + "/image.meta", *j);
+    const auto j = slurp(upper + "/.linuxity-meta");
+    if ((j && !write_file_atomic(staged + "/image.meta", *j)) || (!pending.empty() && !write_file_atomic(staged + "/setup", pending)) ||
+        !write_file_atomic(staged + "/env.vibe", Store::template_text(name, "rootfs"))) {
+        const std::string why = std::strerror(errno);
+        (void)remove_tree(staged);
+        return "cannot make it: " + why;
+    }
+    if (const auto e = s.publish(staged, name); !e.empty()) { (void)remove_tree(staged); return e; }
+    say("unpacked " + std::to_string(r.files + r.dirs + r.links + r.copied_links) + " files (" + human_bytes(r.bytes) + ") in " +
+        took(began) + (mk.expect.empty() ? "" : "; its " + mk.algo + " checksum is right"));
     if (r.skipped)
         say("note: " + std::to_string(r.skipped) + " entries (devices, FIFOs) were skipped; linuxity provides /dev itself");
     return {};
@@ -1068,13 +1214,18 @@ std::string unpack_into_env(const Store& s, const std::string& name, const std::
 
 // After unpacking: the distro's own setup, a user, and the default env.
 int finish_env(const Store& s, const std::string& name, std::string_view setup,
-               const std::string& user, bool ask_user, bool password) {
+               const std::string& user, bool ask_user, bool password, const Making& mk = {}) {
     Conn c;
     if (!setup.empty()) {
-        say("setting up...");
+        const auto began = std::chrono::steady_clock::now();
+        mk.step("setup");
+        say("setting up: starting " + name + "...");
         if (!ensure_up(name, c)) return fail("cannot start " + name);
-        if (run_session(c, {"/bin/sh", "-c", with_package_lib(setup)}, "root", "/", {}, false) != 0)
-            say("note: the setup step failed; you may need to run it yourself");
+        // (a user gets sudo: with the rest, not in a second run of the package manager)
+        const int rc = run_session(c, {"/bin/sh", "-c", with_package_lib(setup)}, "root", "/",
+                                   {{"LX_WITH", user.empty() ? "" : "sudo"}}, false);
+        if (rc != 0) say("note: the setup step failed; you may need to run it yourself");
+        else say("set up in " + took(began));
     }
     std::string who = user;
     if (who.empty() && ask_user && ::isatty(0)) {
@@ -1089,12 +1240,15 @@ int finish_env(const Store& s, const std::string& name, std::string_view setup,
         if (who == "root" || who == "-") who.clear();
     }
     if (!who.empty()) {
+        mk.step("user");
+        say("making the user " + who + "...");
         std::vector<std::string> a = {"linuxity", "env", "adduser", name, who};
         if (password) a.emplace_back("--password");
         std::vector<char*> av;
         for (auto& x : a) av.push_back(x.data());
         if (cmd_adduser(s, name, static_cast<int>(av.size()), av.data()) != 0) return 1;
     }
+    (void)::unlink((s.dir(name) + "/setup").c_str());
     const bool first = !exists(s.home() + "/default") || s.default_env().empty();
     if (first) (void)s.set_default(name);
     const bool is_def = s.default_env() == name;
@@ -1107,10 +1261,15 @@ int finish_env(const Store& s, const std::string& name, std::string_view setup,
 
 // linuxity new <distro>[:version] [name] [--user U | --root] [--password]
 //                                        [--file F] [--checksum algo:hex]
+// For a program that shows the making: --file - takes the image on stdin (as
+// it downloads: it is checked and unpacked in one pass), --progress prints
+// "step NAME" and "progress READ SIZE FILES WRITTEN" lines, --size N is the
+// size of what is piped.
 int cmd_new(int argc, char** argv) {
     Store s;
     std::string ref, name, file, user, checksum;
-    bool root_only = false, password = false, no_verify = false;
+    bool root_only = false, password = false, no_verify = false, finish = false;
+    Making mk;
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -1120,6 +1279,9 @@ int cmd_new(int argc, char** argv) {
         else if (a == "--password") password = true;
         else if (a == "--checksum") checksum = next();
         else if (a == "--no-verify") no_verify = true;
+        else if (a == "--finish") finish = true;
+        else if (a == "--progress") mk.lines = true;
+        else if (a == "--size") mk.size = std::strtoull(next().c_str(), nullptr, 10);
         else if (!a.empty() && a[0] == '-') return fail("unknown option '" + std::string{a} + "'");
         else if (ref.empty()) ref = a;
         else if (name.empty()) name = a;
@@ -1128,15 +1290,31 @@ int cmd_new(int argc, char** argv) {
     if (ref.empty()) {
         std::puts("usage: linuxity new <distro> [name]\n");
         std::string list;
-        for (const auto& i : kImages)
-            if (i.arch == kHostArch) std::printf("  %-8s %-24s %s\n", std::string{i.distro}.c_str(), std::string{i.title}.c_str(), std::string{i.note}.c_str());
+        std::string_view last;
+        for (const auto& i : kImages) {
+            if (i.arch != kHostArch) continue;
+            // (a distribution alone is its first; the others are distro:version)
+            const std::string ref2 = i.distro == last ? std::string{i.distro} + ":" + std::string{i.version} : std::string{i.distro};
+            last = i.distro;
+            std::printf("  %-20s %-26s %s\n", ref2.c_str(), std::string{i.title}.c_str(), std::string{i.note}.c_str());
+        }
         std::puts("\nOr bring your own: linuxity new ROOTFS.tar.gz|DIR NAME");
         return 2;
+    }
+    if (finish) {   // `new --finish ENV`: the rest of a making that was cut short after unpacking
+        const auto left = slurp(s.dir(ref) + "/setup");
+        if (!valid_name(ref) || !left) return s.has(ref) ? 0 : fail("no such environment: " + ref);
+        const auto nl = left->find('\n');
+        const Image* was = find_image(left->substr(0, nl));
+        std::string who = nl == std::string::npos ? "" : left->substr(nl + 1);
+        while (!who.empty() && who.back() == '\n') who.pop_back();
+        return finish_env(s, ref, was ? was->setup : std::string_view{}, who, false, false, mk);
     }
     const Image* img = find_image(ref);
     if (!img) {
         std::string avail;
-        for (const auto& i : kImages) if (i.arch == kHostArch) avail += " " + std::string{i.distro};
+        for (const auto& i : kImages)
+            if (i.arch == kHostArch && (avail + " ").find(" " + std::string{i.distro} + " ") == std::string::npos) avail += " " + std::string{i.distro};
         return fail("no image '" + ref + "' for " + std::string{kHostArch} + ". Available:" + avail +
                     ". Or: linuxity new ROOTFS.tar.gz|DIR NAME");
     }
@@ -1144,11 +1322,16 @@ int cmd_new(int argc, char** argv) {
     if (!valid_name(name)) return fail("bad name '" + name + "' (letters, digits, . _ -)");
     if (exists(s.dir(name))) return fail(name + " already exists. Pick another name: linuxity new " + ref + " <name>");
 
-    // the image, from --file, the cache, or the network
+    // the image, from --file ("-": piped in as it downloads), the cache, or
+    // the network
+    const bool piped = file == "-";
+    // (a file of one's own, not one we fetched and kept)
+    const bool given = !file.empty();
     if (file.empty()) {
         (void)mkdirs(s.cache_dir());
         file = s.cache_dir() + "/" + image_file_name(*img);
     }
+    const bool cached = !piped && checksum.empty() && file.starts_with(s.cache_dir());
     std::string expect = std::string{img->checksum};
     std::string algo = std::string{img->algo};
     if (!checksum.empty()) {
@@ -1156,42 +1339,63 @@ int cmd_new(int argc, char** argv) {
         if (colon != std::string::npos) { algo = checksum.substr(0, colon); expect = checksum.substr(colon + 1); }
         else expect = checksum;
     }
-    auto verify = [&](bool quiet) {
-        if (no_verify) return true;
-        if (expect.empty() && !img->checksum_url.empty() && have_fetcher()) {
-            std::string body;
-            const int rc = archive::have_tool("curl") ? capture({"curl", "-fsSL", std::string{img->checksum_url}}, body)
-                                                      : capture({"wget", "-qO-", std::string{img->checksum_url}}, body);
-            if (rc == 0) expect = body.substr(0, body.find_first_of(" \t\n"));
-        }
-        if (expect.empty()) {
-            if (!quiet) say("note: no checksum to check this image against");
-            return true;
-        }
-        if (!quiet) say("verifying...");
-        std::string got = file_digest(file, algo);
-        for (auto& ch : expect) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        return got == expect;
+    const auto fetch_text = [](const std::string& from, std::string& body) {
+        return (archive::have_tool("curl") ? capture({"curl", "-fsSL", "--retry", "2", from}, body)
+                                           : capture({"wget", "-qO-", from}, body)) == 0;
     };
-    if (!exists(file) || !verify(true)) {
-        if (exists(file) && checksum.empty() && file.starts_with(s.cache_dir())) (void)::unlink(file.c_str());
-        if (!exists(file)) {
-            if (!have_fetcher())
-                return fail("this system has no curl or wget. Download\n  " + std::string{img->url} +
-                            "\nand run: linuxity new " + ref + " " + name + " --file <the file>");
-            say("downloading " + std::string{img->title} + " (about " + std::to_string(img->size_mb) + " MB)...");
-            if (!download(std::string{img->url}, file)) return fail("the download failed");
-        }
-        if (!verify(false)) {
-            if (file.starts_with(s.cache_dir())) (void)::unlink(file.c_str());
-            return fail("the image doesn't match its checksum (a broken or tampered download); try again");
-        }
+    // Where it is: as the catalog says, or, for an image that is built anew
+    // every day, where its publisher's index says today's is.
+    std::string url{img->url}, checksum_url{img->checksum_url};
+    if (!img->index.empty() && !piped && !given) {
+        if (!have_fetcher()) return fail("this system has no curl or wget to find the image with");
+        std::string index;
+        if (!fetch_text(std::string{img->index}, index)) return fail("cannot reach " + std::string{img->index} + " to find today's " + std::string{img->title});
+        const std::string build = pick_build(index, img->pick);
+        if (build.empty()) return fail(std::string{img->title} + " is not in its publisher's list today (" + std::string{img->index} + ")");
+        url = with_build(url, build);
+        checksum_url = with_build(checksum_url, build);
+    } else if (!img->index.empty()) {
+        checksum_url.clear();      // a file brought along: which build it is is not known
     }
+    if (!no_verify && expect.empty() && !checksum_url.empty() && have_fetcher()) {
+        std::string body;
+        if (fetch_text(checksum_url, body)) expect = checksum_in(body, url_file_name(url));
+        if (expect.empty()) return fail("the checksum of " + std::string{img->title} + " is not where it should be (" + checksum_url + "); --no-verify makes it without");
+    }
+    if (no_verify) expect.clear();
+    else if (expect.empty()) say("note: no checksum to check this image against");
+    mk.algo = algo;
+    mk.expect = expect;
 
-    say("unpacking " + std::string{img->title} + "...");
-    if (const auto e = unpack_into_env(s, name, file, std::string{img->strip}, false); !e.empty())
+    // Checked as it is unpacked, in one pass over it. A file of ours that
+    // turns out wrong (half a download from another time) is fetched anew,
+    // once.
+    for (bool again = false;; again = true) {
+        bool fetched = false;
+        if (!piped && !exists(file)) {
+            if (!have_fetcher())
+                return fail("this system has no curl or wget. Download\n  " + url +
+                            "\nand run: linuxity new " + ref + " " + name + " --file <the file>");
+            const auto began = std::chrono::steady_clock::now();
+            mk.step("download");
+            say("downloading " + std::string{img->title} + " (about " + std::to_string(img->size_mb) + " MB)...");
+            if (!download(url, file)) return fail("the download failed");
+            struct ::stat st{};
+            const double secs = std::max(seconds_since(began), 0.01);
+            if (::stat(file.c_str(), &st) == 0)
+                say("downloaded " + human_bytes(static_cast<std::uint64_t>(st.st_size)) + " in " + took(began) + " (" +
+                    human_bytes(static_cast<std::uint64_t>(static_cast<double>(st.st_size) / secs)) + "/s)");
+            fetched = true;
+        }
+        say("unpacking " + std::string{img->title} + "...");
+        const auto e = unpack_into_env(s, name, file, std::string{img->strip}, false,
+                                       std::string{img->distro} + "\n" + user + "\n", mk);
+        if (e.empty()) break;
+        if (e == kBadChecksum && cached) (void)::unlink(file.c_str());
+        if (e == kBadChecksum && cached && !fetched && !again) continue;
         return fail(e);
-    return finish_env(s, name, img->setup, user, !root_only, password);
+    }
+    return finish_env(s, name, img->setup, user, !root_only, password, mk);
 }
 
 // linuxity import <name> <rootfs.tar[.gz|.xz|.zst] | directory> [--user U | --root]
@@ -1245,14 +1449,118 @@ int cmd_export(int argc, char** argv) {
     return 0;
 }
 
+// Progress of something long, on stderr: a line that updates on a terminal,
+// "progress DONE TOTAL" lines for a program (--progress).
+backup::Progress show_progress(bool lines) {
+    if (lines) return [](std::uint64_t d, std::uint64_t t) {
+        std::fprintf(stderr, "progress %llu %llu\n", static_cast<unsigned long long>(d), static_cast<unsigned long long>(t));
+    };
+    if (!::isatty(2)) return {};
+    return [](std::uint64_t d, std::uint64_t t) {
+        std::fprintf(stderr, "\r\x1b[K%s%s", human_bytes(d).c_str(), t && d < t ? (" of " + human_bytes(t)).c_str() : "");
+        if (d >= t && t) std::fprintf(stderr, "\r\x1b[K");
+    };
+}
+
+// linuxity backup <env> <FILE|-> | --check FILE | <env> --fingerprint
+int cmd_backup(const std::string& name, const std::string& to, bool lines) {
+    Store s;
+    const bool out = to == "-";
+    if (out && ::isatty(1)) return fail("a backup is not for a terminal; name a file, or pipe it somewhere");
+    const std::string part = to + ".part";
+    const int fd = out ? ::dup(1) : ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return fail("cannot write " + to + ": " + std::strerror(errno));
+    ::signal(SIGPIPE, SIG_IGN);     // a reader that went away is an error to report
+    auto w = backup::write(s, name, fd, show_progress(lines));
+    if (w.error.empty() && !out && ::fsync(fd) != 0) w.error = std::strerror(errno);
+    if (::close(fd) != 0 && w.error.empty()) w.error = std::strerror(errno);
+    if (!out && w.error.empty() && ::rename(part.c_str(), to.c_str()) != 0) w.error = std::strerror(errno);
+    if (!w.error.empty()) {
+        if (!out) (void)::unlink(part.c_str());
+        return fail(w.error);
+    }
+    if (w.changed) say("note: " + std::to_string(w.changed) + " files changed while they were read (" + name + " is in use)");
+    if (!out) say("backed up " + name + " (" + human_bytes(w.bytes) + "). Bring it back with: linuxity recover " + to);
+    return 0;
+}
+
+int cmd_backup_check(const std::string& file, bool json, bool lines) {
+    const auto i = backup::check(file, show_progress(lines));
+    if (json) {
+        Json j;
+        j.obj().kv("ok", i.error.empty()).kv("name", i.name).kv("arch", i.arch).kv("created", i.created)
+            .kv("bytes", static_cast<std::int64_t>(i.bytes)).kv("error", i.error).end();
+        std::puts(j.text().c_str());
+        return i.error.empty() ? 0 : 1;
+    }
+    if (!i.error.empty()) return fail(i.error);
+    std::printf("%s: whole; %s, %s\n", file.c_str(), i.name.c_str(), human_bytes(i.bytes).c_str());
+    return 0;
+}
+
+int cmd_recover(const std::string& file, const std::string& as, bool lines, bool free_name) {
+    Store s;
+    s.sweep(0);
+    const auto i = backup::recover(s, file, as, free_name, lines ? [](std::uint64_t n) {
+        std::fprintf(stderr, "progress %llu 0\n", static_cast<unsigned long long>(n));
+    } : std::function<void(std::uint64_t)>{});
+    if (!i.error.empty()) return fail(i.error);
+    if (s.default_env().empty()) (void)s.set_default(i.name);
+    std::printf("%s is back\n", i.name.c_str());
+    return 0;
+}
+
+// linuxity trash [--json] | back ID [NAME] | empty [--older-than DAYS]
+int cmd_trash(const std::vector<std::string>& a, bool json, const std::string& older) {
+    Store s;
+    if (a.empty()) {
+        const auto all = s.trash();
+        if (json) {
+            Json j;
+            j.obj().key("trash").arr();
+            for (const auto& t : all) j.obj().kv("id", t.id).kv("name", t.name).kv("when", t.when).end();
+            j.end().end();
+            std::puts(j.text().c_str());
+            return 0;
+        }
+        if (all.empty()) std::puts("nothing in the trash");
+        for (const auto& t : all) {
+            const std::time_t w = t.when;
+            char at[32] = {};
+            if (const std::tm* tm = std::localtime(&w)) std::strftime(at, sizeof at, "%Y-%m-%d %H:%M", tm);
+            std::printf("%-28s deleted %s\n", t.id.c_str(), at);
+        }
+        return 0;
+    }
+    if (a[0] == "back" && (a.size() == 2 || a.size() == 3)) {
+        if (const auto e = s.untrash(a[1], a.size() == 3 ? a[2] : ""); !e.empty()) return fail(e);
+        std::printf("%s is back\n", (a.size() == 3 ? a[2] : a[1].substr(0, a[1].rfind('@'))).c_str());
+        return 0;
+    }
+    if (a[0] == "rm" && a.size() == 2) {
+        if (a[1].find('/') != std::string::npos || a[1].find('@') == std::string::npos || !is_dir(s.trash_dir() + "/" + a[1]))
+            return fail("nothing called '" + a[1] + "' in the trash");
+        return remove_tree(s.trash_dir() + "/" + a[1]) ? 0 : fail("cannot remove it");
+    }
+    if (a[0] == "empty" && a.size() == 1) {
+        const long days = older.empty() ? -1 : std::strtol(older.c_str(), nullptr, 10);
+        s.sweep(days < 0 ? std::numeric_limits<std::int64_t>::max() : static_cast<std::int64_t>(::time(nullptr)) - days * 86400);
+        return 0;
+    }
+    return fail("usage: linuxity trash [back ID [NAME] | rm ID | empty [--older-than DAYS]]");
+}
+
 int cmd_images(bool json) {
     if (json) { std::puts(images_json().c_str()); return 0; }
+    std::string_view last;
     for (const auto& i : kImages) {
         if (i.arch != kHostArch) continue;
-        std::printf("%-8s %-22s ~%4d MB  %s\n", std::string{i.distro}.c_str(), std::string{i.title}.c_str(),
-                    i.size_mb, std::string{i.note}.c_str());
+        // (a distribution's name alone is its first; the others are distro:version)
+        const std::string ref = i.distro == last ? std::string{i.distro} + ":" + std::string{i.version} : std::string{i.distro};
+        last = i.distro;
+        std::printf("%-20s %-22s ~%4d MB  %s\n", ref.c_str(), std::string{i.title}.c_str(), i.size_mb, std::string{i.note}.c_str());
     }
-    std::puts("\nlinuxity new DISTRO [NAME]      or bring your own: linuxity new ROOTFS.tar.gz|DIR NAME");
+    std::puts("\nlinuxity new DISTRO[:VERSION] [NAME]      or bring your own: linuxity new ROOTFS.tar.gz|DIR NAME");
     return 0;
 }
 
@@ -1273,16 +1581,33 @@ int cmd_env(int argc, char** argv) {
     if (sub == "home") { std::puts(s.home().c_str()); return 0; }
 
     if (sub == "list" || sub == "ls") {
+        s.mend();
         const auto names = s.names();
+        // what the distro calls itself
+        const auto distro_of = [](const EnvConfig& c) {
+            for (const auto& l : {c.upper, c.rootfs}) {
+                const auto os = slurp(l + "/etc/os-release");
+                const auto at = os ? os->find("PRETTY_NAME=") : std::string::npos;
+                if (at == std::string::npos) continue;
+                std::string d = os->substr(at + 12, os->find('\n', at) - at - 12);
+                std::erase(d, '"');
+                return d;
+            }
+            return std::string{"?"};
+        };
         if (json) {
+            // everything a frontend's list of environments shows, in one go
             Json j;
-            j.obj().kv("home", s.home()).key("envs").arr();
+            j.obj().kv("home", s.home()).kv("default", s.default_env()).key("envs").arr();
             for (const auto& n : names) {
                 const auto r = s.load(n);
                 j.obj().kv("name", n).kv("running", s.running_pid(n) > 0)
                     .kv("rootfs", r.config.rootfs).kv("hostname", r.config.hostname)
-                    .kv("user", r.config.user).kv("ok", r.ok()).end();
+                    .kv("user", r.config.user).kv("ok", r.ok()).kv("distro", distro_of(r.config))
+                    .kv("setup", exists(s.dir(n) + "/setup")).kv("snapshots", s.snapshots(n)).end();
             }
+            j.end().key("trash").arr();
+            for (const auto& t : s.trash()) j.obj().kv("id", t.id).kv("name", t.name).kv("when", t.when).end();
             std::puts(j.end().end().take().c_str());
             return 0;
         }
@@ -1297,16 +1622,7 @@ int cmd_env(int argc, char** argv) {
             const auto r = s.load(n);
             const bool up = s.running_pid(n) > 0;
             const std::string state = up ? "running" : lx::cli::host_runs_instances() ? "stopped" : "ready";
-            std::string distro = "?";
-            for (const auto& l : {r.config.upper, r.config.rootfs}) {
-                const auto os = slurp(l + "/etc/os-release");
-                if (!os) continue;
-                const auto at = os->find("PRETTY_NAME=");
-                if (at == std::string::npos) continue;
-                distro = os->substr(at + 12, os->find('\n', at) - at - 12);
-                std::erase(distro, '"');
-                break;
-            }
+            const std::string distro = distro_of(r.config);
             std::string label = n + std::string(w - n.size(), ' ');
             std::string st = state + std::string(9 - state.size(), ' ');
             if (up) st = green(st);
@@ -1370,6 +1686,7 @@ int cmd_env(int argc, char** argv) {
             Json j;
             j.obj().kv("name", name).kv("path", s.dir(name)).kv("running", pid > 0)
                 .kv("pid", static_cast<std::int64_t>(pid)).kv("upper_bytes", tree_bytes(r.config.upper))
+                .kv("bytes", tree_bytes(s.dir(name)))
                 .kv("snapshots", s.snapshots(name)).key("config").raw(config_json(r.config)).end();
             std::puts(j.text().c_str());
             return 0;
@@ -1513,11 +1830,7 @@ int cmd_env(int argc, char** argv) {
     }
 
     // stop a running environment (reset/restore/rename need it down)
-    auto stop_env = [&] {
-        if (s.running_pid(name) <= 0) return;
-        Conn c;
-        if (connect_env(name, c)) { (void)request(c, R"({"op":"down"})"); std::string l; while (c.in.read_line(l)) {} }
-    };
+    auto stop_env = [&] { (void)stop_instance(name); };
 
     if (sub == "reset") {
         if (!has_flag(argc, argv, "--yes") && ::isatty(0)) {
@@ -1527,7 +1840,7 @@ int cmd_env(int argc, char** argv) {
             if (!std::fgets(a, sizeof a, stdin) || (a[0] != 'y' && a[0] != 'Y')) return 1;
         }
         stop_env();
-        if (const auto e = s.reset(name); !e.empty()) return fail(e);
+        if (const auto e = s.reset(name, has_flag(argc, argv, "--keep") ? "before-reset" : ""); !e.empty()) return fail(e);
         std::printf("%s is back to the clean image\n", name.c_str());
         // the login user was one of the changes; make it again so `linuxity`
         // keeps working (its password, if it had one, isn't kept)
@@ -1557,7 +1870,8 @@ int cmd_env(int argc, char** argv) {
     if (sub == "restore") {
         if (argc < 5) return fail("usage: linuxity snap [@ENV] restore NAME");
         stop_env();
-        if (const auto e = s.restore(name, argv[4]); !e.empty()) return fail(e);
+        const bool keep = has_flag(argc, argv, "--keep") && std::string_view{argv[4]} != "before-restore";
+        if (const auto e = s.restore(name, argv[4], keep ? "before-restore" : ""); !e.empty()) return fail(e);
         std::printf("%s restored to %s\n", name.c_str(), argv[4]);
         return 0;
     }
@@ -1590,14 +1904,13 @@ int cmd_env(int argc, char** argv) {
             char a[8] = {0};
             if (!std::fgets(a, sizeof a, stdin) || (a[0] != 'y' && a[0] != 'Y')) return 1;
         }
-        if (s.running_pid(name) > 0) {
-            Conn c;
-            if (connect_env(name, c)) { (void)request(c, R"({"op":"down"})"); std::string l; while (c.in.read_line(l)) {} }
-        }
+        (void)stop_instance(name);
         const bool was_default = s.default_env() == name;
-        if (const auto e = s.remove(name); !e.empty()) return fail(e);
+        const bool trash = has_flag(argc, argv, "--trash");
+        if (const auto e = trash ? s.to_trash(name) : s.remove(name); !e.empty()) return fail(e);
         if (was_default) ::unlink((s.home() + "/default").c_str());
-        std::printf("removed %s\n", name.c_str());
+        if (trash) std::printf("%s is in the trash: linuxity trash\n", name.c_str());
+        else std::printf("removed %s\n", name.c_str());
         return 0;
     }
 

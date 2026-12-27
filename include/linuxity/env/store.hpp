@@ -6,8 +6,13 @@
 //       env.vibe        the config (env.vibe is the source of truth)
 //       upper/          every write the guest made (the overlay upper)
 //       snapshots/<s>/  saved copies of upper/
+//       setup           what is left of making it (only until that is done)
 //       logs/           a detached instance's log and per-service logs
 //       run/            control socket, pid file (only while running)
+//
+// $LINUXITY_HOME/envs/.trash/<name>@<time>/ is one that was deleted and can
+// still be had back. Whatever takes long is made under a name with a leading
+// dot and renamed when it is whole, so being killed never leaves half of it.
 //
 // $LINUXITY_HOME defaults to $XDG_DATA_HOME/linuxity, else
 // ~/.local/share/linuxity. The Android app sets it to its files dir.
@@ -30,19 +35,24 @@
 #if defined(__linux__)
 #include <linux/fs.h>     // FICLONE
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <sys/clonefile.h>
 #include <sys/mount.h>   // statfs
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lx::env {
@@ -171,6 +181,7 @@ inline bool copy_tree(const std::string& from, const std::string& to) {
             if (n == 0) break;
             if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
             for (::ssize_t done = 0; done < n;) {
+                errno = 0;
                 const ::ssize_t w = ::write(out, buf + done, static_cast<std::size_t>(n - done));
                 if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
                 done += w;
@@ -180,11 +191,79 @@ inline bool copy_tree(const std::string& from, const std::string& to) {
         ::close(in);
         (void)::fchmod(out, st.st_mode & 07777);
         (void)::futimens(out, times);
-        ::close(out);
+        const int bad = errno;
+        if (::close(out) != 0) return false;
+        if (!ok) errno = bad;
         return ok;
     }
     // FIFOs and sockets in an upper are leftovers of a run; skip them
     return true;
+}
+
+// copy_tree with a thread per core for the files: most of the time goes into
+// making thousands of small ones. Returns 0, or the errno of what went wrong.
+[[nodiscard]] inline int copy_tree_fast(const std::string& from, const std::string& to) {
+#if defined(__APPLE__)
+    if (!exists(to) && ::clonefile(from.c_str(), to.c_str(), CLONE_NOFOLLOW) == 0) return 0;
+#endif
+    struct Dir { std::string from, to; };
+    std::vector<Dir> dirs{{from, to}};
+    std::vector<std::vector<std::string>> files;
+    std::atomic<int> bad{0};
+    const auto failed = [&] { int none = 0; bad.compare_exchange_strong(none, errno ? errno : EIO); };
+    for (std::size_t d = 0; d < dirs.size() && !bad; ++d) {
+        if (::mkdir(dirs[d].to.c_str(), 0700) != 0 && errno != EEXIST) { failed(); break; }
+        files.emplace_back();
+        DIR* h = ::opendir(dirs[d].from.c_str());
+        if (!h) { failed(); break; }
+        const Dir here = dirs[d];
+        while (const ::dirent* e = ::readdir(h)) {
+            const std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            struct ::stat st{};
+            const bool sub = e->d_type == DT_DIR ||
+                             (e->d_type == DT_UNKNOWN && ::lstat((here.from + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+            if (sub) dirs.push_back({here.from + "/" + n, here.to + "/" + n});
+            else files.back().push_back(n);
+        }
+        ::closedir(h);
+    }
+    std::atomic<std::size_t> next{0};
+    const auto work = [&] {
+        for (std::size_t d; (d = next++) < files.size() && !bad;)
+            for (const auto& n : files[d])
+                if (errno = 0; !copy_tree(dirs[d].from + "/" + n, dirs[d].to + "/" + n)) { failed(); break; }
+    };
+    std::vector<std::thread> pool(std::clamp(std::thread::hardware_concurrency(), 1u, 8u) - 1);
+    for (auto& t : pool) t = std::thread(work);
+    work();
+    for (auto& t : pool) t.join();
+    // modes and times last: a child's making touches its directory
+    for (auto it = dirs.rbegin(); it != dirs.rend() && !bad; ++it) {
+        struct ::stat st{};
+        if (::lstat(it->from.c_str(), &st) != 0) continue;
+        (void)::chmod(it->to.c_str(), st.st_mode & 07777);
+#if defined(__APPLE__)
+        const ::timespec times[2] = {st.st_atimespec, st.st_mtimespec};
+#else
+        const ::timespec times[2] = {st.st_atim, st.st_mtim};
+#endif
+        (void)::utimensat(AT_FDCWD, it->to.c_str(), times, AT_SYMLINK_NOFOLLOW);
+    }
+    return bad;
+}
+
+// Everything written under `dir` so far is on the disk when this returns.
+inline void sync_tree(const std::string& dir) {
+#if defined(__linux__)
+    if (const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+        (void)::syscall(SYS_syncfs, fd);
+        ::close(fd);
+    }
+#else
+    (void)dir;
+    ::sync();
+#endif
 }
 
 // Can files in `dir` be cloned (reflinked) instead of copied? Then copy_tree
@@ -316,6 +395,10 @@ public:
     // upper to <env>/upper; a relative rootfs is relative to the env dir.
     [[nodiscard]] ParseResult load(std::string_view n) const {
         ParseResult r;
+        // a swap of upper/ that was cut short (see swap_upper): the old one is
+        // whole, and nobody has been told the new one is there
+        if (const std::string u = default_upper(n); !exists(u) && is_dir(u + ".before"))
+            (void)::rename((u + ".before").c_str(), u.c_str());
         const auto text = slurp(config_path(n));
         if (!text) {
             r.diags.push_back({"", "no such environment: " + std::string{n}, true});
@@ -381,16 +464,49 @@ public:
         return t;
     }
 
-    // Wipe upper/ so the next run starts from the clean image.
-    [[nodiscard]] std::string reset(std::string_view n) const {
+    // Put `fresh` in upper/'s place. The old one is kept as the snapshot
+    // `keep`, or removed when that is empty. At every moment one of the two is
+    // whole and found: load() undoes a swap that didn't finish.
+    [[nodiscard]] std::string swap_upper(std::string_view n, const std::string& upper, const std::string& fresh,
+                                         const std::string& keep) const {
+        const std::string before = upper + ".before";
+        sync_tree(fresh);
+        if (exists(upper)) (void)remove_tree(before);
+        if (exists(upper) && ::rename(upper.c_str(), before.c_str()) != 0) {
+            const std::string why = std::strerror(errno);
+            (void)remove_tree(fresh);
+            return "cannot set " + upper + " aside: " + why;
+        }
+        if (::rename(fresh.c_str(), upper.c_str()) != 0) {
+            const std::string why = std::strerror(errno);
+            (void)::rename(before.c_str(), upper.c_str());
+            (void)remove_tree(fresh);
+            return "cannot put the new state in place: " + why;
+        }
+        if (!exists(before)) return {};
+        if (keep.empty()) { (void)remove_tree(before); return {}; }
+        const std::string to = snapshots_dir(n) + "/" + keep;
+        if (!mkdirs(snapshots_dir(n)) || !remove_snapshot(to) || ::rename(before.c_str(), to.c_str()) != 0)
+            return "done, but the state before is only in " + before;
+        if (const auto cfg = slurp(config_path(n))) (void)write_file_atomic(to + ".vibe", *cfg);
+        return {};
+    }
+
+    // Wipe upper/ so the next run starts from the clean image. `keep`: a
+    // snapshot to keep the changes as.
+    [[nodiscard]] std::string reset(std::string_view n, const std::string& keep = {}) const {
         auto r = load(n);
         if (!r.ok()) return "cannot load " + std::string{n};
-        if (!remove_tree(r.config.upper)) return "cannot clear " + r.config.upper + ": " + std::strerror(errno);
-        if (!mkdirs(r.config.upper)) return "cannot recreate " + r.config.upper;
+        const std::string fresh = r.config.upper + ".fresh";
+        (void)remove_tree(fresh);
+        if (!mkdirs(fresh)) return "cannot make " + fresh + ": " + std::strerror(errno);
         // owners and modes of the image itself (see `linuxity new`) outlive a reset
-        if (const auto m = slurp(dir(n) + "/image.meta"))
-            (void)write_file_atomic(r.config.upper + "/.linuxity-meta", *m);
-        return {};
+        if (const auto m = slurp(dir(n) + "/image.meta"); m && !write_file_atomic(fresh + "/.linuxity-meta", *m)) {
+            const std::string why = std::strerror(errno);
+            (void)remove_tree(fresh);
+            return "cannot write the image's owners: " + why;
+        }
+        return swap_upper(n, r.config.upper, fresh, keep);
     }
 
     [[nodiscard]] std::vector<std::string> snapshots(std::string_view n) const {
@@ -409,7 +525,11 @@ public:
         if (!mkdirs(snapshots_dir(n))) return "cannot create " + snapshots_dir(n);
         const std::string tmp = to + ".partial";
         (void)remove_tree(tmp);
-        if (!copy_tree(r.config.upper, tmp)) { (void)remove_tree(tmp); return "copy failed: " + std::string{std::strerror(errno)}; }
+        if (const int bad = copy_tree_fast(r.config.upper, tmp)) {
+            (void)remove_tree(tmp);
+            return std::string{"copy failed: "} + std::strerror(bad);
+        }
+        sync_tree(tmp);
         // the config at the time, so a restore brings both back
         if (const auto cfg = slurp(config_path(n))) (void)write_file_atomic(tmp + ".vibe", *cfg);
         if (::rename(tmp.c_str(), to.c_str()) != 0) { (void)remove_tree(tmp); return "rename failed"; }
@@ -417,25 +537,98 @@ public:
         return {};
     }
 
-    [[nodiscard]] std::string restore(std::string_view n, std::string_view snap) const {
+    // `keep`: a snapshot to keep the state before as.
+    [[nodiscard]] std::string restore(std::string_view n, std::string_view snap, const std::string& keep = {}) const {
         auto r = load(n);
         if (!r.ok()) return "cannot load " + std::string{n};
         const std::string from = snapshots_dir(n) + "/" + std::string{snap};
         if (!valid_name(snap) || !is_dir(from)) return "no snapshot '" + std::string{snap} + "'";
         const std::string tmp = r.config.upper + ".restoring";
         (void)remove_tree(tmp);
-        if (!copy_tree(from, tmp)) { (void)remove_tree(tmp); return "copy failed"; }
-        if (!remove_tree(r.config.upper)) { (void)remove_tree(tmp); return "cannot clear " + r.config.upper; }
-        if (::rename(tmp.c_str(), r.config.upper.c_str()) != 0) return "rename failed";
-        if (const auto cfg = slurp(from + ".vibe")) (void)write_file_atomic(config_path(n), *cfg);
+        if (const int bad = copy_tree_fast(from, tmp)) {
+            (void)remove_tree(tmp);
+            return std::string{"copy failed: "} + std::strerror(bad);
+        }
+        const auto cfg = slurp(from + ".vibe");   // (swapping may replace the snapshot called `keep`)
+        if (const auto e = swap_upper(n, r.config.upper, tmp, keep); !e.empty()) return e;
+        if (cfg) (void)write_file_atomic(config_path(n), *cfg);
         return {};
     }
 
     [[nodiscard]] std::string drop_snapshot(std::string_view n, std::string_view snap) const {
         const std::string p = snapshots_dir(n) + "/" + std::string{snap};
         if (!valid_name(snap) || !is_dir(p)) return "no snapshot '" + std::string{snap} + "'";
+        return remove_snapshot(p) ? std::string{} : "cannot remove " + p;
+    }
+    static bool remove_snapshot(const std::string& p) {
         (void)::unlink((p + ".vibe").c_str());
-        return remove_tree(p) ? std::string{} : "cannot remove " + p;
+        return remove_tree(p);
+    }
+
+    // -- the trash: environments deleted but not gone ------------------------
+
+    struct Trashed { std::string id, name; std::int64_t when{0}; };
+    [[nodiscard]] std::string trash_dir() const { return envs_dir() + "/.trash"; }
+    // Newest first.
+    [[nodiscard]] std::vector<Trashed> trash() const {
+        std::vector<Trashed> out;
+        for (const auto& id : list_dir(trash_dir())) {
+            const auto at = id.rfind('@');
+            if (at == std::string::npos || !valid_name(std::string_view{id}.substr(0, at))) continue;
+            out.push_back({id, id.substr(0, at), std::strtoll(id.c_str() + at + 1, nullptr, 10)});
+        }
+        std::ranges::sort(out, std::greater{}, &Trashed::when);
+        return out;
+    }
+    [[nodiscard]] std::string to_trash(std::string_view n) const {
+        if (!has(n)) return "no such environment: " + std::string{n};
+        if (!mkdirs(trash_dir(), 0700)) return "cannot create " + trash_dir();
+        auto when = static_cast<std::int64_t>(::time(nullptr));
+        std::string to;
+        do to = trash_dir() + "/" + std::string{n} + "@" + std::to_string(when++); while (exists(to));
+        return ::rename(dir(n).c_str(), to.c_str()) == 0 ? std::string{} : std::string{"cannot remove it: "} + std::strerror(errno);
+    }
+    // Bring one back, as `as` ("": the name it had).
+    [[nodiscard]] std::string untrash(std::string_view id, std::string_view as) const {
+        const auto at = id.rfind('@');
+        const std::string from = trash_dir() + "/" + std::string{id};
+        if (id.find('/') != std::string_view::npos || at == std::string_view::npos || !is_dir(from))
+            return "nothing called '" + std::string{id} + "' in the trash";
+        const std::string_view name = as.empty() ? id.substr(0, at) : as;
+        if (!valid_name(name)) return "bad name '" + std::string{name} + "'";
+        if (exists(dir(name))) return "environment '" + std::string{name} + "' already exists";
+        return ::rename(from.c_str(), dir(name).c_str()) == 0 ? std::string{} : std::strerror(errno);
+    }
+    // Remove for good what was deleted before `before`, and what makings that
+    // were cut short left behind.
+    void sweep(std::int64_t before) const {
+        for (const auto& t : trash())
+            if (t.when < before) (void)remove_tree(trash_dir() + "/" + t.id);
+        for (const auto& f : list_dir(envs_dir())) {
+            const auto dot = f.rfind(".making.");
+            if (f.front() != '.' || dot == std::string::npos) continue;
+            const long pid = std::strtol(f.c_str() + dot + 8, nullptr, 10);
+            if (pid > 0 && ::kill(static_cast<::pid_t>(pid), 0) != 0 && errno == ESRCH) (void)remove_tree(envs_dir() + "/" + f);
+        }
+    }
+    // An environment whose settings file is gone (a full disk, a hand) but
+    // whose files are there would not be listed, and look lost. Give it
+    // default settings back.
+    void mend() const {
+        for (const auto& n : list_dir(envs_dir())) {
+            if (!valid_name(n) || exists(config_path(n)) || !is_dir(dir(n) + "/rootfs/etc")) continue;
+            (void)write_file_atomic(config_path(n), template_text(n, "rootfs"));
+        }
+    }
+    // Where an environment is put together before it gets its name.
+    [[nodiscard]] std::string staging(std::string_view n) const {
+        return envs_dir() + "/." + std::string{n} + ".making." + std::to_string(::getpid());
+    }
+    // It is whole: on the disk, then under its name.
+    [[nodiscard]] std::string publish(const std::string& staged, std::string_view n) const {
+        sync_tree(staged);
+        if (exists(dir(n))) return "environment '" + std::string{n} + "' already exists";
+        return ::rename(staged.c_str(), dir(n).c_str()) == 0 ? std::string{} : std::string{"cannot put it in place: "} + std::strerror(errno);
     }
 
     [[nodiscard]] std::string remove(std::string_view n) const {
@@ -457,8 +650,21 @@ public:
         const auto t = slurp(pid_path(n));
         if (!t) return 0;
         const long pid = std::strtol(t->c_str(), nullptr, 10);
-        if (pid <= 0) return 0;
-        if (::kill(static_cast<::pid_t>(pid), 0) != 0 && errno == ESRCH) return 0;
+        // ours to signal, or it is somebody else's process that got the number
+        // since (after a restart of the machine, say)
+        if (pid <= 0 || ::kill(static_cast<::pid_t>(pid), 0) != 0) return 0;
+#if defined(__linux__)
+        // ...or another environment's instance: on a phone every instance
+        // dies with the app and they come back together, with each other's
+        // old numbers. It is this one's if it was run as `__up <name>`.
+        if (const auto cmd = slurp("/proc/" + std::to_string(pid) + "/cmdline")) {
+            std::string want{"__up"};
+            want.push_back('\0');
+            want += n;
+            want.push_back('\0');
+            if (cmd->find(want) == std::string::npos) return 0;
+        }
+#endif
         return static_cast<::pid_t>(pid);
     }
 

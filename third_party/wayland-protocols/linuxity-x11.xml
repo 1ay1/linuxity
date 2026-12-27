@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="linuxity_x11_v1">
+  <copyright>
+    SPDX-License-Identifier: LGPL-2.0-or-later
+    Part of linuxity.
+  </copyright>
+
+  <interface name="linuxity_x11_v1" version="1">
+    <description summary="what an X screen that is one window shows">
+      linuxity runs X11 programs on an Xwayland of the environment's own, one
+      X screen that is one window here (src/guest/linuxity-x11.c). To the
+      compositor that window is "Xwayland on :N" and nothing more. The
+      environment's X window manager, which knows what is on the screen,
+      says so with this: whose window it is, and how small it can be.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="the window manager is done"/>
+    </request>
+
+    <request name="describe">
+      <description summary="what is on an X display's screen now">
+        The toplevel of the Xwayland that serves this display takes the
+        title and the application id given (empty: what it had), as if it
+        had set them itself.
+
+        min_width and min_height are the size below which what it shows
+        cannot be drawn (0: any). Where the window is given less than that
+        (a phone), the compositor asks for a size of the same shape that
+        is large enough, and the host shows it smaller, as it does a client
+        that commits more than it was asked for.
+      </description>
+      <arg name="display" type="uint" summary="the X display number"/>
+      <arg name="title" type="string"/>
+      <arg name="app_id" type="string"/>
+      <arg name="min_width" type="int"/>
+      <arg name="min_height" type="int"/>
+    </request>
+  </interface>
+</protocol>

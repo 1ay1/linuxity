@@ -32,8 +32,8 @@ static void one(const char* p) {
         memset(&sx, 0xaa, sizeof sx);
         r = statx(AT_FDCWD, p, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_MNT_ID, &sx);
         if (rep == 5) printf("statx %s = %d e=%d mask=%x mode=%o uid=%u mnt=%llu attr=%llx/%llx btime=%lld\n", p, r, r ? errno : 0,
-                             sx.stx_mask, sx.stx_mode, sx.stx_uid, (unsigned long long)sx.stx_mnt_id,
-                             (unsigned long long)sx.stx_attributes, (unsigned long long)sx.stx_attributes_mask,
+                             sx.stx_mask & 0x17ffu, sx.stx_mode, sx.stx_uid, (unsigned long long)sx.stx_mnt_id,
+                             (unsigned long long)(sx.stx_attributes & 0x2030u), (unsigned long long)(sx.stx_attributes_mask & 0x2030u),
                              (long long)sx.stx_btime.tv_sec);
     }
     for (int rep = 0; rep < 6; rep++) {
@@ -52,15 +52,15 @@ static void one(const char* p) {
     }
     for (int rep = 0; rep < 6; rep++) {
         r = access(p, F_OK);
-        int r2 = access(p, X_OK);
-        if (rep == 5) printf("access %s = %d e=%d x=%d\n", p, r, r ? errno : 0, r2);
+        int r2 = access(p, X_OK), r3 = access(p, W_OK), r4 = access(p, R_OK);
+        if (rep == 5) printf("access %s = %d e=%d x=%d w=%d r=%d\n", p, r, r ? errno : 0, r2, r3, r4);
     }
     for (int rep = 0; rep < 6; rep++) {
         int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
         int e1 = fd < 0 ? errno : 0;
         struct stat fs; memset(&fs, 0, sizeof fs);
         if (fd >= 0) { fstat(fd, &fs); close(fd); }
-        if (rep == 5) printf("open %s = %d e=%d mode=%o size=%ld\n", p, fd >= 0, e1, fs.st_mode, (long)fs.st_size);
+        if (rep == 5) printf("open %s = %d e=%d mode=%o uid=%u gid=%u size=%ld\n", p, fd >= 0, e1, fs.st_mode, fs.st_uid, fs.st_gid, (long)fs.st_size);
     }
 }
 

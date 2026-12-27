@@ -91,19 +91,39 @@ they'd expect.
 linuxity new                 # what's available for this CPU
 linuxity new alpine          # named "alpine"
 linuxity new ubuntu dev      # named "dev"
+linuxity new ubuntu:26.04    # another version than a distribution's first
 ```
 
 | distro | | download | notes |
 |---|---|---|---|
-| `alpine` | Alpine Linux 3.24 | ~4 MB | tiny, musl, `apk` |
-| `ubuntu` | Ubuntu 24.04 LTS | ~30 MB | glibc, `apt` |
+| `alpine`, `alpine:edge` | Alpine Linux 3.24, edge | ~4 MB | tiny, musl, `apk` |
+| `ubuntu`, `:26.04`, `:22.04` | Ubuntu 24.04, 26.04, 22.04 LTS | ~30 MB | glibc, `apt` |
+| `debian`, `debian:12` | Debian 13, 12 | ~90 MB | `apt` |
+| `devuan` | Devuan 6 | ~80 MB | Debian without systemd |
+| `kali` | Kali Linux (minimal) | ~125 MB | rolling, `apt` |
 | `arch` | Arch Linux / Arch Linux ARM | 150 / 830 MB | `pacman`; x86-64 needs `zstd` installed |
+| `fedora` | Fedora 45 | ~160 MB | `dnf` |
+| `rocky`, `almalinux` (`:9` too), `centos`, `oracle` | Enterprise Linux 10 and its kin | ~80 MB | `dnf` |
+| `openeuler` | openEuler 24.03 LTS | ~120 MB | `dnf` |
+| `opensuse`, `opensuse:16.0` | Tumbleweed, Leap 16.0 | ~40 MB | `zypper` |
+| `void`, `void:musl` | Void Linux | ~45 MB | rolling, `xbps` |
+| `chimera` | Chimera Linux | ~8 MB | musl, LLVM, `apk` |
+| `gentoo` | Gentoo (stage 3) | ~250 MB | from source, `emerge` |
+
+A release is pinned to the checksum its publisher lists. What has no
+release to pin (a rolling distribution, or an image rebuilt every day: the
+ones Debian, the Enterprise Linuxes, Devuan, openEuler and Leap come from
+are the builds of images.linuxcontainers.org) is taken as it is today and
+checked against the checksum published beside it. `.tar.gz` and `.tar.xz`
+are unpacked by linuxity itself; `tools/try_images.sh` makes every image of
+the catalog and runs a program in each.
 
 `new` downloads the image (with `curl` or `wget`), checks it against the
 checksum its publisher lists, unpacks it, runs the distro's first-time setup,
 and asks for your user name. Downloads are kept, so a second `new` of the
-same distro is instant. The setup fetches the package index (so `apk add` and
-`apt install` work at once); on Ubuntu it also undoes the base image's
+same distro is instant. The setup fetches the package index where the
+package manager wants one fetched (so `apk add` and `apt install` work at
+once; `dnf` and `zypper` fetch theirs when first used); on Ubuntu it also undoes the base image's
 "minimized" mode, so packages install their man pages and `man` works; on
 Arch it sets a mirror and the keyring, then upgrades the whole image
 (`pacman -Syu`): Arch only supports a fully upgraded system, and installing

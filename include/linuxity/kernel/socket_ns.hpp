@@ -22,11 +22,20 @@
 #ifndef LX_KERNEL_SOCKET_NS_HPP
 #define LX_KERNEL_SOCKET_NS_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace lx::kernel {
+
+// This environment has X11 displays of its own (the instance runs
+// linuxity-x11): abstract X11 socket names mean those, not the host's
+// (abi/syscall.hpp, do_sockaddr_un).
+[[nodiscard]] inline std::atomic<bool>& own_x11() {
+    static std::atomic<bool> on{false};
+    return on;
+}
 
 // How this host wants AF_UNIX sockets named.
 enum class SocketNs {

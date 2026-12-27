@@ -470,6 +470,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         // 1:1), but /proc and /sys are STILL synthesized so uname/pid/mounts
         // and hardware topology report linuxity's world, not the host's.
         k.files().mount_host("/", "/");
+        k.files().set_host_owners(login.uid != 0 && login.uid == ::getuid());
         k.files().mount_virtual("/proc", vfs::make_procfs(k.procs(), k.machine()));
         k.files().mount_virtual("/sys", vfs::make_sysfs(k.machine()));
         k.files().mount_virtual("/dev", vfs::make_devfs(
@@ -700,6 +701,9 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
             std::fprintf(stderr, "linuxity: %s\n", first.error.c_str());
             return errno == ENOENT || errno == EACCES ? 127 : 1;
         }
+        const std::string abs = k.files().absolutize(prog_path);
+        if (const auto pc = k.files().classify(abs); pc.realm == kernel::Realm2::host_backed)
+            abi::creds::note_set_ids(*k.procs().find_mut(1), k.files(), abs, pc.host_path);
     }
     runtime::PtraceTrap trap{first.exec_path, first.argv, genvp, {}, pre_exec};
 

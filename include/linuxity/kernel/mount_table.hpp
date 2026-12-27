@@ -205,7 +205,10 @@ public:
 
     // Mount `tree` (rooted anywhere) at `target`; `beneath` slips it under
     // the mount already there. Peers of the mount it lands on get copies.
-    Errno attach(List tree, const std::string& target, bool beneath = false) {
+    // `moving`: the list the tree is still part of. A mount being moved is
+    // in its namespace throughout, so if it is a peer of where it lands it
+    // gets a copy of itself like any other; it leaves its place after that.
+    Errno attach(List tree, const std::string& target, bool beneath = false, List* moving = nullptr) {
         if (tree.empty()) return Errno::einval;
         List& l = list_of(target);
         const Mount* on = deepest(target);
@@ -224,11 +227,21 @@ public:
         const Mount dest = *on;
         if (dest.shared)
             for (const Mount& m : tree) if (m.unbindable) return Errno::einval;
-        rebase(tree, target);
+        const auto top = tree.front().id;
         if (dest.shared) {
             for (Mount& m : tree) if (!m.shared) m.shared = next_group_++;
-            propagate(dest, target, tree);
+            if (moving)
+                for (Mount& m : *moving)
+                    for (const Mount& t : tree) if (t.id == m.id) m.shared = t.shared;
+            List heard = tree;
+            rebase(heard, target);
+            propagate(dest, target, heard);
         }
+        if (moving) {
+            tree = take(*moving, top);
+            settle(*moving);
+        }
+        rebase(tree, target);
         List& home = list_of(target);   // propagate doesn't touch it, but may have grown ns_
         graft(home, std::move(tree), dest.id, over);
         settle(home);
@@ -251,6 +264,13 @@ public:
             return Errno::einval;       // only a whole detached tree
         }
         List& from = from_detached ? detached_ : *cur_;
+        if (!from_detached) {
+            List tree;
+            const auto ids = subtree(from, m->id);
+            tree.push_back(*m);
+            for (const Mount& x : from) if (x.id != tree.front().id && ids.count(x.id)) tree.push_back(x);
+            return attach(std::move(tree), target, beneath, &from);
+        }
         const List before = from;
         List tree = take(from, m->id);
         settle(from);
@@ -267,21 +287,61 @@ public:
         List& l = list_of(at_path);
         const auto mine = subtree(l, gone.id);
         if (mine.size() > 1 && !detach) return Errno::ebusy;
+        // What goes with it, per list: the mount at the same place on every
+        // mount that hears from its parent, whatever that mount is (the
+        // kernel doesn't ask whether it once came from here). Chosen first,
+        // against the tree as it stands, and taken out together after: one
+        // of them may sit on another, or be held only by another.
+        std::map<List*, std::set<std::uint64_t>> dead;
+        std::vector<std::pair<List*, std::uint64_t>> asked;
         if (const Mount* p = by_id(l, gone.parent); p && p->shared) {
             const Mount parent = *p;
             for_each_receiver(parent, [&](List& ql, const Mount& q, std::uint32_t, std::uint32_t) {
                 const auto where = same_place(parent, gone.prefix, q);
                 if (where.empty()) return;
                 for (const Mount& c : ql)
-                    if (c.parent == q.id && c.prefix == where && c.guest) {
-                        const auto id = c.id;
-                        if (detach || subtree(ql, id).size() == 1) (void)take(ql, id);
+                    if (c.parent == q.id && c.prefix == where && c.guest && c.id != gone.id) {
+                        asked.emplace_back(&ql, c.id);
                         break;
                     }
             });
         }
         List& home = list_of(at_path);
-        (void)take(home, gone.id);
+        for (const auto id : mine) dead[&home].insert(id);
+        // One of them goes unless a mount below it stays. A mount sitting
+        // exactly on top of it (this one was slipped under that one when it
+        // arrived) doesn't hold it: that one moves down onto what this was on.
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& [lp, id] : asked) {
+                auto& ids = dead[lp];
+                if (ids.count(id)) continue;
+                const Mount* c = by_id(*lp, id);
+                bool held = false;
+                for (const Mount& k : *lp) held = held || (k.parent == id && k.prefix != c->prefix && !ids.count(k.id));
+                if (!held || detach) grew = ids.insert(id).second || grew;
+            }
+        }
+        for (auto& [lp, ids] : dead) {
+            List& ql = *lp;
+            // (MNT_DETACH: what hangs below one of them, but not on it, goes too)
+            for (bool grew = detach; grew;) {
+                grew = false;
+                for (const Mount& m : ql) {
+                    if (ids.count(m.id) || !ids.count(m.parent)) continue;
+                    const Mount* up = by_id(ql, m.parent);
+                    if (up && up->prefix != m.prefix && !mine.count(m.parent)) grew = ids.insert(m.id).second || grew;
+                }
+            }
+            for (Mount& m : ql) {
+                if (ids.count(m.id)) continue;
+                std::uint64_t up = m.parent;
+                for (const Mount* a; up && ids.count(up) && (a = by_id(ql, up));) up = a->parent;
+                m.parent = up;
+            }
+            for (const Mount& m : ql) if (ids.count(m.id) && m.shared) heir_[m.shared] = m.master;
+            std::erase_if(ql, [&](const Mount& m) { return ids.count(m.id) != 0; });
+        }
         settle_all();
         drop_empty_groups();
         return Errno::ok;
@@ -366,10 +426,8 @@ public:
     }
 
     // pivot_root(2): the mount at `new_root` becomes the root, the old root
-    // goes to `put_old`. `renamed` maps every old path to its new one.
-    template <class Rename>
-    Errno pivot(const std::string& new_root, const std::string& put_old, std::string_view old_root,
-                Rename&& renamed) {
+    // goes to `put_old`.
+    Errno pivot(const std::string& new_root, const std::string& put_old, std::string_view old_root) {
         const Mount* n = deepest(new_root);
         const Mount* r = deepest(old_root);
         const Mount* holder = deepest(put_old);
@@ -382,9 +440,12 @@ public:
         if (r->shared || (np && np->shared)) return Errno::einval;
         const auto nid = n->id, hid = holder->id;
         const auto mine = subtree(l, nid);
+        const std::string old_at = strictly_under(put_old, new_root) ? below(put_old, new_root) : std::string{"/"};
         for (Mount& m : l) {
             if (m.producer && m.origin.empty()) m.origin = m.prefix;
-            m.prefix = mine.count(m.id) ? join("/", below(m.prefix, new_root)) : renamed(m.prefix);
+            // (what new_root was mounted over, at the same path, is the old tree's)
+            m.prefix = mine.count(m.id) ? join("/", below(m.prefix, new_root))
+                                        : join(old_at, under(m.prefix, old_root) ? below(m.prefix, old_root) : m.prefix);
             if (m.prefix.empty()) m.prefix = "/";
             m.guest = true;
             if (m.id == nid) m.parent = 0;
@@ -479,6 +540,7 @@ private:
     void for_each_receiver(const Mount& from, F&& f) {
         std::vector<std::uint32_t> todo{from.shared};
         std::set<std::uint32_t> seen{from.shared};
+        via_.clear();
         const auto lists = [&] {
             std::vector<List*> v;
             for (auto& [id, l] : ns_) v.push_back(&l);
@@ -494,7 +556,10 @@ private:
                     const bool peer = q.shared == g && i == 0, slave = q.master == g;
                     if (!peer && !slave) continue;
                     f(*l, q, g, q.shared);
-                    if (slave && q.shared && seen.insert(q.shared).second) todo.push_back(q.shared);
+                    if (slave && q.shared && seen.insert(q.shared).second) {
+                        todo.push_back(q.shared);
+                        via_[q.shared] = g;
+                    }
                 }
             }
         }
@@ -507,7 +572,12 @@ private:
         for_each_receiver(dest, [&](List& ql, const Mount& q, std::uint32_t heard, std::uint32_t own) {
             const std::string where = same_place(dest, target, q);
             if (where.empty()) return;
-            const auto src = groups[heard];
+            // what it copies: the copy its master's group got, or, where a
+            // master on the way doesn't show the place and got none, the
+            // one before that
+            std::uint32_t from = heard;
+            while (!groups.count(from) && via_.count(from)) from = via_[from];
+            const auto src = groups[from];
             if (src.empty()) return;
             List copy = tree;
             rebase(copy, where);
@@ -535,7 +605,8 @@ private:
         for (const Mount& m : detached_) n += m.shared == g;
         return n;
     }
-    // The last peer of a group is gone: its slaves have no one to hear from.
+    // The last peer of a group is gone: its slaves hear from what it heard
+    // from, or from no one.
     void drop_empty_groups() {
         std::set<std::uint32_t> live;
         const auto each = [&](auto&& f) {
@@ -543,10 +614,17 @@ private:
             for (Mount& m : detached_) f(m);
         };
         each([&](Mount& m) { live.insert(m.shared); });
-        each([&](Mount& m) { if (m.master && !live.count(m.master)) m.master = 0; });
+        each([&](Mount& m) {
+            while (m.master && !live.count(m.master)) {
+                const auto it = heir_.find(m.master);
+                m.master = it == heir_.end() ? 0 : it->second;
+            }
+        });
     }
 
     std::map<std::uint64_t, List> ns_;   // node-based: cur_ stays valid
+    std::map<std::uint32_t, std::uint32_t> via_;   // for_each_receiver: the group a group was reached from
+    std::map<std::uint32_t, std::uint32_t> heir_;  // what a group that may be gone was a slave of
     List detached_;
     List* cur_{nullptr};
     std::uint64_t cur_id_{0};

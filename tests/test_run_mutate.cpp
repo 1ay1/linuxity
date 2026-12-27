@@ -20,6 +20,7 @@
 static const char* kSrc =
     "#include <stdio.h>\n"
     "#include <string.h>\n"
+    "#include <errno.h>\n"
     "#include <unistd.h>\n"
     "#include <fcntl.h>\n"
     "#include <sys/stat.h>\n"
@@ -148,6 +149,20 @@ static const char* kSrc =
     "  int pf = open(\"/priv/sub/f\", O_WRONLY|O_CREAT|O_TRUNC, 0644);\n"
     "  if (pf < 0) return 49;\n"
     "  close(pf);\n"
+    // What `mkdir -p` does in a directory only the LOWER layer has: go there,
+    // make one, look at it. Over and over from the same call sites, so the
+    // in-guest handler answers the later rounds; it was told the parent has no
+    // upper copy as the mkdir was making one, and said the new one isn't there.
+    "  for (char c = 'a'; c <= 'l'; ++c) {\n"
+    "    char d[] = \"/ml/x\"; d[4] = c; struct stat ms;\n"
+    "    if (stat(d, &ms) != 0 || chdir(d) != 0) return 54;\n"
+    "    if (mkdir(\"new\", 0755) != 0) return 55;\n"
+    "    if (stat(\"new\", &ms) != 0) return 56;\n"
+    "    int nd = open(\"new\", O_RDONLY|O_DIRECTORY|O_NOFOLLOW);\n"
+    "    if (nd < 0) return 57;\n"
+    "    if (fchdir(nd) != 0 || mkdir(\"sub\", 0755) != 0) return 58;\n"
+    "    close(nd);\n"
+    "  }\n"
     "  return 42;\n}\n";
 
 int main() {
@@ -160,6 +175,7 @@ int main() {
     // the whiteout and O_EXCL-over-lower fixtures.
     const auto tree = lxtest::make_tree("mutate", /*overlay=*/true,
         "mkdir -p /tmp/lx_mutate_root/base"
+        " && for c in a b c d e f g h i j k l; do mkdir -p /tmp/lx_mutate_root/ml/$c; done"
         " && mkdir -p -m 750 /tmp/lx_mutate_root/priv/sub"
         " && printf lower > /tmp/lx_mutate_root/lower_only"
         " && printf old > /tmp/lx_mutate_root/excl_lower"

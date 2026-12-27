@@ -18,6 +18,7 @@
 
 #include "options.hpp"
 
+#include "linuxity/host/affinity.hpp"
 #include "linuxity/env/config.hpp"
 #include "linuxity/env/control.hpp"
 #include "linuxity/env/json.hpp"
@@ -55,6 +56,9 @@ extern char** environ;
 // the static guest helper, embedded at build time (bridge_blob.S)
 extern "C" const unsigned char lx_bridge_blob[];
 extern "C" const unsigned char lx_bridge_blob_end[];
+// the X11 side of the display (src/guest/linuxity-x11.c), embedded the same way
+extern "C" const unsigned char lx_x11_blob[];
+extern "C" const unsigned char lx_x11_blob_end[];
 
 namespace lx::cli {
 
@@ -99,6 +103,7 @@ public:
             why = "already running";
             return false;
         }
+        owner_ = ::getpid();        // from here on there is something of ours to take away (cleanup)
         listener_ = env::control::listen_at(o_.control_path, why);
         if (listener_.fd < 0) { why = "control socket: " + why; return false; }
 
@@ -112,6 +117,7 @@ public:
         (void)::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
         if (o_.cfg.bridge) start_bridge();
+        add_x11();
 
         (void)env::write_file_atomic(o_.pid_path, std::to_string(::getpid()) + "\n");
         for (auto& sc : o_.cfg.services) {
@@ -153,6 +159,14 @@ public:
         int timeout = block ? next_timer_ms() : 0;
         const int n = ::poll(p.data(), static_cast<nfds_t>(p.size()), timeout);
         if (n < 0 && errno != EINTR) return false;
+        // paths from here on are the environment's, not those of whoever
+        // made the last call; and that call's again once this returns
+        struct Own {
+            Kern& k;
+            std::optional<typename std::remove_cvref_t<decltype(k.files())>::AsInit> view;
+            explicit Own(Kern& kk) : k{kk} { const std::lock_guard g{k.mutex()}; view.emplace(k.files(), k.procs().init_pid()); }
+            ~Own() { const std::lock_guard g{k.mutex()}; view.reset(); }
+        } own{k_};
 
         if (p[2].revents & POLLIN) on_signal();
         if (p[1].revents & POLLIN) accept_clients();
@@ -191,6 +205,21 @@ public:
     void cleanup() {
         if (cleaned_) return;
         cleaned_ = true;
+        // What is taken away below is this instance's: its socket, its pid
+        // file. One that never got to be the instance (another holds the
+        // lock) has none; taking the pid file away all the same took the
+        // RUNNING instance's, which was then "not running" to everyone who
+        // asked. And a process forked from the instance that ends by
+        // returning (not by _exit) comes through here with the instance's
+        // state copied into it: it removed the socket of an instance that
+        // went on running, which nobody could reach from then on, and whose
+        // sessions were never heard of again.
+        if (owner_ != ::getpid()) {
+            if (owner_ != 0)
+                std::fprintf(stderr, "linuxity: %s: a process forked from the instance (pid %d, of %d) ended through its cleanup; nothing of the instance's was touched\n",
+                             o_.env_name.c_str(), static_cast<int>(::getpid()), static_cast<int>(owner_));
+            return;
+        }
         for (auto& c : clients_) ::close(c->fd);
         clients_.clear();
         for (auto& b : bridge_conns_) ::close(b->fd);
@@ -200,6 +229,14 @@ public:
             if (!listener_.abstract) ::unlink(o_.control_path.c_str());
         }
         if (bridge_listen_ >= 0) ::close(bridge_listen_);
+        // the owners, links and deletions on record are on the disk before the
+        // environment counts as stopped
+        if (!h_.layers.empty())
+            for (const auto leaf : kernel::FileNamespace::internal_leaves())
+                if (const int fd = ::open((h_.layers.front() + "/" + std::string{leaf}).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); fd >= 0) {
+                    (void)::fsync(fd);
+                    ::close(fd);
+                }
         ::unlink(o_.pid_path.c_str());
         if (lock_fd_ >= 0) ::close(lock_fd_);
     }
@@ -354,6 +391,10 @@ private:
             set("PATH", helpers_path_ + (p.empty() ? "" : ":" + p));
         }
         set("LINUXITY_ENV", o_.env_name);
+        // An X11 display of its own for each session, in turn (linuxity-x11
+        // listens on a few): a program launched has its own window on the
+        // host, not a corner of a screen it shares with the others.
+        if (x11_) set("DISPLAY", ":" + std::to_string(next_display_++ % 8));
         for (const auto& [k, v] : extra) set(k, v);
         return e;
     }
@@ -392,8 +433,11 @@ private:
         if (guest.find('/') == std::string::npos) {
             guest = h_.which(guest, env_get(envp, "PATH"));
             if (guest.empty()) { close_fds(); why = argv[0] + ": command not found"; return 0; }
+        } else if (guest.front() != '/') {   // `lx ./prog`: from where the session starts
+            guest = (spec.cwd.empty() ? (o_.cwd.empty() ? u->home : o_.cwd) : spec.cwd) + "/" + guest;
         }
         Launch l = h_.prepare(guest, argv);
+        if (l.error.empty() && ::access(l.exec_path.c_str(), X_OK) != 0) l.error = argv[0] + ": " + std::strerror(errno);
         if (!l.error.empty()) { close_fds(); why = l.error; return 0; }
 
         // fds: one means a terminal for all three, otherwise 0/1/2 in order
@@ -439,6 +483,11 @@ private:
         }
         pi.exe = guest;
         abi::creds::login(pi, u->uid, u->gid, u->groups);
+        {   // `lx sudo ...`: the program itself may be set-user-ID
+            const std::string abs = k_.files().absolutize(guest);
+            if (const auto pc = k_.files().classify(abs); pc.realm == kernel::Realm2::host_backed)
+                abi::creds::note_set_ids(pi, k_.files(), abs, pc.host_path);
+        }
         if (const auto* init = k_.procs().find(pi.ppid)) k_.procs().inherit_ns(pi, *init, 0);
         k_.procs().upsert(pi);
         k_.procs().assign_ns_pid(gpid);
@@ -698,7 +747,8 @@ private:
             applied.push_back("service." + sc.name);
         }
         for (auto it = services_.begin(); it != services_.end();) {
-            const bool keep = std::any_of(next.services.begin(), next.services.end(),
+            const bool keep = it->first == kX11 ||      // ours, not the config's
+                              std::any_of(next.services.begin(), next.services.end(),
                                           [&](const env::Service& s) { return s.name == it->first; });
             if (keep) { ++it; continue; }
             stop_service(it->second);
@@ -787,6 +837,32 @@ private:
         std::lock_guard g{k_.mutex()};
         k_.files().mount_host("/run/linuxity/bin", bin);
         helpers_path_ = "/run/linuxity/bin";
+    }
+
+    // X11 programs: linuxity-x11 as a service of the instance's own, where
+    // the display is ours (a desktop's compositor has its own Xwayland).
+    // It only listens until a program connects; see src/guest/linuxity-x11.c.
+    static constexpr const char* kX11 = "x11";
+    void add_x11() {
+        if (!o_.own_display || services_.count(kX11)) return;
+        const std::string bin = o_.run_dir + "/bin";
+        if (helpers_path_.empty()) {            // (no bridge: the directory is still to be made)
+            if (!env::mkdirs(bin)) return;
+            std::lock_guard g{k_.mutex()};
+            k_.files().mount_host("/run/linuxity/bin", bin);
+            helpers_path_ = "/run/linuxity/bin";
+        }
+        const std::string_view blob{reinterpret_cast<const char*>(lx_x11_blob),
+                                    static_cast<std::size_t>(lx_x11_blob_end - lx_x11_blob)};
+        const std::string helper = bin + "/linuxity-x11";
+        if (!env::write_file_atomic(helper, blob) || ::chmod(helper.c_str(), 0755) != 0) return;
+        Svc sv;
+        sv.cfg.name = kX11;
+        sv.cfg.command = {helpers_path_ + "/linuxity-x11"};
+        sv.cfg.cwd = "/";
+        services_[kX11] = std::move(sv);
+        x11_ = true;
+        kernel::own_x11().store(true);
     }
 
     void accept_bridge() {
@@ -926,6 +1002,7 @@ private:
         for (auto& a : argv) av.push_back(a.data());
         av.push_back(nullptr);
         ::pid_t pid = -1;
+        host::widen_affinity();
         const int rc = ::posix_spawnp(&pid, av[0], &fa, &at, av.data(), environ);
         ::posix_spawn_file_actions_destroy(&fa);
         ::posix_spawnattr_destroy(&at);
@@ -1007,9 +1084,12 @@ private:
     env::control::Listener listener_;
     int sig_fd_{-1};
     int lock_fd_{-1};
+    ::pid_t owner_{0};          // the process that is the instance (holds the lock)
     int bridge_listen_{-1};
     std::string bridge_name_;
     std::string helpers_path_;
+    bool x11_{false};                       // sessions get an X11 display (add_x11)
+    mutable unsigned next_display_{0};
     std::int64_t bridge_seq_{0};
     std::map<std::int64_t, int> pending_;   // bridge request id -> guest conn
     std::vector<std::unique_ptr<Client>> clients_;

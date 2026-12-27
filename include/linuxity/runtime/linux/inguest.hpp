@@ -62,8 +62,12 @@ namespace lx::runtime::inguest {
         case S::getdents64: case S::lseek:
         case S::access: case S::faccessat: case S::faccessat2:
         case S::getpid: case S::getuid: case S::geteuid: case S::getgid: case S::getegid:
+        case S::getpgid: case S::getsid:
         case S::set_tid_address: case S::getcwd: case S::ioctl: case S::pread64:
-        case S::prlimit64:
+        case S::prlimit64: case S::wait4:
+        case S::mkdir: case S::mkdirat: case S::unlink: case S::unlinkat:
+        case S::clone: case S::fork: case S::set_robust_list: case S::rseq:
+        case S::fchmod: case S::utimensat: case S::fgetxattr: case S::flistxattr:
             return true;
         default:
             return false;
@@ -82,9 +86,10 @@ struct Region {
     bool verified{false};            // base checked to be mapped in this mm
     bool owner{false};               // its fd map describes this process's fds
     bool shared{false};              // shares memory with parent_tg (vfork)
+    std::uint64_t mail{0};           // where its process page was left for it (lx_ig_mail), until read
     bool self{false};                // mapped by a rewritten library's start-up code
     // what the proc page says of the owner: ids_ok, pid, uid, euid, gid, egid
-    std::array<std::uint32_t, 6> ident{};
+    std::array<std::uint32_t, 8> ident{};
     // the proc page's held[] (see inguest_abi.h), once it has been written
     std::array<std::uint64_t, LX_IG_FDS / 64> held{};
     bool held_ok{false};
@@ -107,6 +112,7 @@ struct Region {
 struct Layout {
     std::uint32_t common{0}, guard_start{0}, guard_end{0}, fault_ret{0};
     std::uint32_t boot{0}, boot_end{0}, boot_probe{0};   // 0: no start-up code on this arch
+    std::uint32_t wait_start{0}, wait_done{0}, wait_bail{0};
     bool ok{false};
 };
 inline const Layout& layout() {
@@ -121,6 +127,9 @@ inline const Layout& layout() {
         out.guard_start = h.guard_start;
         out.guard_end = h.guard_end;
         out.fault_ret = h.fault_ret;
+        out.wait_start = h.wait_start;
+        out.wait_done = h.wait_done;
+        out.wait_bail = h.wait_bail;
         out.ok = h.common < b.size() && h.guard_end <= b.size();
         if (h.boot < h.boot_end && h.boot_end <= b.size() && h.boot_probe >= h.boot && h.boot_probe < h.boot_end) {
             out.boot = h.boot;
@@ -151,7 +160,10 @@ inline const Layout& layout() {
 //    4c 8b 4c 24 08   mov 0x8(%rsp), %r9     (syscall(2))
 // replaced by `jmp rel32`, written as part of one aligned 8-byte word when
 // other threads could be running it.
-// aarch64: `mov x8, #nr` or `mov x8, xN` before `svc #0`, replaced by `b`.
+// aarch64: a constant or a register moved to a register, or one loaded from
+// [reg, #n] (Go's raw syscalls), before `svc #0`, replaced by `b`. The call
+// that trapped is made again from the site, so only what can run twice counts.
+// (dso_patch.hpp takes more: nothing has run yet when it looks.)
 
 #if defined(__x86_64__)
 inline constexpr std::size_t kSiteLen = 7;   // moved instruction + syscall
@@ -251,7 +263,11 @@ inline constexpr std::size_t kMoveLen = 4;
     if (svc != 0xd4000001u) return false;               // svc #0
     if ((mv & 0x7fe0001fu) == 0x52800008u)              // movz x8|w8, #imm16
         return ((mv >> 5) & 0xffffu) == nr;
-    return (mv & 0xffe0ffffu) == 0xaa0003e8u;           // mov x8, xN (orr x8, xzr, xN)
+    const std::uint32_t to = mv & 31u;
+    if ((mv & 0x1f800000u) == 0x12800000u) return true;      // movz, movn, movk
+    if ((mv & 0x7fe0ffe0u) == 0x2a0003e0u)                   // mov xD, xN (orr xD, xzr, xN)
+        return ((mv >> 16) & 31u) != to;
+    return (mv & 0xbfc00000u) == 0xb9400000u && ((mv >> 5) & 31u) != to;   // ldr xD|wD, [xN, #n]
 }
 [[nodiscard]] inline std::vector<unsigned char> make_stub(std::uint64_t stub, std::uint64_t common,
                                                          const unsigned char* moved, std::uint64_t site) {

@@ -16,11 +16,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -34,20 +37,26 @@ namespace lx::runtime::inguest {
 
 static_assert(sizeof(lx_ig_table) <= LX_IG_TABLE_SIZE, "in-guest table outgrew its mapping");
 static_assert(sizeof(lx_ig_proc) <= LX_IG_PROC_SIZE, "per-process area");
-static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE + 0x1000 <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
-static_assert(sizeof(lx_ig_stats) <= 0x1000, "stats page is one page");
+static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE + 0x4000 <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
+static_assert(sizeof(lx_ig_stats) <= LX_IG_STATS_SIZE, "the counters");
+static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABLE_OFF | LX_IG_STATS_OFF |
+                LX_IG_BLOB_FILE_OFF | LX_IG_CODE_MAX | LX_IG_GUARD_SIZE) & 0xffff) == 0, "parts start on 64 KB");
 static_assert(sizeof(lx_ig_fd) == 256, "fd map entry");
-static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x1000 <= LX_IG_STACKS_OFF, "fd map overlaps the stacks");
+static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + LX_IG_GUARD_SIZE <= LX_IG_STACKS_OFF, "fd map overlaps the stacks");
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
 static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_VDIR_OFF, "union slots overlap the dir cache");
 static_assert(LX_IG_VDIR_OFF + LX_IG_VDIRS * sizeof(lx_ig_dir) <= LX_IG_TABLE_OFF, "dir cache overlaps the table");
 // the numbers src/inguest/entry_x86_64.S's start-up code is written with
-static_assert(LX_IG_REGION_SIZE == 0x1d2000 && LX_IG_TABLE_OFF == 0x91000 && LX_IG_TABLE_SIZE == 0x140000 &&
-              LX_IG_STATS_OFF == 0x1d1000 && LX_IG_BLOB_FILE_OFF == 0x141000 && LX_IG_CODE_MAX == 0x8000 &&
-              LX_IG_PROC_OFF == 0x8000 && LX_IG_PROC_OFF + LX_IG_PROC_SIZE == 0xd000 &&
-              LX_IG_FDMAP_OFF == 0x10000 && LX_IG_STACKS_OFF == 0x51000, "start-up code: region layout");
+static_assert(LX_IG_REGION_SIZE == 0x380000 && LX_IG_TABLE_OFF == 0xb0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
+              LX_IG_STATS_OFF == 0x370000 && LX_IG_STATS_SIZE == 0x10000 && LX_IG_BLOB_FILE_OFF == 0x2d0000 &&
+              LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 && LX_IG_PROC_OFF + LX_IG_PROC_SIZE == 0x18000 &&
+              LX_IG_FDMAP_OFF == 0x20000 && LX_IG_STACKS_OFF == 0x70000 && LX_IG_GUARD_SIZE == 0x10000, "start-up code: region layout");
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
               offsetof(lx_ig_proc, boot_table) == 0x40, "start-up code: process page");
+
+static_assert(offsetof(lx_ig_proc, ev) == LX_IG_MAIL_PROC && LX_IG_MAIL_PROC % 16 == 0 && sizeof(lx_ig_mail) <= 0x1000 &&
+              offsetof(lx_ig_mail, base) == 16 && offsetof(lx_ig_mail, n_fds) == 24 && offsetof(lx_ig_mail, proc) == 32 &&
+              offsetof(lx_ig_mail, fds) == 32 + LX_IG_MAIL_PROC, "start-up code: what the supervisor leaves it");
 
 // The 128-bit key the in-guest handler's own syscalls carry (see seccomp_filter.hpp).
 // Made once, before the first guest is forked, so the filter and the table
@@ -136,10 +145,15 @@ public:
     [[nodiscard]] bool has_code() const noexcept { return has_code_; }
     [[nodiscard]] const std::uint64_t* key_words() const noexcept { return t_->key; }
     // The two "get the terminal's settings" requests (isatty's question).
-    void set_tty_requests(std::uint32_t a, std::uint32_t b) {
+    void set_tty_requests(std::uint32_t a, std::uint32_t b, std::uint32_t winsz) {
         if (!t_) return;
+        store(&t_->winsz_req, winsz);
         store(&t_->tty_req[0], a);
         store(&t_->tty_req[1], b);
+    }
+    // The highest guest pid given out (see lx_ig_table.pid_top).
+    void set_pid_top(std::uint32_t n) {
+        if (t_ && n > t_->pid_top) store(&t_->pid_top, n);
     }
 
     // Host file (dev, ino, size, mtime) has the rewritten copy `copy` (empty:
@@ -171,7 +185,7 @@ public:
         return true;
     }
     // the table, then one page of counters the guests write
-    static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + 0x1000;
+    static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + LX_IG_STATS_SIZE;
     [[nodiscard]] std::uint64_t hits() const {
         return stats_ ? __atomic_load_n(&stats_->hits, __ATOMIC_RELAXED) : 0;
     }
@@ -192,8 +206,78 @@ public:
                                          __ATOMIC_ACQUIRE) : 0;
     }
 
+    // A guest process: what its host pid is called in the guest, for the
+    // blob's own waits. Kept past its end (a wait may be about to name it)
+    // until kPidsKept more have gone.
+    void add_pid(int host, int guest) {
+        if (!stats_ || host <= 0 || guest <= 0) return;
+        put_pid(stats_->pids, host, guest);
+        put_pid(stats_->gpids, guest, host);
+    }
+    void pid_gone(int host, int guest) {
+        if (!stats_) return;
+        pids_gone_.push_back({host, guest});
+        if (pids_gone_.size() <= kPidsKept) return;
+        const auto [h, g] = pids_gone_.front();
+        pids_gone_.pop_front();
+        drop_pid(stats_->pids, h, g);
+        drop_pid(stats_->gpids, g, h);
+    }
+    // The guest pids the blob's waits returned since last time. False: more
+    // than there is room for.
+    template <class Fn>
+    [[nodiscard]] bool take_waited(Fn&& fn) {
+        if (!stats_) return true;
+        const std::uint32_t wr = __atomic_load_n(&stats_->waited_wr, __ATOMIC_ACQUIRE);
+        const bool all = wr - waited_seen_ <= LX_IG_WAITED;
+        for (; all && waited_seen_ != wr; ++waited_seen_)
+            fn(__atomic_load_n(&stats_->waited[waited_seen_ % LX_IG_WAITED], __ATOMIC_ACQUIRE));
+        waited_seen_ = wr;
+        return all;
+    }
+    // The names the blob made and removed since last time, each given to
+    // `fn` (and on record when it returns) before the blob stops minding it.
+    // One still being made is left for the next time -- for good only when
+    // its maker was killed over it, so then what is there decides.
+    [[nodiscard]] bool names_waiting() const {
+        return stats_ && __atomic_load_n(&stats_->names_wr, __ATOMIC_ACQUIRE) != stats_->names_rd;
+    }
+    template <class Fn>
+    void take_names(Fn&& fn) {
+        if (!stats_) return;
+        std::uint32_t rd = stats_->names_rd;
+        const std::uint32_t wr = __atomic_load_n(&stats_->names_wr, __ATOMIC_ACQUIRE);
+        if (rd == wr) return;
+        for (std::uint32_t i = rd; i != wr && i - rd < LX_IG_NAMES; ++i) {
+            lx_ig_name& m = stats_->names[i & (LX_IG_NAMES - 1)];
+            const std::uint32_t s = __atomic_load_n(&m.state, __ATOMIC_ACQUIRE);
+            const bool mine = s >> 2 == (i & 0x3fffffffu) && s != 0;
+            bool over = mine && (s & 3u) != LX_IG_NAME_BUSY;
+            if (!over) {
+                const auto now = std::chrono::steady_clock::now();
+                if (name_stuck_ != i) { name_stuck_ = i; name_stuck_at_ = now; }
+                else if (now - name_stuck_at_ > std::chrono::seconds{2}) over = true;
+            }
+            if (!over) continue;
+            if (mine && (s & 3u) != LX_IG_NAME_NOOP && m.len < LX_IG_FD_PATH && !(name_seen_ >> (i & 63u) & 1u))
+                fn(std::string(m.path, m.len), m.op == LX_IG_NAME_MADE, m.uid, m.gid, (s & 3u) == LX_IG_NAME_DONE);
+            name_seen_ |= std::uint64_t{1} << (i & 63u);
+        }
+        while (rd != wr && (name_seen_ >> (rd & 63u) & 1u)) {
+            name_seen_ &= ~(std::uint64_t{1} << (rd & 63u));
+            __atomic_store_n(&stats_->names[rd & (LX_IG_NAMES - 1)].state, 0u, __ATOMIC_RELEASE);
+            ++rd;
+        }
+        __atomic_store_n(&stats_->names_rd, rd, __ATOMIC_RELEASE);
+    }
+    void set_no_robust_list() { if (t_) store(&t_->no_robust_list, 1u); }
+    void set_no_rseq() { if (t_) store(&t_->no_rseq, 1u); }
+    void set_fork_ok(bool on) { store(&t_->fork_ok, on ? 1u : 0u); }
+    void set_pid_ns() { store(&t_->pid_ns, 1u); }
+
     void set_enabled(bool on) { store(&t_->enabled, on && !dead_ ? 1u : 0u); }
     [[nodiscard]] bool enabled() const { return t_ && t_->enabled != 0; }
+    void set_host_owners(bool on) { store(&t_->host_owners, on ? 1u : 0u); }
 
     void set_mounts(const std::vector<Mount>& ms) {
         begin();
@@ -230,15 +314,72 @@ public:
         if (cut != std::string_view::npos)
             add_exc(lx_ig_hash(dir.data(), len(dir)) ^ LX_IG_WO_DIR_SALT);
     }
+    // The name is there again. (Its directory keeps the merged listing.)
+    void drop_whiteout(std::string_view guest) {
+        if (!t_) return;
+        const std::uint64_t h = lx_ig_hash(guest.data(), len(guest));
+        const std::uint32_t i = static_cast<std::uint32_t>(h) & (LX_IG_EXC_SLOTS - 1);
+        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
+            std::uint64_t& slot = t_->exc[(i + k) & (LX_IG_EXC_SLOTS - 1)];
+            if (slot == 0) return;
+            if (slot != h) continue;
+            begin();
+            store64(&slot, kExcDead);
+            end();
+            --exc_count_;
+            return;
+        }
+    }
     // Exactly this guest path, or this host path.
     void add_leaf(std::string_view path) { add_exc(lx_ig_hash(path.data(), len(path)) ^ LX_IG_LEAF_SALT); }
+
+    // The owner (and mode, or LX_IG_OWN_HOST_MODE) on record for a guest
+    // path. False when there is no room: the path must be a leaf then.
+    [[nodiscard]] bool set_own(std::string_view guest, std::uint32_t uid, std::uint32_t gid, std::uint32_t mode) {
+        if (!t_) return true;
+        exc_clean_ = false;
+        const std::uint64_t h = lx_ig_hash(guest.data(), len(guest));
+        const std::uint32_t i = static_cast<std::uint32_t>(h) & (LX_IG_OWN_SLOTS - 1);
+        const bool plain = uid == 0 && gid == 0 && mode == LX_IG_OWN_HOST_MODE;
+        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
+            lx_ig_own& o = t_->own[(i + k) & (LX_IG_OWN_SLOTS - 1)];
+            if (o.hash == h) {
+                if (o.uid == uid && o.gid == gid && o.mode == mode) return true;
+                const bool was_plain = o.uid == 0 && o.gid == 0 && o.mode == LX_IG_OWN_HOST_MODE;
+                begin();
+                o.uid = uid; o.gid = gid; o.mode = mode;
+                end();
+                if (plain && !was_plain) ++own_dead_;
+                else if (was_plain && !plain && own_dead_) --own_dead_;
+                return true;
+            }
+            if (o.hash == 0) {
+                if (plain) return true;
+                begin();
+                o.uid = uid; o.gid = gid; o.mode = mode;
+                store64(&o.hash, h);
+                end();
+                return true;
+            }
+        }
+        return plain;
+    }
+    // Enough records went away that starting over is worth it.
+    [[nodiscard]] bool own_stale() const { return own_dead_ > LX_IG_OWN_SLOTS / 4; }
 
     // Forget every exception, before adding the live set back.
     void clear_exc_begin() {
         begin();
-        std::memset(t_->exc, 0, sizeof t_->exc);
-        std::memset(t_->exc_bloom, 0, sizeof t_->exc_bloom);
+        // A table nothing was put in yet is the file's zeros: writing them
+        // again would make the kernel give 2.5 MB of pages to every start.
+        if (!exc_clean_) {
+            std::memset(t_->exc, 0, sizeof t_->exc);
+            std::memset(t_->exc_bloom, 0, sizeof t_->exc_bloom);
+            std::memset(t_->own, 0, sizeof t_->own);
+        }
+        exc_clean_ = true;
         exc_count_ = 0;
+        own_dead_ = 0;
     }
     void clear_exc_end() { end(); }
     [[nodiscard]] bool exc_crowded() const { return exc_count_ > LX_IG_EXC_SLOTS / 2; }
@@ -288,33 +429,74 @@ public:
     void drop_cwd(int tgid) {
         lx_ig_cwd* slot = t_ ? find_cwd(tgid, false) : nullptr;
         if (!slot) return;
-        // leave the tgid (a tombstone keeps later probes' chains intact) but
-        // drop the path; a reused pid gets it back at its first trap
+        // A tombstone (-1) keeps later probes' chains intact and is free for
+        // the next process. (It used to keep the tgid, and be nobody's: after
+        // 256 processes no new one had a slot, and in a long-running
+        // environment every relative path trapped from then on.)
         store(&slot->seq, slot->seq + 1);
         slot->len = 0;
+        __atomic_store_n(&slot->tgid, -1, __ATOMIC_RELEASE);
         store(&slot->seq, slot->seq + 1);
+        // one that ends a chain needn't be there at all
+        std::uint32_t i = static_cast<std::uint32_t>(slot - t_->cwds);
+        if (t_->cwds[(i + 1) & (LX_IG_CWD_SLOTS - 1)].tgid != 0) return;
+        for (std::uint32_t k = 0; k < LX_IG_CWD_SLOTS && t_->cwds[i].tgid == -1; ++k, i = (i - 1) & (LX_IG_CWD_SLOTS - 1))
+            __atomic_store_n(&t_->cwds[i].tgid, 0, __ATOMIC_RELEASE);
     }
 
 private:
+    static constexpr std::size_t kPidsKept = 512;
+    std::deque<std::pair<int, int>> pids_gone_;
+    std::uint32_t waited_seen_{0};
+    std::uint64_t name_seen_{0};         // of names[]: taken, one before it still busy
+    std::uint32_t name_stuck_{~0u};
+    std::chrono::steady_clock::time_point name_stuck_at_{};
+    static_assert(LX_IG_NAMES == 64);
+    static constexpr std::uint64_t kPidDead = 1;   // a slot whose entry went: a probe goes on past it
+    static std::uint64_t pid_pair(int key, int v) {
+        return static_cast<std::uint64_t>(static_cast<std::uint32_t>(key)) << 32 | static_cast<std::uint32_t>(v);
+    }
+    static void put_pid(std::uint64_t* m, int key, int v) {
+        std::uint64_t* spare = nullptr;
+        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
+            std::uint64_t& s = m[(static_cast<std::uint32_t>(key) + k) % LX_IG_PIDS];
+            if (s >> 32 == static_cast<std::uint32_t>(key)) { store64(&s, pid_pair(key, v)); return; }
+            if (s <= kPidDead && !spare) spare = &s;
+            if (s == 0) break;
+        }
+        if (spare) store64(spare, pid_pair(key, v));
+    }
+    static void drop_pid(std::uint64_t* m, int key, int v) {
+        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
+            std::uint64_t& s = m[(static_cast<std::uint32_t>(key) + k) % LX_IG_PIDS];
+            if (s == 0) return;
+            if (s == pid_pair(key, v)) { store64(&s, kPidDead); return; }
+        }
+    }
     lx_ig_table* t_{nullptr};
     bool dead_{false};
     bool has_code_{false};
     std::uint32_t subst_evict_{0};
     lx_ig_stats* stats_{nullptr};
     std::string path_;
+    static constexpr std::uint64_t kExcDead = 1;   // a slot whose entry went; no path hashes to it in practice
     std::size_t exc_count_{0};
+    std::size_t own_dead_{0};
+    bool exc_clean_{true};   // exc, exc_bloom and own are as the file was made: zeros
+    int depth_{0};
 
     lx_ig_cwd* find_cwd(int tgid, bool make) {
         const std::uint32_t start = static_cast<std::uint32_t>(tgid) & (LX_IG_CWD_SLOTS - 1);
+        lx_ig_cwd* spare = nullptr;
         for (std::uint32_t k = 0; k < LX_IG_CWD_SLOTS; ++k) {
             lx_ig_cwd& c = t_->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
             if (c.tgid == tgid) return &c;
-            if (c.tgid == 0) {
-                if (!make) return nullptr;
-                c.len = 0;
-                __atomic_store_n(&c.tgid, tgid, __ATOMIC_RELEASE);
-                return &c;
-            }
+            if (c.tgid <= 0 && !spare) spare = &c;
+            if (c.tgid == 0) break;
+        }
+        if (make && spare) {
+            __atomic_store_n(&spare->tgid, tgid, __ATOMIC_RELEASE);
+            return spare;
         }
         return nullptr;
     }
@@ -327,8 +509,16 @@ private:
     }
     static void store(std::uint32_t* p, std::uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
     static void store64(std::uint64_t* p, std::uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-    void begin() { store(&t_->seq, t_->seq + 1); __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-    void end() { __atomic_thread_fence(__ATOMIC_SEQ_CST); store(&t_->seq, t_->seq + 1); }
+    // They nest: a rebuild adds its entries one by one, and in between the
+    // table is half of what it should be.
+    void begin() {
+        if (depth_++ == 0) store(&t_->seq, t_->seq + 1);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    void end() {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (--depth_ == 0) store(&t_->seq, t_->seq + 1);
+    }
     void bump_dirs_locked() {
         std::uint32_t g = t_->dir_gen + 1;
         // wrapped (2^31 writes): old entries could match again. The shared
@@ -350,19 +540,23 @@ private:
     }
     void add_exc(std::uint64_t h) {
         if (!t_) return;
+        exc_clean_ = false;
         // the bloom first: a reader that finds h in exc[] has seen its bits
         bloom_set(h);
         const std::uint32_t i = static_cast<std::uint32_t>(h) & (LX_IG_EXC_SLOTS - 1);
+        std::uint64_t* spare = nullptr;
         for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
             std::uint64_t& slot = t_->exc[(i + k) & (LX_IG_EXC_SLOTS - 1)];
             if (slot == h) return;
-            if (slot == 0) {
-                begin();
-                store64(&slot, h);
-                end();
-                ++exc_count_;
-                return;
-            }
+            if (slot <= kExcDead && !spare) spare = &slot;
+            if (slot == 0) break;
+        }
+        if (spare) {
+            begin();
+            store64(spare, h);
+            end();
+            ++exc_count_;
+            return;
         }
         // a full run: readers can't find a free slot either, so they treat
         // the whole run as excepted -- including h. Bump seq so a call

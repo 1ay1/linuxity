@@ -6,6 +6,7 @@
 // headless host composites every presented window into a PPM, so the tests
 // assert on the pixels a user would see, not just on protocol traffic.
 #include "core/compositor.hpp"
+#include "core/gestures.hpp"
 #include "hosts/headless/headless.hpp"
 
 #include <algorithm>
@@ -431,6 +432,56 @@ void test_decoration_policy() {
           "a client that draws its own frame gets to");
 }
 
+// GTK's way of asking, which is not xdg-decoration: of the wl_surface, before
+// it is a window.
+void test_kde_decoration() {
+    Fixture f;
+    const auto dm = f.bind(OrgKdeKwinServerDecorationManager::iface, 1);
+    f.sync();
+    const auto def = f.c->take("org_kde_kwin_server_decoration_manager", "default_mode", dm);
+    check(def && def->v[0] == 2, "windows are framed by us unless they say otherwise");
+    const auto s = f.surface();
+    const auto deco = f.c->make(OrgKdeKwinServerDecoration::iface);
+    f.c->req(dm, OrgKdeKwinServerDecorationManager::Req::create, wire::NewId{deco}, wire::Object{s});
+    f.sync();
+    const auto first = f.c->take("org_kde_kwin_server_decoration", "mode", deco);
+    check(first && first->v[0] == 2, "a new decoration starts as ours");
+    f.c->req(deco, OrgKdeKwinServerDecoration::Req::request_mode, OrgKdeKwinServerDecoration::Mode::Client);
+    f.sync();
+    const auto own = f.c->take("org_kde_kwin_server_decoration", "mode", deco);
+    check(own && own->v[0] == 1, "a window with a header bar of its own keeps it");
+    check(!f.c->has("wl_display", "error"), "and nothing was refused");
+}
+
+// An X screen that is one window (an Xwayland's): the environment's X window
+// manager says whose window is on it and how small that can be, and the
+// window is called that, and asked to be large enough (linuxity_x11_v1).
+void test_x11_described() {
+    ::setenv("LINUXITY_DISPLAY_PHONE", "400x800", 1);      // a phone: windows are as large as the screen
+    Fixture f;
+    ::unsetenv("LINUXITY_DISPLAY_PHONE");
+    ShmBuffer b(400, 800, 0x00000000);
+    const auto buf = f.buffer(b, 400, 800);
+    auto [s, xs, tl] = f.toplevel(buf, "Xwayland on :3");
+    const auto x11 = f.bind(LinuxityX11V1::iface, 1);
+    f.c->events.clear();
+    f.c->req(x11, LinuxityX11V1::Req::describe, 3u, "A drawing", "Gimp", 1000, 300);
+    f.sync();
+    check(f.log.title == "A drawing" && f.log.app_id == "Gimp", "the window is called what is on its screen, and is that program's");
+    const auto big = f.c->take("xdg_toplevel", "configure", tl);
+    check(big && big->v[0] == 1000 && big->v[1] == 2000, "it is asked to be large enough, in the screen's shape");
+    // another display's window is another's
+    f.c->req(x11, LinuxityX11V1::Req::describe, 4u, "Other", "Other", 0, 0);
+    f.sync();
+    check(f.log.title == "A drawing", "what is said of another display leaves this window alone");
+    // it fits again: back to the screen's own size
+    f.c->req(x11, LinuxityX11V1::Req::describe, 3u, "A drawing", "Gimp", 300, 300);
+    f.sync();
+    const auto back = f.c->take("xdg_toplevel", "configure", tl);
+    check(back && back->v[0] == 400 && back->v[1] == 800, "and the screen's size again once that is enough");
+    check(!f.c->has("wl_display", "error"), "and nothing was refused");
+}
+
 // A terminal's keystroke: only the damaged rows are copied, and the host is
 // told exactly what changed.
 void test_damage_only_copies() {
@@ -824,9 +875,173 @@ void test_keyboard_keymap() {
     check(f.c->has("wl_keyboard", "repeat_info", kb), "keyboard gets repeat info");
 }
 
+void test_touch() {
+    Fixture f;
+    f.log.touch = true;
+    const auto seat = f.bind(WlSeat::iface, 8);
+    f.sync();
+    const auto caps = f.c->take("wl_seat", "capabilities", seat);
+    check(caps && (caps->v[0] & 4), "a touch screen is announced");
+    ShmBuffer b(80, 40, 0);
+    auto [s, xs, tl] = f.toplevel(f.buffer(b, 80, 40), "touch");
+    (void)xs; (void)tl;
+    check(!f.log.window->host_takes_touch(), "an app that never asked for wl_touch takes no touch");
+    const auto touch = f.c->make(WlTouch::iface);
+    f.c->req(seat, WlSeat::Req::get_touch, wire::NewId{touch});
+    f.sync();
+    check(f.log.window->host_takes_touch(), "one that did does");
+    f.log.window->host_touch_down(3, 10, 20, 100);
+    f.log.window->host_touch_frame();
+    f.log.window->host_touch_motion(3, 200, 21, 110);   // outside the window by now: still its finger
+    f.log.window->host_touch_up(3, 120);
+    f.log.window->host_touch_frame();
+    f.sync();
+    const auto d = f.c->take("wl_touch", "down", touch);
+    check(d && d->v[2] == s && d->v[3] == 3 && d->v[4] == 10 * 256 && d->v[5] == 20 * 256, "down: surface, finger, place");
+    const auto m = f.c->take("wl_touch", "motion", touch);
+    check(m && m->v[2] == 200 * 256, "a finger keeps the surface it came down on");
+    check(f.c->has("wl_touch", "up", touch), "up");
+    check(f.c->take("wl_touch", "frame", touch) && f.c->take("wl_touch", "frame", touch) &&
+              !f.c->has("wl_touch", "frame", touch), "one frame per batch");
+    f.log.window->host_touch_down(1, 5, 5, 130);
+    f.log.window->host_touch_cancel();
+    f.sync();
+    check(f.c->has("wl_touch", "cancel", touch), "cancel");
+}
+
+void test_typing() {
+    Fixture f;
+    const auto seat = f.bind(WlSeat::iface, 8);
+    const auto kb = f.c->make(WlKeyboard::iface);
+    f.c->req(seat, WlSeat::Req::get_keyboard, wire::NewId{kb});
+    ShmBuffer b(80, 40, 0);
+    (void)f.toplevel(f.buffer(b, 80, 40), "typing");
+    f.c->events.clear();
+    f.log.sink->host_text_commit("aB\xc3\xa9");
+    f.sync();
+    std::vector<std::int64_t> codes, shift;
+    std::int64_t mods = 0;
+    bool map_before_key = false;
+    for (const auto& e : f.c->events) {
+        if (e.name == "modifiers") mods = e.v[1];
+        if (e.name == "keymap") map_before_key = codes.size() == 2;
+        if (e.name == "key" && e.v[3] == 1) { codes.push_back(e.v[2]); shift.push_back(mods & 1); }
+    }
+    check(codes == std::vector<std::int64_t>{30, 48, 183} && shift == std::vector<std::int64_t>{0, 1, 0},
+          "with no text field, text arrives as keys, shifted where needed");
+    check(map_before_key, "a character the layout lacks gets a key first");
+    check(mods == 0, "and no modifier is left behind");
+}
+
+void test_typing_into_a_terminal() {
+    Fixture f;
+    const auto seat = f.bind(WlSeat::iface, 8);
+    const auto tim = f.bind(ZwpTextInputManagerV3::iface, 1);
+    const auto kb = f.c->make(WlKeyboard::iface);
+    f.c->req(seat, WlSeat::Req::get_keyboard, wire::NewId{kb});
+    const auto ti = f.c->make(ZwpTextInputV3::iface);
+    f.c->req(tim, ZwpTextInputManagerV3::Req::get_text_input, wire::NewId{ti}, wire::Object{seat});
+    ShmBuffer b(80, 40, 0);
+    (void)f.toplevel(f.buffer(b, 80, 40), "term");
+    f.c->req(ti, ZwpTextInputV3::Req::enable);
+    f.c->req(ti, ZwpTextInputV3::Req::set_content_type, 0u, 13u);
+    f.c->req(ti, ZwpTextInputV3::Req::commit);
+    f.sync();
+    f.c->events.clear();
+    f.log.sink->host_text_commit("a");
+    f.sync();
+    check(f.c->has("wl_keyboard", "key", kb) && !f.c->has("zwp_text_input_v3", "commit_string", ti), "a terminal gets keys");
+    f.log.sink->host_text_commit("\xe4\xbd\xa0");
+    f.sync();
+    check(f.c->has("zwp_text_input_v3", "commit_string", ti), "but what no key types is committed");
+}
+
+void test_dialog_and_hidden_frames() {
+    Fixture f;
+    ShmBuffer b(80, 40, 0);
+    const auto buf = f.buffer(b, 80, 40);
+    const auto main_win = f.toplevel(buf, "main");
+    const auto s = f.surface();
+    const auto xs = f.c->make(proto::XdgSurface::iface);
+    f.c->req(f.wm, XdgWmBase::Req::get_xdg_surface, wire::NewId{xs}, wire::Object{s});
+    const auto tl = f.c->make(XdgToplevel::iface);
+    f.c->req(xs, proto::XdgSurface::Req::get_toplevel, wire::NewId{tl});
+    f.c->req(tl, XdgToplevel::Req::set_parent, wire::Object{main_win[2]});
+    f.c->req(s, WlSurface::Req::commit);
+    f.sync();
+    f.c->req(xs, proto::XdgSurface::Req::ack_configure, static_cast<std::uint32_t>(f.c->take("xdg_surface", "configure", xs)->v[0]));
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf}, 0, 0);
+    f.c->req(s, WlSurface::Req::commit);
+    f.sync();
+    check(f.log.dialogs == 1, "a window with a parent opens as its dialog");
+
+    f.log.hidden = true;
+    const auto cb = f.c->make(WlCallback::iface);
+    f.c->req(main_win[0], WlSurface::Req::frame, wire::NewId{cb});
+    f.c->req(main_win[0], WlSurface::Req::commit);
+    check(!pump(f.host->loop(), *f.c, [&] { return f.c->has("wl_callback", "done", cb); }, 80), "out of sight, no frames");
+    f.log.hidden = false;
+    f.log.sink->host_windows_shown();
+    check(pump(f.host->loop(), *f.c, [&] { return f.c->has("wl_callback", "done", cb); }), "back in sight, it goes on");
+}
+
+void test_gestures() {
+    struct Sink final : GestureSink {
+        std::string log;
+        double x{0}, y{0}, scrolled{0}, zoom{1};
+        void gesture_motion(double nx, double ny, std::uint32_t) override { x = nx; y = ny; }
+        void gesture_button(PointerButton b, bool on, std::uint32_t) override {
+            log += b == PointerButton::left ? 'L' : b == PointerButton::right ? 'R' : 'M';
+            log += on ? '+' : '-';
+        }
+        void gesture_scroll(double, double dy, bool stop, std::uint32_t) override { scrolled += dy; if (stop) log += 's'; }
+        void gesture_zoom(double f, double, double, double, double) override { zoom *= f; }
+        void gesture_held() override { log += 'h'; }
+        std::string take() { return std::exchange(log, {}); }
+    };
+    const auto loop = make_poll_loop();
+    Sink s;
+    Gestures g{*loop, s};
+    g.set_bounds(400, 800);
+    const auto wait_hold = [&] {
+        const auto t = loop->every(std::chrono::milliseconds(500), [&] { loop->stop(); });
+        loop->run();
+    };
+
+    g.down(0, 50, 60, 0); g.up(0, 90);
+    check(s.take() == "L+L-" && s.x == 50 && s.y == 60, "direct: a tap clicks where it is");
+    g.down(0, 50, 60, 1000); g.move(0, 50, 100, 1020); g.move(0, 50, 130, 1040); g.up(0, 1050);
+    check(s.take() == "s" && s.scrolled == 70, "direct: a drag scrolls, all of it");
+    g.down(0, 50, 60, 2000); wait_hold(); g.up(0, 2600);
+    check(s.take() == "hR+R-", "direct: a hold is a right click");
+    g.down(0, 50, 60, 3000); wait_hold(); g.move(0, 90, 60, 3600); g.up(0, 3700);
+    check(s.take() == "hL+L-" && s.x == 90, "direct: a hold, dragged, drags");
+
+    g.set_mode(TouchMode::trackpad);
+    const double x0 = g.x();
+    g.down(0, 300, 300, 4000); g.move(0, 320, 300, 4020); g.move(0, 340, 300, 4040); g.up(0, 4050);
+    check(s.take().empty() && g.x() > x0 + 20 && g.x() < 300, "trackpad: the cursor moves by, not to, the finger");
+    g.down(0, 10, 10, 5000); g.up(0, 5050); g.down(0, 10, 10, 5150); g.move(0, 40, 10, 5170); g.up(0, 5200);
+    check(s.take() == "L+L-L+L-", "trackpad: tap, then drag, drags");
+    g.down(0, 10, 10, 6000); g.down(1, 60, 10, 6010); g.up(0, 6080); g.up(1, 6090);
+    check(s.take() == "R+R-", "two fingers tap: right click");
+    g.down(0, 10, 10, 7000); g.down(1, 60, 10, 7010); g.move(1, 110, 10, 7050); g.move(1, 160, 10, 7060); g.up(0, 7070); g.up(1, 7080);
+    check(s.take().empty() && s.zoom > 1.4, "two fingers apart: zoom");
+    s.scrolled = 0;
+    g.down(0, 10, 10, 8000); g.down(1, 60, 10, 8010);
+    for (int k = 1; k <= 10; ++k) { g.move(0, 10, 10 + 4 * k, 8010 + 10 * k); g.move(1, 60, 10 + 4 * k, 8010 + 10 * k); }
+    g.up(0, 8200); g.up(1, 8210);
+    check(s.take() == "s" && s.scrolled > 25, "two fingers along: scroll");
+}
+
 }  // namespace
 
 int main() {
+    test_touch();
+    test_typing();
+    test_typing_into_a_terminal();
+    test_dialog_and_hidden_frames();
+    test_gestures();
     test_registry();
     test_toplevel_pixels();
     test_subsurface_and_frame();
@@ -835,6 +1050,8 @@ int main() {
     test_popup_placement();
     test_positioner_constraints();
     test_decoration_policy();
+    test_kde_decoration();
+    test_x11_described();
     test_keyboard_keymap();
     test_damage_only_copies();
     test_viewport_and_single_pixel();

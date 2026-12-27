@@ -3,6 +3,7 @@
 // Checked by parsing them with the same code rockbottom uses on a real
 // kernel (its nl80211 reader walks exactly these attributes), so a reply
 // that a real client would misread fails here, not on a phone.
+#include "linuxity/kernel/lo_netlink.hpp"
 #include "linuxity/kernel/nl80211.hpp"
 
 #include <cassert>
@@ -167,6 +168,23 @@ int main() {
     rq = request(kFamily, 17, 0x300, 14, attr(3, &idx, 4));
     ms = split(answer(rq.data(), rq.size(), off, 47, "wlan0", 99));
     check(ms.size() == 1 && ms[0].type == 3, "disconnected station dump is just done");
+
+    // the loopback of a network namespace on paper: what bubblewrap sends,
+    // answered with the acks it waits for, to the port it is
+    for (const std::uint16_t type : {20 /*NEWADDR*/, 16 /*NEWLINK*/}) {
+        std::uint32_t m[8] = {32, type | (0x5u << 16) /*REQUEST|ACK*/, 5, 0, 0, 0, 0, 0};
+        const auto a = lx::kernel::lo_netlink::answer(reinterpret_cast<const std::uint8_t*>(m), sizeof m, 77);
+        std::uint32_t h[5]{};
+        if (a.size() == 36) std::memcpy(h, a.data(), sizeof h);
+        check(h[0] == 36 && (h[1] & 0xffff) == 2 && h[2] == 5 && h[3] == 77 && h[4] == 0, "lo: acked");
+    }
+    {
+        std::uint32_t m[5] = {20, 18 /*GETLINK*/ | (0x301u << 16), 6, 0, 0};
+        const auto a = lx::kernel::lo_netlink::answer(reinterpret_cast<const std::uint8_t*>(m), sizeof m, 77);
+        std::uint32_t first = 0;
+        if (a.size() > 20) std::memcpy(&first, a.data(), 4);
+        check(first == 16 + 16 + 8 + 8 && a.size() == first + 20 && a[first + 4] == 3, "lo: the one link, then done");
+    }
 
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     std::printf("nl80211 emulation: ok\n");

@@ -409,6 +409,8 @@ public:
                c == abi::Sysno::mknod || c == abi::Sysno::mknodat ||
                // dmesg_restrict: the guest is root, the native probe isn't
                c == abi::Sysno::syslog ||
+               // CAP_SYS_BOOT: likewise
+               c == abi::Sysno::reboot ||
                // CAP_SYS_ADMIN: likewise
                c == abi::Sysno::unshare || c == abi::Sysno::setns ||
                c == abi::Sysno::sethostname || c == abi::Sysno::setdomainname ||
@@ -433,8 +435,17 @@ public:
                c == abi::Sysno::shmget || c == abi::Sysno::shmat ||
                c == abi::Sysno::shmdt || c == abi::Sysno::shmctl;
     }
+    // Features a kernel can be built without, and Android's is.
+    [[nodiscard]] static constexpr bool config_optional(abi::Sysno c) noexcept {
+        return c == abi::Sysno::fanotify_init || c == abi::Sysno::fanotify_mark;
+    }
     [[nodiscard]] bool exempt(const Observation& n,
                               const Observation& g) const noexcept {
+        // the reference kernel hasn't got the call: it says nothing about
+        // what one that has it (linuxity) should answer
+        if (n.call == g.call && config_optional(n.call) &&
+            n.returned.match([](std::int64_t) { return false; }, [](std::int32_t e) { return e == ENOSYS; }))
+            return true;
         if (!filtered(n.call) || n.call != g.call) return false;
         // (a) the call itself: host denied by policy, linuxity served it.
         //     For unshare a kernel built without that namespace type says

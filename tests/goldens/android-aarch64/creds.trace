@@ -2,7 +2,7 @@
 # scenario: creds
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 getuid = 1 | uid is valid
 geteuid = 1 | euid is valid
 getgid = 1 | gid is valid

@@ -2,7 +2,7 @@
 # scenario: signals
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 rt_sigaction = 0 | query SIGUSR1
 rt_sigaction = 1 | a fresh process has SIG_DFL for SIGUSR1
 rt_sigaction = 0 | set SIGUSR1 to SIG_IGN

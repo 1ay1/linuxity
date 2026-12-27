@@ -1,17 +1,24 @@
 // In-guest handler entry, aarch64. Position independent.
-    .section .lx_header, "a"
+    .section .lx_header, "ax"
     .globl lx_ig_header
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 2
+    .word 8                                 // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
     .word lx_ig_fault_ret - lx_ig_header
-    .word 0     // no start-up code: libraries are not rewritten on this arch
-    .word 0
-    .word 0
+    .word lx_ig_boot - lx_ig_header
+    .word lx_ig_boot_end - lx_ig_header
+    .word lx_ig_boot_probe - lx_ig_header
+    .word lx_ig_wait_start - lx_ig_header
+    .word lx_ig_wait_done - lx_ig_header
+    .word lx_ig_wait_bail - lx_ig_header
+// where a rewritten library's stub calls, whatever else moves
+    .org 0x40
+    b lx_ig_common                          // LX_IG_ENTRY_OFF
+    b lx_ig_common_loader                   // LX_IG_ENTRY_LOADER_OFF
 
     .text
     .balign 4
@@ -33,6 +40,24 @@ lx_ig_gate:
     svc #0
     ret
 
+// long lx_ig_wait(long who, long status, long options, long rusage,
+//                 const uint64_t key[2], const uint32_t* no_wait)
+// (see the x86-64 file)
+    .globl lx_ig_wait
+lx_ig_wait:
+    mov x9, x5
+    ldp x4, x5, [x4]
+lx_ig_wait_start:
+    ldar w9, [x9]
+    cbnz w9, lx_ig_wait_bail
+    mov x8, #260
+    svc #0
+lx_ig_wait_done:
+    ret
+lx_ig_wait_bail:
+    mov x0, #0x8000000000000000
+    ret
+
 // long lx_ig_on_stack(long (*fn)(void*), void* arg, void* top)
     .globl lx_ig_on_stack
 lx_ig_on_stack:
@@ -49,9 +74,15 @@ lx_ig_on_stack:
 // Called by `blr x16` from a stub that saved x16 and x30; x8 = nr. Keeps
 // every register a syscall keeps. Returns x0 = result and x16 = 1, or
 // x16 = 0 (x0 untouched) to make the stub run the real syscall.
+// lx_ig_common_loader: the same, for a site in the dynamic loader.
     .globl lx_ig_common
     .type lx_ig_common, %function
+lx_ig_common_loader:
+    mov x16, #1                             // LX_IG_SITE_LOADER
+    b 2f
 lx_ig_common:
+    mov x16, #0
+2:
     sub sp, sp, #176
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -66,7 +97,7 @@ lx_ig_common:
     stp x9, x30, [sp, #144]
     mov x0, sp
     mov x1, x8
-    mov x2, #0
+    mov x2, x16
     bl lx_ig_handle
     mov x16, #0
     mov x9, #0x8000000000000000
@@ -92,7 +123,14 @@ lx_ig_common:
 lx_ig_guard_start:
     .globl lx_ig_copy
 lx_ig_copy:
-    cbz x2, 2f
+    // eight bytes at a time, then the rest
+3:  cmp x2, #8
+    b.lo 4f
+    ldr x3, [x1], #8
+    str x3, [x0], #8
+    sub x2, x2, #8
+    b 3b
+4:  cbz x2, 2f
 1:  ldrb w3, [x1], #1
     strb w3, [x0], #1
     subs x2, x2, #1
@@ -115,5 +153,199 @@ lx_ig_guard_end:
 lx_ig_fault_ret:
     mov x0, #-14
     ret
+
+// -- start-up code for a rewritten library -----------------------------------
+// Copied into every library linuxity rewrites (runtime/linux/dso_patch.hpp),
+// so it stands alone: nothing in it refers outside itself. A stub calls it
+// with x16 = the library's state word:
+//   0 new, 1 the region is there, 2 never, 3 a thread is at it right now.
+// Keeps every register but x16 (and x30, which the stub saved). The numbers
+// are inguest_abi.h's (inguest_table.hpp asserts each one).
+    .balign 16
+    .globl lx_ig_boot
+lx_ig_boot:
+    b 1f
+    .balign 8
+    .quad 0                                 // the region's address, filled in per copy
+1:  sub sp, sp, #128
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x8, x9, [sp, #48]
+    stp x10, x11, [sp, #64]
+    stp x12, x13, [sp, #80]
+    mrs x9, nzcv
+    str x9, [sp, #96]
+    mov x10, x16
+    // 0 -> 3, or leave
+1:  ldaxr w9, [x10]
+    cbnz w9, 2f
+    mov w9, #3
+    stxr w12, w9, [x10]
+    cbnz w12, 1b
+    b 3f
+2:  clrex
+    b 9f
+3:  ldr x11, lx_ig_boot + 8
+    // the region; EEXIST when another library of this process has mapped it
+    mov x0, x11
+    mov x1, #0x380000                       // LX_IG_REGION_SIZE
+    mov x2, #3
+    mov x3, #0x22                           // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
+    movk x3, #0x10, lsl #16
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222                            // mmap
+    svc #0
+    cmp x0, x11
+    b.eq 5f
+    cmn x0, #17
+    b.eq 4f
+    cmn x0, #4095
+    b.hs 8f
+    // somewhere else (a kernel that doesn't know the flag): not ours to use
+    mov x1, #0x380000
+    mov x8, #215                            // munmap
+    svc #0
+    b 8f
+4:  // something is there. Ours, and whole? If it can't be read at all the
+    // supervisor answers the fault by making this load a zero.
+    add x9, x11, #0x10, lsl #12
+    add x9, x9, #0x28                       // proc.ready
+lx_ig_boot_probe:
+    ldar x9, [x9]
+    ldr x12, 10f
+    cmp x9, x12
+    b.ne 8f
+    b 7f
+5:  // ours. No huge page for it (see entry_x86_64.S).
+    mov x0, x11
+    mov x1, #0x380000
+    mov x2, #15                             // MADV_NOHUGEPAGE
+    mov x8, #233                            // madvise
+    svc #0
+    // What goes in the process page was left with us at the exec
+    // (struct lx_ig_mail, which the state word starts) ...
+    ldr x9, [x10, #16]
+    cmp x9, x11
+    b.ne 12f
+    add x0, x11, #0x10, lsl #12             // LX_IG_PROC_OFF
+    add x1, x10, #32
+    mov x2, #704                            // LX_IG_MAIL_PROC
+13: ldp x3, x4, [x1], #16
+    stp x3, x4, [x0], #16
+    subs x2, x2, #16
+    b.ne 13b
+    ldr w5, [x10, #24]
+14: cbz w5, 15f
+    ldr w9, [x1]
+    add x0, x11, #0x20, lsl #12             // LX_IG_FDMAP_OFF
+    add x0, x0, x9, lsl #8
+    mov x12, x0
+    mov x2, #256
+16: ldp x3, x4, [x1], #16
+    stp x3, x4, [x0], #16
+    subs x2, x2, #16
+    b.ne 16b
+    mov w9, #2
+    str w9, [x12]
+    sub w5, w5, #1
+    b 14b
+12: // ... or have the supervisor fill it in
+    mov w0, #-1
+    mov w1, #0x0001                         // LX_IG_ATTACH_CMD
+    movk w1, #0x6c78, lsl #16
+    mov x2, x11
+    mov x8, #29                             // ioctl
+    svc #0
+    cbnz x0, 6f
+15: // the table file, opened with the key
+    add x13, x11, #0x10, lsl #12            // LX_IG_PROC_OFF
+    mov x0, #-100
+    add x1, x13, #0x40                      // proc.boot_table
+    mov x2, #2                              // O_RDWR | O_CLOEXEC
+    movk x2, #0x8, lsl #16
+    mov x3, #0
+    ldp x4, x5, [x13, #0x30]                // proc.boot_key
+    mov x8, #56                             // openat
+    svc #0
+    tbnz x0, #63, 6f
+    mov x12, x0
+    // the table
+    add x0, x11, #0xb0, lsl #12             // LX_IG_TABLE_OFF
+    mov x9, x0
+    mov x1, #0x2c0000                       // LX_IG_TABLE_SIZE
+    mov x2, #1
+    mov x3, #0x11                           // SHARED | FIXED
+    mov x4, x12
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x9
+    b.ne 11f
+    // the counters
+    add x0, x11, #0x370, lsl #12            // LX_IG_STATS_OFF
+    mov x9, x0
+    mov x1, #0x10000                        // LX_IG_STATS_SIZE
+    mov x2, #3
+    mov x3, #0x11
+    mov x4, x12
+    mov x5, #0x2c0000
+    svc #0
+    cmp x0, x9
+    b.ne 11f
+    // the blob's code
+    mov x0, x11
+    mov x1, #0x10000                        // LX_IG_CODE_MAX
+    mov x2, #5
+    mov x3, #0x12                           // PRIVATE | FIXED
+    mov x4, x12
+    mov x5, #0x2d0000                       // LX_IG_BLOB_FILE_OFF
+    svc #0
+    cmp x0, x11
+    b.ne 11f
+    // the guard pages after the process page and below the stacks
+    add x0, x11, #0x18, lsl #12
+    mov x1, #0x8000
+    mov x2, #0
+    mov x8, #226                            // mprotect
+    svc #0
+    add x0, x11, #0x60, lsl #12
+    mov x1, #0x10000
+    mov x2, #0
+    svc #0
+    mov x0, x12
+    ldp x4, x5, [x13, #0x30]
+    mov x8, #57                             // close
+    svc #0
+    add x9, x13, #0x28
+    ldr x12, 10f
+    stlr x12, [x9]
+7:  mov w9, #1
+    stlr w9, [x10]
+    b 9f
+11: mov x0, x12
+    ldp x4, x5, [x13, #0x30]
+    mov x8, #57
+    svc #0
+6:  mov x0, x11
+    mov x1, #0x380000
+    mov x8, #215
+    svc #0
+8:  mov w9, #2
+    stlr w9, [x10]
+9:  ldr x9, [sp, #96]
+    msr nzcv, x9
+    ldp x12, x13, [sp, #80]
+    ldp x10, x11, [sp, #64]
+    ldp x8, x9, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #128
+    ret
+    .balign 8
+10: .quad 0x59444145524c584c                // LX_IG_READY
+lx_ig_boot_end:
 
     .section .note.GNU-stack, "", %progbits

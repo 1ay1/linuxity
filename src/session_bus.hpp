@@ -26,6 +26,7 @@
 
 #include "options.hpp"
 
+#include "linuxity/host/affinity.hpp"
 #include "linuxity/host/environ.hpp"
 #include "linuxity/host/self_exe.hpp"
 #include "linuxity/runtime/darwin/net.hpp"
@@ -101,6 +102,7 @@ inline void setup(Options& o, std::vector<std::string>& env, const std::string& 
     ::posix_spawnattr_init(&at);
     ::posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSID);
     pid_t pid = 0;
+    host::widen_affinity();
     const bool ok = ::posix_spawn(&pid, av[0], &fa, &at, av.data(), environ) == 0;
     ::posix_spawn_file_actions_destroy(&fa);
     ::posix_spawnattr_destroy(&at);
@@ -170,6 +172,7 @@ inline int watcher_main(int argc, char** argv) {
             ::posix_spawnattr_init(&at);
             ::posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
             pid_t pid = 0;
+            host::widen_affinity();
             (void)::posix_spawn(&pid, av[0], &fa, &at, av.data(), environ);
             ::posix_spawn_file_actions_destroy(&fa);
             ::posix_spawnattr_destroy(&at);

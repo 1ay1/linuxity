@@ -154,6 +154,17 @@ public:
     virtual void host_pointer_leave() = 0;
     virtual void host_pointer_button(PointerButton b, bool pressed, std::uint32_t time_ms) = 0;
     virtual void host_scroll(const ScrollEvent& e, std::uint32_t time_ms) = 0;
+    // Fingers, in view coordinates; `id` names one for as long as it is
+    // down. A finger stays with the window it came down on, wherever it
+    // goes. host_touch_frame() ends each batch of simultaneous changes.
+    // An app that doesn't take touch (host_takes_touch) hears nothing: the
+    // host turns the gesture into pointer events instead (gestures.hpp).
+    [[nodiscard]] virtual bool host_takes_touch() const { return false; }
+    virtual void host_touch_down(std::int32_t id, double x, double y, std::uint32_t time_ms) { (void)id; (void)x; (void)y; (void)time_ms; }
+    virtual void host_touch_motion(std::int32_t id, double x, double y, std::uint32_t time_ms) { (void)id; (void)x; (void)y; (void)time_ms; }
+    virtual void host_touch_up(std::int32_t id, std::uint32_t time_ms) { (void)id; (void)time_ms; }
+    virtual void host_touch_frame() {}
+    virtual void host_touch_cancel() {}            // the platform took the gesture over
     // The window now shows mostly on output `index` (of Host::outputs()).
     virtual void host_output(std::size_t index) = 0;
 };
@@ -161,6 +172,7 @@ public:
 struct WindowSpec {
     enum class Kind : std::uint8_t { toplevel, popup } kind{Kind::toplevel};
     class HostWindow* parent{nullptr};   // popup: the window it hangs off
+    HostWindow* transient_for{nullptr};  // toplevel: the window it is a dialog of, if any
     Point at;                            // popup: its view origin, relative to the parent's
     Decorations decorations{Decorations::client};
     std::string title, app_id;
@@ -176,7 +188,13 @@ public:
     [[nodiscard]] virtual Rect work_area() const = 0;
 
     // -- optional: each default is what a host without the feature does ---
+    // Can the user see it? The frames of one that is out of sight wait
+    // (host_windows_shown), so an app in the background stops drawing.
+    [[nodiscard]] virtual bool visible() const { return true; }
     virtual void set_title(std::string_view title) { (void)title; }
+    // Whose window it turned out to be, where that is learned after it was
+    // opened (an X program's: core/extras.cpp, linuxity_x11_v1).
+    virtual void set_app_id(std::string_view app_id) { (void)app_id; }
     virtual void set_decorations(Decorations d) { (void)d; }
     virtual void set_size_limits(Size min, Size max) { (void)min; (void)max; }
     // A host that can't maximize or go fullscreen says so by never sending
@@ -193,11 +211,20 @@ public:
     // bounces, the taskbar entry flashes): a terminal's urgent bell, an
     // app that wanted focus it wasn't entitled to.
     virtual void request_attention() {}
+    // What the window shows is being watched, not touched (a film, a talk):
+    // the screen is not to dim or lock meanwhile (zwp_idle_inhibit).
+    virtual void set_keep_awake(bool on) { (void)on; }
     // A text field of this window has the keyboard (zwp_text_input_v3):
     // route typing through the platform's input methods (IME, dead keys,
     // press-and-hold accents) and put their candidate window by `cursor`
     // (view coordinates). nullopt: plain keys again.
     virtual void set_text_input(std::optional<Rect> cursor) { (void)cursor; }
+    // Said before each set_text_input: the field is a terminal's, where text
+    // is typed rather than edited (no suggestions, no corrections).
+    virtual void set_text_terminal(bool on) { (void)on; }
+    // The app asked for that just now: its field got the keyboard, or was
+    // clicked while it had it (when a phone shows its on-screen one).
+    virtual void text_input_asked() {}
 };
 
 // -- The rest of the platform ------------------------------------------------
@@ -265,7 +292,10 @@ public:
     virtual void host_text_preedit(std::string text, std::int32_t cursor_begin, std::int32_t cursor_end) {
         (void)text; (void)cursor_begin; (void)cursor_end;
     }
+    // With no text field focused it is typed, key by key.
     virtual void host_text_commit(std::string text) { (void)text; }
+    // A window whose visible() was false is true now.
+    virtual void host_windows_shown() {}
     virtual void host_outputs_changed() = 0;
     virtual void host_keyboard_changed() = 0;
     // The platform activated or deactivated us as a whole (popups close).
@@ -292,6 +322,12 @@ public:
     // drawing shadows and resize borders nobody will see. macOS, and an
     // Android/Windows desktop host, say yes; headless says no.
     [[nodiscard]] virtual bool native_frames() const { return false; }
+    // There is a touch screen: apps are offered wl_touch.
+    [[nodiscard]] virtual bool has_touch() const { return false; }
+    // The size and state a new window should open with, where the platform
+    // decides that (a phone: all of the screen); nullopt: the app's choice.
+    struct InitialState { Size size; WindowStates states; };
+    [[nodiscard]] virtual std::optional<InitialState> initial_state(bool dialog) { (void)dialog; return std::nullopt; }
     // The keyboard layout clients should compile (US by default).
     [[nodiscard]] virtual KeyboardInfo keyboard() { return {}; }
     virtual void set_cursor(const CursorImage& c) { (void)c; }

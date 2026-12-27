@@ -7,6 +7,7 @@
 #include "compositor.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace lx::display {
@@ -145,6 +146,49 @@ protected:
     }
 };
 
+// org_kde_kwin_server_decoration: how GTK 3 and 4 ask who draws the title
+// bar (they don't speak xdg-decoration). Told that we do, a window without
+// a header bar of its own draws none, and the host's is the only one.
+class KdeDecoration final : public Object<OrgKdeKwinServerDecoration> {
+public:
+    KdeDecoration(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<Surface> s) : Object(c, v, id), surface_(s) {}
+protected:
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != OrgKdeKwinServerDecoration::Req::request_mode) return;
+        const std::uint32_t mode = a.u(0);
+        send(OrgKdeKwinServerDecoration::Ev::mode, mode);
+        auto s = surface_.lock();
+        if (!s) return;
+        const Decorations d = mode == static_cast<std::uint32_t>(OrgKdeKwinServerDecoration::Mode::Server)
+                                  ? Decorations::server : Decorations::client;
+        s->set_wanted_decorations(d);
+        // already a window: it changed its mind (a header bar was added)
+        auto* xs = s->role_name() == "xdg_toplevel" ? static_cast<ShellSurface*>(s->role()) : nullptr;
+        Toplevel* t = xs ? xs->toplevel() : nullptr;
+        if (!t || t->decoration_object() || t->decorations() == d) return;
+        t->set_decorations(d);
+        if (xs->initial_committed()) t->configure();
+    }
+    void on_destroy() override {
+        if (auto s = surface_.lock()) s->set_wanted_decorations(std::nullopt);
+    }
+private:
+    std::weak_ptr<Surface> surface_;
+};
+
+class KdeDecorationManager final : public Object<OrgKdeKwinServerDecorationManager> {
+public:
+    using Object::Object;
+protected:
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != OrgKdeKwinServerDecorationManager::Req::create) return;
+        auto s = client().get<Surface>(a.obj(1));
+        if (!s) return;
+        if (auto d = client().create<KdeDecoration>(a.new_id(0), 1, s))
+            d->send(OrgKdeKwinServerDecoration::Ev::mode, OrgKdeKwinServerDecoration::Mode::Server);
+    }
+};
+
 }  // namespace
 
 void bind_shell_globals(Compositor& comp);
@@ -154,6 +198,10 @@ void bind_shell_globals(Compositor& comp) {
     });
     comp.server().add_global<ZxdgDecorationManagerV1>(1, [](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<DecorationManager>(id, v);
+    });
+    comp.server().add_global<OrgKdeKwinServerDecorationManager>(1, [](Client& c, std::uint32_t v, ObjectId id) {
+        if (auto m = c.create<KdeDecorationManager>(id, v))
+            m->send(OrgKdeKwinServerDecorationManager::Ev::default_mode, OrgKdeKwinServerDecorationManager::Mode::Server);
     });
 }
 
@@ -335,6 +383,7 @@ void ShellSurface::map() {
         spec.app_id = toplevel_->app_id();
         spec.min = toplevel_->min_size();
         spec.max = toplevel_->max_size();
+        if (Toplevel* p = toplevel_->parent(); p && p->xdg()) spec.transient_for = p->xdg()->window();
     } else {
         ShellSurface* parent = popup_->parent();
         if (!parent || !parent->window()) {   // a popup of nothing on screen
@@ -441,6 +490,16 @@ void ShellSurface::host_pointer_button(PointerButton b, bool pressed, std::uint3
     comp_->seat().pointer_button(*this, b, pressed, t);
 }
 void ShellSurface::host_scroll(const ScrollEvent& e, std::uint32_t t) { comp_->seat().pointer_scroll(*this, e, t); }
+bool ShellSurface::host_takes_touch() const { return comp_->seat().takes_touch(client()); }
+void ShellSurface::host_touch_down(std::int32_t id, double x, double y, std::uint32_t t) {
+    comp_->seat().touch_down(*this, id, x, y, t);
+}
+void ShellSurface::host_touch_motion(std::int32_t id, double x, double y, std::uint32_t t) {
+    comp_->seat().touch_motion(id, x, y, t);
+}
+void ShellSurface::host_touch_up(std::int32_t id, std::uint32_t t) { comp_->seat().touch_up(id, t); }
+void ShellSurface::host_touch_frame() { comp_->seat().touch_frame(); }
+void ShellSurface::host_touch_cancel() { comp_->seat().touch_cancel(); }
 void ShellSurface::host_output(std::size_t index) {
     if (index >= comp_->outputs().size()) index = 0;
     output_ = index;
@@ -470,6 +529,7 @@ void Toplevel::request(std::uint16_t op, wire::Args& a) {
             if (w) w->set_title(title_);
             break;
         case R::set_app_id: app_id_ = a.str(0); break;
+        case R::set_parent: parent_ = a.obj(0) ? client().get<Toplevel>(a.obj(0)) : nullptr; break;
         case R::move: if (w) w->begin_move(); break;
         case R::resize:
             if (a.u(2) > 10 || a.u(2) == 3 || a.u(2) == 7) { post_error(XdgToplevel::Error::invalid_resize_edge, "bad edge"); return; }
@@ -496,7 +556,7 @@ void Toplevel::request(std::uint16_t op, wire::Args& a) {
         case R::set_minimized:
             if (w) w->minimize();
             break;
-        default: break;   // set_parent, show_window_menu
+        default: break;   // show_window_menu
     }
 }
 
@@ -513,6 +573,11 @@ void Toplevel::initial_configure() {
         send(XdgToplevel::Ev::wm_capabilities, wire::Array{std::as_bytes(std::span{caps})});
     }
     if (decoration_) decoration_->announce();
+    else if (Surface* s = xdg()->surface(); s && s->wanted_decorations()) decorations_ = *s->wanted_decorations();
+    if (const auto init = comp.host().initial_state(parent() != nullptr)) {
+        size_ = wanted_ = init->size;
+        states_ = init->states;
+    }
     configure();
 }
 
@@ -535,12 +600,44 @@ void Toplevel::configure() {
     xs->send_configure();
 }
 
+// What to ask the client for when the host wants `wanted`: that, or, where
+// it needs more room than that (describe), the same shape large enough.
+Size Toplevel::asked(Size wanted) const noexcept {
+    if (wanted.empty() || needs_.empty()) return wanted;
+    const double f = std::max(static_cast<double>(needs_.w) / wanted.w, static_cast<double>(needs_.h) / wanted.h);
+    if (f <= 1.0) return wanted;
+    return {static_cast<std::int32_t>(std::ceil(wanted.w * f)), static_cast<std::int32_t>(std::ceil(wanted.h * f))};
+}
+
 void Toplevel::host_wants(Size size, WindowStates states) {
-    if (size.w < 0) size = size_;   // state-only change
+    if (size.w < 0) size = wanted_;   // state-only change
+    wanted_ = size;
+    size = asked(size);
     if (size == size_ && states == states_) return;
     size_ = size;
     states_ = states;
     ShellSurface* xs = xdg();
+    if (xs && xs->mapped()) configure();
+}
+
+void Toplevel::describe(std::string_view title, std::string_view app_id, Size needs) {
+    ShellSurface* xs = xdg();
+    HostWindow* w = xs ? xs->window() : nullptr;
+    if (!title.empty() && title != title_) {
+        title_ = title;
+        if (w) w->set_title(title_);
+    }
+    if (!app_id.empty() && app_id != app_id_) {
+        app_id_ = app_id;
+        if (w) w->set_app_id(app_id_);
+    }
+    // (a sane bound: nothing is shown at a tenth of its size)
+    needs = {std::clamp(needs.w, 0, 4096), std::clamp(needs.h, 0, 4096)};
+    if (needs == needs_) return;
+    needs_ = needs;
+    const Size next = asked(wanted_);
+    if (next == size_ || next.empty()) return;
+    size_ = next;
     if (xs && xs->mapped()) configure();
 }
 

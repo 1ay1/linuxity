@@ -76,6 +76,14 @@
         struct Close { int fd; ~Close() { ::close(fd); } } done{fd};
         std::vector<std::byte> b(std::max<std::size_t>(size, 64));
         if (r.arg[2] && !mem_.copy_in(uaddr(r.arg[2]), std::span{b}.first(size))) return eno(Errno::efault);
+        // only of a process in the caller's pid namespace or one below it,
+        // its exit status included
+        if constexpr (requires { mem_.gone_pid_of_pidfd(0); })
+            if (const auto ns = k_.procs().reader_pid_ns(); ns && r.arg[2]) {
+                std::int32_t g = mem_.pid_of_pidfd(static_cast<int>(r.arg[0]));
+                if (g == 0) g = mem_.gone_pid_of_pidfd(static_cast<int>(r.arg[0]));
+                if (g > 0 && k_.procs().pid_in(ns, g) <= 0) return eno(Errno::esrch);
+            }
         if (::ioctl(fd, static_cast<unsigned long>(r.arg[1] & 0xffffffffu), r.arg[2] ? b.data() : nullptr) != 0)
             return eno(wire::errno_from_host(errno));
         std::uint64_t mask = 0;

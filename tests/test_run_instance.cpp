@@ -47,10 +47,13 @@ int run_cli(const std::string& args, std::string* out = nullptr) {
 //   prog loop     print a line every 10ms forever (a service)
 //   prog crash    exit 3 at once
 //   prog code N   exit N
+//   prog ids      print the real and effective uid
+//   prog stats    stat a file 2000 times
 const char* kProbe = R"(
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,6 +65,12 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "crash")) return 3;
     if (argc > 2 && !strcmp(argv[1], "code")) return atoi(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "ids")) { printf("%d %d\n", (int)getuid(), (int)geteuid()); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "stats")) {
+        struct stat st;
+        for (int i = 0; i < 2000; ++i) if (stat("/etc/passwd", &st)) return 1;
+        return 0;
+    }
     printf("pid=%d\n", getpid());
     return 0;
 }
@@ -84,8 +93,10 @@ int main() {
     g_home = "/tmp/lx_instance_home_" + std::to_string(::getpid());
     const auto tree = lxtest::make_tree("instance", false,
         "mkdir -p /tmp/lx_instance_root/etc && "
-        "printf 'root:x:0:0:root:/:/bin/prog\\n' > /tmp/lx_instance_root/etc/passwd");
+        "printf 'root:x:0:0:root:/:/bin/prog\\nme:x:1000:1000:me:/:/bin/prog\\n' > /tmp/lx_instance_root/etc/passwd");
     if (!lxtest::compile_guest("run_instance", tree, kProbe)) return 0;
+    if (std::system(("cp " + tree.root + "/bin/prog " + tree.root + "/bin/raise && chmod 4755 " + tree.root + "/bin/raise").c_str()) != 0)
+        return 1;
 
     check(run_cli("new " + tree.root + " box") == 0, "new from a directory");
     check(run_cli("config @box system.hostname=first") == 0, "config sets the hostname");
@@ -101,13 +112,21 @@ int main() {
     }
     std::string out;
     check(run_cli("info box", &out) == 0 && out.find("error") == std::string::npos, "the config with services is valid");
+    ::setenv("LINUXITY_PROFILE", "1", 1);   // its counts go to the log at stop
     check(run_cli("start box") == 0, "start");
+    ::unsetenv("LINUXITY_PROFILE");
     check(run_cli("start box") == 0, "start again is a no-op");
 
     check(run_cli("lx @box -T /bin/prog name", &out) == 0 && out == "first\n", "a session sees the hostname");
     check(run_cli("lx @box -T /bin/prog code 42") == 42, "a session's exit code comes back");
     check(run_cli("lx -T prog", &out) == 0 && out.starts_with("pid="), "the default env, a bare name found on PATH");
     check(run_cli("lx @box -T nosuchprog") != 0, "a name that isn't on PATH fails cleanly");
+    check(run_cli("lx @box -T --user me prog ids", &out) == 0 && out == "1000 1000\n", "a session as an ordinary user");
+    check(run_cli("lx @box -T --user me raise ids", &out) == 0 && out == "1000 0\n",
+          "a session's own program can be set-user-ID (lx sudo ...)");
+    check(run_cli("lx @box -T ./bin/prog code 7") == 7, "a program named relative to where the session starts");
+    check(run_cli("lx @box -T ./nosuchprog") != 0, "one that isn't there fails cleanly");
+    check(run_cli("lx @box -T prog stats") == 0, "2000 stats");
 
     // two sessions, one kernel: guest pids keep counting up across sessions
     std::string a, b;
@@ -139,6 +158,18 @@ int main() {
     check(!lxtest::host_exists(g_home + "/envs/box/run/control.sock") &&
               !lxtest::host_exists(g_home + "/envs/box/run/pid"),
           "stop removes the socket and pid file");
+    {   // the sessions' calls are answered in the guest, as a one-off run's are
+        std::string log;
+        if (std::FILE* f = std::fopen((g_home + "/envs/box/logs/linuxity.log").c_str(), "r")) {
+            char buf[4096];
+            std::size_t got;
+            while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) log.append(buf, got);
+            std::fclose(f);
+        }
+        const auto at = log.find("linuxity in-guest: ");
+        check(at != std::string::npos && std::atoi(log.c_str() + at + 19) > 1000,
+              "an instance answers calls in the guest");
+    }
 
     check(run_cli("rm box --yes") == 0, "rm");
     lxtest::remove_tree(tree);

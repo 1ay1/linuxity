@@ -135,6 +135,18 @@ struct ResolverChoice {
     return "?";
 }
 
+// Do these all name the machine itself (127.0.0.0/8, ::1)? In an image's
+// resolv.conf that is the stub resolver of the machine the image was BUILT
+// on ("nameserver 127.0.0.53", as images.linuxcontainers.org's Devuan has
+// it): nothing answers there on a phone, and every lookup in the new
+// environment failed. Such a file is no resolver of the image's own.
+[[nodiscard]] inline bool all_loopback(const Nameservers& v) {
+    if (v.empty()) return false;
+    for (const auto& a : v)
+        if (!(a.starts_with("127.") || a == "::1")) return false;
+    return true;
+}
+
 // Pick the guest's nameservers. `guest_resolv` is the rootfs's own
 // resolv.conf as a HOST path (empty if it has none) -- if the image ships a
 // real one, the image wins and we serve it unchanged.

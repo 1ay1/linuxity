@@ -90,6 +90,7 @@ with open('/etc/passwd') as f:
     for i in range(40):
         if f.isatty() or err(os.ttyname, f.fileno()) != errno.ENOTTY: bad.append('a file is a terminal'); break
 # descriptors duplicated and closed are still what they were
+import shutil
 def name(fd): return os.readlink('/proc/self/fd/%d' % fd)
 r, w = os.pipe()
 for i in range(40):
@@ -120,6 +121,61 @@ for i in range(40):
     if name(60) != name(t) or b'Pid:' not in os.pread(60, 4096, 0): bad.append('a copy of a /proc file is named %r' % name(60)); break
     os.close(60)
 for x in (r, w, f, d, t): os.close(x)
+# the name of an open file is where the file is, not what it was opened by
+os.makedirs('/tmp/rwname/d')
+for i in range(40):
+    a = '/tmp/rwname/a%d' % i; b = '/tmp/rwname/d/b%d' % i; l = '/tmp/rwname/l%d' % i
+    f = os.open(a, os.O_RDWR | os.O_CREAT, 0o600); os.symlink(a, l)
+    g = os.open(l, os.O_RDONLY); p = os.open(l, os.O_PATH | os.O_NOFOLLOW)
+    seen = [name(f), name(g), name(p)]
+    os.rename(a, b); seen.append(name(f))
+    n = os.open(a, os.O_RDWR | os.O_CREAT, 0o600); seen += [name(n), name(f)]   # another file by the old name
+    os.unlink(b); seen.append(name(f))
+    for x in (f, g, p, n): os.close(x)
+    if seen != [a, a, l, b, a, b, b + ' (deleted)']: bad.append('names of open files: %r' % seen); break
+    if err(os.readlink, '/proc/self/fd/%d' % f) != errno.ENOENT: bad.append('a closed descriptor has a name'); break
+shutil.rmtree('/tmp/rwname')
+# a file opened for writing: over, at the end, through links, by those who may
+def put(p, fl, s, mode=0o666):
+    f = os.open(p, fl, mode); os.write(f, s); n = name(f); os.close(f); return n
+def body(p):
+    with open(p, 'rb') as fh: return fh.read()
+W, C, T, A, X = os.O_WRONLY, os.O_CREAT, os.O_TRUNC, os.O_APPEND, os.O_EXCL
+for D in ('/tmp/rwput', '/var/rwput'):      # a mount of one layer, and the image's two
+    os.makedirs(D); os.chmod(D, 0o777)
+    put(D + '/f', W | C, b'first'); os.symlink('f', D + '/l'); os.link(D + '/f', D + '/h')
+    for who, m in (('mine', 0o644), ('closed', 0o600), ('open', 0o666), ('setid', 0o4777)):
+        put(D + '/' + who, W | C, b'x'); os.chmod(D + '/' + who, m)
+    os.mkfifo(D + '/fifo')
+    def writes():
+        for i in range(40):
+            got = [put(D + '/f', W | C | T, b'abcdef'), body(D + '/f'), put(D + '/l', W | C, b'XY'), body(D + '/f'),
+                   put(D + '/h', W | A, b'!'), body(D + '/l'), put(D + '/f', os.O_RDWR | T, b''), os.stat(D + '/h').st_size,
+                   err(os.open, D + '/f', W | C | X), err(os.open, D, W), err(os.open, D + '/l', W | os.O_NOFOLLOW),
+                   err(os.open, D + '/none', W), err(os.open, D + '/fifo', W | os.O_NONBLOCK)]
+            want = [D + '/f', b'abcdef', D + '/f', b'XYcdef', D + '/h', b'XYcdef!', D + '/f', 0,
+                    errno.EEXIST, errno.EISDIR, errno.ELOOP, errno.ENOENT, errno.ENXIO]
+            if got != want: return 'writing files: %r' % got
+    if (w := writes()): bad.append(w)
+    old = body('/etc/passwd')
+    put('/etc/passwd', W | A, b''); put('/etc/passwd', W | A, b'#x\n')      # the image's own file, then the copy
+    if body('/etc/passwd') != old + b'#x\n': bad.append('the end of an image file is elsewhere')
+    put('/etc/passwd', W | T, old)
+    c = os.fork()
+    if c == 0:
+        try: os.setgroups([]); os.setgid(1000); os.setuid(1000)
+        except OSError: os._exit(0)
+        for i in range(40):
+            if err(os.open, D + '/mine', W) != errno.EACCES or err(os.open, D + '/mine', os.O_RDWR | T) != errno.EACCES: os._exit(9)
+            if err(os.open, D + '/closed', W | C | T) != errno.EACCES or body(D + '/mine') != b'x': os._exit(10)
+            put(D + '/open', W | T, b'y')
+        put(D + '/setid', W, b'y')
+        os._exit(0)
+    st = os.waitpid(c, 0)[1]
+    if st != 0: bad.append('a user writing files: check %d' % (st >> 8))
+    if os.stat(D + '/setid').st_mode & 0o7777 not in (0o777, 0o4777) or body(D + '/closed') != b'x': bad.append('a file a user wrote to')
+    if os.stat(D + '/setid').st_mode & 0o4000 and body(D + '/setid') == b'y': bad.append('a set-user-ID file kept the bit when written')
+    shutil.rmtree(D)
 # A filter of the process's own judges the calls the program makes, and only
 # those: this one kills for three the lines after it never make (and a
 # shortcut taken on the program's behalf might).

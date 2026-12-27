@@ -14,8 +14,12 @@
 #include "linuxity/abi/sysno.hpp"
 #include "linuxity/abi/types.hpp"
 #include "linuxity/host/tmpdir.hpp"
+#if defined(__linux__)
+#include "linuxity/host/exec_stub.hpp"
+#endif
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/kernel/machine.hpp"
+#include "linuxity/kernel/lo_netlink.hpp"
 #include "linuxity/kernel/nl80211.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/kernel/process_table.hpp"
@@ -31,6 +35,7 @@
 #include "linuxity/abi/wire/stat.hpp"
 #include "linuxity/loader/interp.hpp"
 #include "linuxity/vfs/mqueuefs.hpp"
+#include "linuxity/host/mq_broker.hpp"
 #include "linuxity/vfs/pty_names.hpp"
 
 #include <array>
@@ -176,6 +181,21 @@ public:
     // files whose owners that namespace has names for, so there the answer
     // is no.
     [[nodiscard]] bool caller_privileged() { return !me().ns[kernel::NsKind::user] && privileged(); }
+    // Who the caller is; and the caller made someone else for one call, or
+    // itself again (an io_uring entry served as a registered identity).
+    [[nodiscard]] const kernel::Creds& caller_creds() { return me().creds(); }
+    void swap_identity(kernel::Creds& with) {
+        kernel::Creds& mine = me().creds();
+        std::swap(mine.uids, with.uids);
+        std::swap(mine.gids, with.gids);
+        std::swap(mine.groups, with.groups);
+        std::swap(mine.groups_set, with.groups_set);
+        std::swap(mine.cap_eff, with.cap_eff);
+        std::swap(mine.cap_prm, with.cap_prm);
+        std::swap(mine.cap_inh, with.cap_inh);
+        std::swap(mine.cap_bnd, with.cap_bnd);
+        std::swap(mine.cap_amb, with.cap_amb);
+    }
     // The resources whose limits are linuxity's to answer for a process, not
     // the host's, one bit each (see do_prlimit).
     [[nodiscard]] std::uint32_t own_limits_of(std::int32_t pid) {
@@ -190,6 +210,8 @@ public:
     // backend that answers those IN-GUEST (a published constant, no trap)
     // publishes exactly these, so the answer has one source: the per-process
     // credentials abi/creds.hpp maintains.
+    // Is there a limit on how many processes the environment has (limits.pids)?
+    [[nodiscard]] bool processes_limited() { return machine().task_limit != 0; }
     struct CallerIds { std::uint32_t uid, euid, gid, egid; };
     [[nodiscard]] CallerIds caller_ids() {
         const auto& p = me();
@@ -200,13 +222,18 @@ public:
     // now, for a backend whose guest answers them itself. None while the
     // caller is in a user namespace of its own making: another process's
     // write to its id map changes the answers there.
-    struct CallerIdent { std::int32_t pid; std::uint32_t uid, euid, gid, egid; };
+    struct CallerIdent { std::int32_t pid; std::uint32_t uid, euid, gid, egid, fsuid, fsgid; };
     [[nodiscard]] std::optional<CallerIdent> caller_ident() {
         if (me().ns[kernel::NsKind::user]) return std::nullopt;
         const auto i = ids();
         const auto pns = kernel::ProcessTable::pid_ns(k_.procs().ns_of(i.pid));
         const auto c = caller_ids();
-        return CallerIdent{static_cast<std::int32_t>(k_.procs().pid_in(pns, i.pid)), c.uid, c.euid, c.gid, c.egid};
+        return CallerIdent{static_cast<std::int32_t>(k_.procs().pid_in(pns, i.pid)), c.uid, c.euid, c.gid, c.egid, me().uids[3], me().gids[3]};
+    }
+    // Where /proc/self/exe leads for the caller, for the same backend. Empty
+    // when that isn't for it to say: a chroot has a /proc of its own, or none.
+    [[nodiscard]] std::string caller_exe() {
+        return k_.files().root().empty() ? proc_symlink_target("/proc/self/exe") : std::string{};
     }
     // The caller's controlling terminal, as a pty slave number, or -1. ONE
     // answer for every reader (/dev/tty, the tty ioctls, auto-acquire on
@@ -248,6 +275,34 @@ public:
         }
     }
 
+    // access(2) answers for the caller's REAL ids, and capabilities only when
+    // that is root (a set-user-ID program asking on its user's behalf), so
+    // the whole call is judged as that user. AT_EACCESS asks as it is.
+    struct AsRealUser {
+        AsRealUser(Syscalls& s, Sysno sc, const Regs& r) : s_{s} {
+            const bool asks = sc == Sysno::access || sc == Sysno::faccessat ||
+                              (sc == Sysno::faccessat2 && !(r.arg[3] & 0x200));
+            if (!asks) return;
+            auto& p = s.me();
+            if (p.uids[0] == p.uids[3] && p.gids[0] == p.gids[3]) return;
+            pid_ = p.pid; uid_ = p.uids[3]; gid_ = p.gids[3]; eff_ = p.cap_eff;
+            p.uids[3] = p.uids[0];
+            p.gids[3] = p.gids[0];
+            p.cap_eff = p.uids[0] == 0 ? p.cap_prm : 0;
+        }
+        ~AsRealUser() {
+            if (pid_ == 0) return;
+            if (auto* p = s_.k_.procs().find_mut(pid_)) { p->uids[3] = uid_; p->gids[3] = gid_; p->cap_eff = eff_; }
+        }
+        AsRealUser(const AsRealUser&) = delete;
+        AsRealUser& operator=(const AsRealUser&) = delete;
+    private:
+        Syscalls& s_;
+        std::int32_t pid_{0};
+        std::uint32_t uid_{0}, gid_{0};
+        decltype(kernel::ProcInfo::cap_eff) eff_{};
+    };
+
     [[nodiscard]] Outcome dispatch(const Regs& r) {
         const Sysno sc = decode(arch_, r.nr);
         cstr_valid_ = false;
@@ -268,6 +323,7 @@ public:
             // no handler (setpgid, a comm write) creates a default, root one.
             if (!k_.procs().find_mut(id.pid)) (void)me();
         }
+        const AsRealUser as_real{*this, sc, r};
         // SECCOMP_MODE_STRICT allows read, write, exit (not exit_group) and
         // sigreturn; anything trapped is something else, so it dies
         if (const auto* sp = k_.procs().find(ids().pid); sp && sp->seccomp_strict &&
@@ -693,6 +749,11 @@ private:
                         return eno(Errno::eperm);
                     }
                 }
+                // (a task linuxity holds on a CPU is the guest's to place from here)
+                if constexpr (requires { mem_.guest_sets_affinity(0); mem_.host_tid(); }) {
+                    const auto pid = static_cast<std::int32_t>(r.arg[0]);
+                    if (pid >= 0) mem_.guest_sets_affinity(pid == 0 ? mem_.host_tid() : pid);
+                }
                 return fwd();
             }
             // vhangup: there is no terminal line of ours to hang up
@@ -821,6 +882,7 @@ private:
             case Sysno::socket:      return do_socket(r);
             case Sysno::getsockname: return do_sockname(r, false);
             case Sysno::syslog:      return do_syslog(r);
+            case Sysno::reboot:      return do_reboot(r);
             case Sysno::unshare:     return do_unshare(r);
             case Sysno::fstat:       return stat_fd(static_cast<int>(r.arg[0]), uaddr(r.arg[1]), false);
             case Sysno::ptrace:      return do_ptrace(r);
@@ -906,7 +968,11 @@ private:
             case Sysno::open_by_handle_at: return do_open_by_handle(r);
 
             // -- mounts, on the guest's own table (abi/mount_handlers.inc)
-            case Sysno::mount:         return do_mount(r);
+            case Sysno::mount:
+                // (a new tmpfs has a sticky root anyone may write)
+                if (!null_path_arg(r, 1) && r.arg[2] && read_cstr(uaddr(r.arg[2])) == "tmpfs")
+                    note_sticky(resolve_arg(r, 1, false));
+                return do_mount(r);
             case Sysno::umount2:       return do_umount(r);
             case Sysno::pivot_root:    return do_pivot_root(r);
             case Sysno::open_tree:     return do_open_tree(r);
@@ -954,6 +1020,12 @@ private:
                 return eno(Errno::eperm);
             case Sysno::quotactl:
                 return eno(Errno::enosys);
+            // -- io_uring is the host's own where the backend can hand it out
+            //    (runtime/linux/uring.inc, asked before this is); nowhere else
+            case Sysno::io_uring_setup:
+            case Sysno::io_uring_enter:
+            case Sysno::io_uring_register:
+                return eno(Errno::enosys);
 
             // -- execve/execveat: translate the program path to its real
             //    host location under the rootfs, then let the kernel exec it.
@@ -988,8 +1060,12 @@ private:
             //    arg0 and the path in arg1; the legacy forms carry the path in
             //    arg0. mkdir/mknod CREATE, so make_parents; rmdir/unlink
             //    remove; chmod/chown/truncate/utimensat retarget metadata.
-            case Sysno::mkdir:      return path_mut(r, 0, false, Wi::parents_only, true);
-            case Sysno::mkdirat:    return path_mut(r, 1, true,  Wi::parents_only, true);
+            case Sysno::mkdir:
+                if (r.arg[1] & 01000u) note_sticky(resolve_arg(r, 0, false));
+                return path_mut(r, 0, false, Wi::parents_only, true);
+            case Sysno::mkdirat:
+                if (r.arg[2] & 01000u) note_sticky(resolve_arg(r, 1, true));
+                return path_mut(r, 1, true,  Wi::parents_only, true);
             case Sysno::mknod:      return path_mut(r, 0, false, Wi::parents_only, true);
             case Sysno::mknodat:    return path_mut(r, 1, true,  Wi::parents_only, true);
             case Sysno::rmdir:      return path_mut(r, 0, false, Wi::remove, false, true);
@@ -1129,6 +1205,8 @@ private:
             //    lower layer still has a writable home. arg1 = sockaddr*,
             //    arg2 = socklen.
             case Sysno::bind:
+                // (an emulated netlink socket has its address)
+                if (!nl_socks_.empty() && nl_socks_.count(socket_inode(static_cast<int>(r.arg[0])))) return val(0);
                 return do_sockaddr_un(r, /*for_bind=*/true);
             case Sysno::connect:
                 if (dns_redirect(r.arg[1], r.arg[2])) return fwd();
@@ -1240,8 +1318,10 @@ private:
 #if defined(__linux__)
                 if (auto o = link_as_it_is(r)) return *std::move(o);
 #endif
-                if (const std::uint64_t name = r.arg[1] ? get_u64(r.arg[1]) : 0)
+                if (const std::uint64_t name = r.arg[1] ? get_u64(r.arg[1]) : 0) {
+                    if (dns_redirect(name, get_u64(r.arg[1] + 8) & 0xffffffffu)) return fwd();
                     return do_send_un(r, name, get_u64(r.arg[1] + 8) & 0xffffffffu, uaddr(r.arg[1] + 8));
+                }
                 return fwd();
 
             // -- fork/clone: the task limit (limits.pids). pids.max needs a
@@ -1574,6 +1654,30 @@ private:
     struct MqOwner { std::uint32_t uid, gid, mode; };
     std::map<std::string, MqOwner> mqueues_;
 #if defined(__linux__)
+    // Queues larger than the host lets its user make, which only the guest's
+    // root may have: made in a namespace of a helper's (host/mq_broker.hpp)
+    // and opened as the files they are there.
+    host::MqBroker mq_broker_;
+    std::set<std::string> mq_big_;
+    [[nodiscard]] static std::int64_t mq_host_limit(const char* leaf, std::int64_t otherwise) {
+        const std::string p = std::string{"/proc/sys/fs/mqueue/"} + leaf;
+        std::FILE* f = host::fopen_cloexec(p.c_str(), "r");
+        if (!f) return otherwise;
+        long long v = otherwise;
+        if (std::fscanf(f, "%lld", &v) != 1) v = otherwise;
+        std::fclose(f);
+        return v;
+    }
+    [[nodiscard]] Outcome mq_open_big(const std::string& host, std::uint64_t flags) {
+        constexpr std::uint64_t kCreat = 0100, kExcl = 0200, kCloexec = 02000000;
+        GuestCalls gc;
+        gc.strings = {mq_broker_.path_of(host)};
+        gc.steps = {{Sysno::openat, {static_cast<std::uint64_t>(static_cast<std::int64_t>(-100)) /*AT_FDCWD*/, GuestCalls::str0,
+                                     (flags & ~(kCreat | kExcl)) | kCloexec, 0, 0, 0}}};
+        return gc;
+    }
+#endif
+#if defined(__linux__)
     // The host has one set of queue names, and a guest IPC namespace of its
     // own has to have its own: there a queue is the host's under a name no
     // other namespace (or linuxity) makes. A name too long for that is kept
@@ -1632,6 +1736,15 @@ private:
             const std::string host = mq_host_name(ns, name);
             const std::uint64_t flags = r.arg[1];
             const bool creat = wire::has(flags, wire::OpenFlag::creat), excl = wire::has(flags, wire::OpenFlag::excl);
+            if (mq_big_.count(host)) {
+                if (creat && excl) return eno(Errno::eexist);
+                if (const auto q = mqueues_.find(host); q != mqueues_.end()) {
+                    const int acc = static_cast<int>(flags & 3);
+                    if (!creds::permitted(me(), q->second.mode, q->second.uid, q->second.gid, acc == 0 ? 4 : acc == 1 ? 2 : 6, false))
+                        return eno(Errno::eacces);
+                }
+                return mq_open_big(host, flags);
+            }
             const int probe = static_cast<int>(::syscall(SYS_mq_open, host.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0, nullptr));
             const bool there = probe >= 0 || errno == EACCES;
             if (probe >= 0) ::close(probe);
@@ -1657,6 +1770,23 @@ private:
             if (!creat) return as_host(r.arg[2]);
             const std::uint32_t mode = static_cast<std::uint32_t>(r.arg[2]) & 07777u & ~guest_umask();
             const MqOwner own{me().uids[3], me().gids[3], mode};
+            // More than the host's user may ask for, asked for by who may
+            // (CAP_SYS_RESOURCE): the helper makes it.
+            if (r.arg[3] != 0 && creds::capable(me(), creds::kCapSysResource)) {
+                struct { std::int64_t flags, maxmsg, msgsize, curmsgs, pad[4]; } attr{};
+                if (mem_.copy_in(uaddr(r.arg[3]), std::as_writable_bytes(std::span{&attr, 1})) &&
+                    attr.maxmsg > 0 && attr.msgsize > 0 && attr.maxmsg <= host::MqBroker::kHardMsgs &&
+                    attr.msgsize <= host::MqBroker::kHardSize &&
+                    (attr.maxmsg > mq_host_limit("msg_max", 10) || attr.msgsize > mq_host_limit("msgsize_max", 8192))) {
+                    const int e = mq_broker_.create(host, mode, attr.maxmsg, attr.msgsize);
+                    if (e == 0) {
+                        mqueues_[host] = own;
+                        mq_big_.insert(host);
+                        return mq_open_big(host, flags);
+                    }
+                    if (e != ENOSYS) return eno(wire::errno_from_host(e));
+                }
+            }
             GuestCalls gc;
             if (ns) gc.strings = {host};
             // the host's one user keeps access whatever the guest's mode says
@@ -1685,6 +1815,12 @@ private:
             if (me().uids[3] != it->second.uid && !creds::capable(me(), creds::kCapFowner)) return eno(Errno::eacces);
             mqueues_.erase(it);
         }
+#if defined(__linux__)
+        if (mq_big_.erase(host)) {
+            const int e = mq_broker_.unlink(host);
+            return e ? eno(wire::errno_from_host(e)) : val(0);
+        }
+#endif
         if (!ns) return fwd();
         GuestCalls gc;
         gc.strings = {host};
@@ -2096,7 +2232,8 @@ private:
     }
     // Limits linuxity keeps and enforces itself, so root may set them.
     [[nodiscard]] static bool sysctl_is_kept(std::string_view p) noexcept {
-        return p.starts_with("/proc/sys/user/max_") && p.ends_with("_namespaces");
+        return (p.starts_with("/proc/sys/user/max_") && p.ends_with("_namespaces")) ||
+               p == "/proc/sys/kernel/msgmni";
     }
     // Files whose mode has no read bit for anyone, root included.
     [[nodiscard]] static bool virtual_is_write_only(std::string_view p) noexcept {
@@ -2206,13 +2343,18 @@ private:
     // a guest that never chmod'ed a directory pays one lookup per
     // component and no host call. Directories whose path is shorter than
     // `from` are not on the walk and are skipped (see walk_denied).
-    [[nodiscard]] bool guest_search_denied(const std::string& abs, std::size_t from = 0) {
+    [[nodiscard]] bool guest_search_denied(const std::string& abs, std::size_t from = 0, int depth = 0) {
         if (privileged() || abs.size() < 2) return false;
         auto& meta = k_.files().meta();
         const bool any = !meta.empty();
         for (std::size_t i = abs.find('/', 1); i != std::string::npos; i = abs.find('/', i + 1)) {
             if (i < from) continue;
             const std::string dir = abs.substr(0, i);
+            // a link on the way: it is where it leads that is searched
+            if (const std::string to = k_.files().physical_if_symlink(dir); !to.empty() && depth < 40) {
+                if (guest_search_denied(to + "/", 0, depth + 1)) return true;
+                continue;
+            }
             if (const auto* rec = any ? meta.peek(dir) : nullptr; rec && (rec->have & kernel::MetaRecord::kMode)) {
                 if (!guest_may(dir, 1)) return true;
             } else if (image_dir_closed(dir)) {
@@ -2220,6 +2362,103 @@ private:
             }
         }
         return false;
+    }
+
+    // -- fs.protected_symlinks, fs.protected_hardlinks -------------------------
+    // The host kernel has both rules and can apply neither here: every file
+    // of the guest's is one host user's to it. They are on when the guest
+    // reads them so (the host's value, vfs/procfs.hpp).
+    //
+    // A walk is only ever stopped at a link that lies in a sticky directory
+    // anyone may write, and those are few: the usual ones, and each the
+    // guest gave that mode (chmod, mkdir and a tmpfs's root all pass here;
+    // the mode is journaled, so a later run knows it too). So a path is
+    // first held against that short list, and only one under such a
+    // directory is looked at closer. Not seen: such a directory that came
+    // with the image under another name, and a link elsewhere whose target
+    // leads through one.
+    [[nodiscard]] static bool protected_on(bool hardlinks) {
+        static const std::array<bool, 2> on = [] {
+            std::array<bool, 2> v{true, true};
+#if defined(__linux__)
+            const char* files[2] = {"/proc/sys/fs/protected_symlinks", "/proc/sys/fs/protected_hardlinks"};
+            for (int i = 0; i < 2; ++i)
+                if (std::FILE* f = host::fopen_cloexec(files[i], "r")) {
+                    const int c = std::fgetc(f);
+                    std::fclose(f);
+                    if (c == '0') v[static_cast<std::size_t>(i)] = false;
+                }
+#endif
+            return v;
+        }();
+        return on[hardlinks ? 1 : 0];
+    }
+    void seed_sticky() {
+        if (sticky_seeded_) return;
+        sticky_seeded_ = true;
+        for (const char* d : {"/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/var/lock", "/var/crash"})
+            sticky_dirs_.emplace_back(d);
+        std::vector<std::string> recorded;
+        k_.files().meta().for_each_path([&](const std::string& p) { recorded.push_back(p); });
+        for (const std::string& p : recorded)
+            if (const auto rec = k_.files().meta().lookup(p);
+                rec && (rec->have & kernel::MetaRecord::kMode) && (rec->mode & 01002u) == 01002u)
+                if (std::find(sticky_dirs_.begin(), sticky_dirs_.end(), p) == sticky_dirs_.end()) sticky_dirs_.push_back(p);
+    }
+    void note_sticky(const std::string& dir) {
+        seed_sticky();
+        if (std::find(sticky_dirs_.begin(), sticky_dirs_.end(), dir) == sticky_dirs_.end()) sticky_dirs_.push_back(dir);
+    }
+    // Is the walk to this path stopped at a symlink the caller may not
+    // follow: one in a sticky, world-writable directory that is neither the
+    // caller's nor the directory owner's? Root is no exception.
+    [[nodiscard]] bool link_follow_refused(const Regs& r, int path, int dirfd, bool follow_leaf) {
+        if (!protected_on(false) || null_path_arg(r, path)) return false;
+        seed_sticky();
+        const std::string raw = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)]));
+        if (raw.empty()) return false;
+        const bool at = dirfd >= 0;
+        Regs q = r;
+        if (at) q.arg[0] = r.arg[static_cast<std::size_t>(dirfd)];
+        const std::string abs = resolve_raw(q, raw, at, /*follow_leaf=*/false);
+        if (raw.back() == '/') follow_leaf = true;
+        for (std::size_t n = 0; n < sticky_dirs_.size(); ++n) {
+            const std::string& d = sticky_dirs_[n];
+            if (abs.size() <= d.size() + 1 || abs[d.size()] != '/' || abs.compare(0, d.size(), d) != 0) continue;
+            const std::size_t e = abs.find('/', d.size() + 1);
+            if (e == std::string::npos && !follow_leaf) continue;
+            const std::string link = abs.substr(0, e);
+            if (k_.files().physical_if_symlink(link).empty()) continue;
+            std::uint32_t mode = 0;
+            if (auto rec = k_.files().meta().lookup(d); rec && (rec->have & kernel::MetaRecord::kMode)) {
+                mode = rec->mode;
+            } else {
+                const auto pc = k_.files().classify(d);
+                struct ::stat st{};
+                if (pc.realm == kernel::Realm2::host_backed && ::stat(pc.host_path.c_str(), &st) == 0) mode = st.st_mode;
+            }
+            if ((mode & 01002u) != 01002u) continue;
+            const std::uint32_t owner = owner_of(link).first;
+            if (owner == me().uids[3] || owner == owner_of(d).first) continue;
+            return true;
+        }
+        return false;
+    }
+    // May the caller not make another name for `src`? Its owner may, and
+    // CAP_FOWNER; anyone else only for a plain file with no set-id bit that
+    // it could read and write anyway.
+    [[nodiscard]] bool hardlink_refused(const std::string& src) {
+        if (!protected_on(true)) return false;
+        const auto m = me();
+        if (creds::capable(m, creds::kCapFowner) || owner_of(src).first == m.uids[3]) return false;
+        const auto pc = k_.files().classify(src, /*for_write=*/false, /*follow=*/false);
+        struct ::stat st{};
+        if (pc.realm != kernel::Realm2::host_backed || ::lstat(pc.host_path.c_str(), &st) != 0) return false;
+        std::uint32_t mode = st.st_mode;
+        if (auto rec = k_.files().meta().lookup(src); rec && (rec->have & kernel::MetaRecord::kMode))
+            mode = (mode & 0170000u) | (rec->mode & 07777u);
+        const bool plain = (mode & 0170000u) == 0100000u && !(mode & 04000u) && (mode & 02010u) != 02010u;
+        return !(plain && guest_may(src, 4 | 2));
     }
 
     // Is the walk to the path in argument `path` refused? `dirfd` is the
@@ -2419,6 +2658,7 @@ private:
                 return Errno::enametoolong;
             if (const Errno e = dirfd_error(r, path, dirfd); e != Errno::ok) return e;
             if (too_many_links(r, path, dirfd)) return Errno::eloop;
+            if (link_follow_refused(r, path, dirfd, path == a.path && leaf_followed(sc, r))) return Errno::eacces;
             if (privileged() || !walk_denied(r, path, dirfd, path == a.path && leaf_followed(sc, r))) return Errno::ok;
             return path_too_long_ ? Errno::enametoolong : Errno::eacces;
         };
@@ -3366,6 +3606,7 @@ private:
             else if (!map_files_.empty()) apply_map_writes();
             auto vf = k_.files().produce(vp);
             if (!vf) return eno(vf.error());
+            if (vf->refused) return eno(Errno::eacces);
             // /proc/<pid>/maps is a STUB in procfs -- it has no idea what the
             // process mapped. The guest is a real host process, so the
             // backend can read its actual map; fill it in here, where both
@@ -3513,7 +3754,7 @@ private:
     // on, owned the way the guest's world says (root, or what it chown'd),
     // exactly as a stat by path reports it.
     [[nodiscard]] Outcome stat_fd(int fd, UAddr buf, bool statx) {
-        const std::string gp{k_.files().path_of_fd(fd)};
+        std::string gp{k_.files().path_of_fd(fd)};
         if (gp.ends_with(']') && gp.find(":[") < 16) {
             // a namespace (open_ns_file): its inode number is its identity
             auto h = synth_hstat(false, 0, false);
@@ -3551,6 +3792,8 @@ private:
             if constexpr (!requires { mem_.host_tid(); })
                 if (gp.empty() || S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)) return fwd();
             wire::StatFields h = host::stat_fields(st);
+            // its owner is on record under its own name, not a symlink's to it
+            if (!gp.empty() && !S_ISLNK(st.st_mode) && !k_.files().meta().empty()) gp = k_.files().canonical(gp);
             // the same inode by path: fill in what a path stat would (emulated
             // link counts, socket placeholders), only if it IS that inode.
             // Without either, the path stat could only repeat the fd's.
@@ -3797,6 +4040,8 @@ private:
                 const std::string& vp = pc.virtual_path.empty() ? abs : pc.virtual_path;
                 const bool write = r.arg[static_cast<std::size_t>(path_arg) + 1] & 2u;
                 if (write && vp.starts_with("/proc/sys/") && !virtual_is_writable(vp)) return eno(Errno::eacces);
+                if ((r.arg[static_cast<std::size_t>(path_arg) + 1] & 7u) && vp.starts_with("/sys/"))
+                    if (const auto vf = k_.files().produce(vp); vf && vf->refused) return eno(Errno::eacces);
             }
             return val(0);
         }
@@ -4071,7 +4316,7 @@ private:
                         std::int32_t fd = atoi_safe(tail.substr(kFd.size()));
                         if (fd >= 0) {
                             const bool own = pid == id.pid;
-                            const std::string gp{own ? k_.files().path_of_fd(fd) : k_.files().path_of_fd_in(pid, fd)};
+                            std::string gp{own ? k_.files().path_of_fd(fd) : k_.files().path_of_fd_in(pid, fd)};
                             // (a name that is no path, "pipe:[5]", is the host's to give)
                             if (!gp.empty() && (own || gp.front() == '/')) {
                                 // a synthesized file's temp is unlinked on open
@@ -4081,6 +4326,12 @@ private:
                                 if (own) deleted = !virt && host_fd_deleted(fd);
                                 else if constexpr (requires { mem_.host_tid_of(pid); })
                                     deleted = !virt && host_fd_deleted_in(static_cast<int>(mem_.host_tid_of(pid)), fd);
+                                // opened through links: the file has its own name (an
+                                // O_PATH|O_NOFOLLOW fd is the link, and keeps it)
+                                struct ::stat st{};
+                                if (own && !virt && !deleted && host_fstat(fd, st) == Errno::ok &&
+                                    (st.st_mode & S_IFMT) != S_IFLNK)
+                                    gp = k_.files().canonical(gp);
                                 return gp + (deleted ? " (deleted)" : "");
                             }
                         }
@@ -4336,31 +4587,7 @@ private:
             // /proc/<pid>/exe will be the file the kernel runs: symlinks
             // resolved, and a #! script's interpreter. Taken at the exec event.
             me().exe_next = exec_image(k_.files().canonical(abs));
-            // A set-user/group-ID program raises the caller's effective id, and
-            // the guest's ids are ours to keep, so note the owner here for
-            // creds::on_exec to apply once the image is in. Without this a
-            // guest that dropped to a normal user could never get back:
-            // `sudo` saw euid != 0 and blamed a nosuid mount.
-            //
-            // The mode the GUEST sees is what counts (the overlay records it,
-            // so a host that cannot keep the s-bit still shows it), and the
-            // owner comes from the same view -- a rootfs unpacked by an
-            // ordinary user still has a root-owned sudo.
-            {
-                struct ::stat st{};
-                if (::stat(pc.host_path.c_str(), &st) == 0) {
-                    std::uint32_t mode = st.st_mode, uid = 0, gid = 0;
-                    if (auto rec = k_.files().meta().lookup(k_.files().resolve_links(abs))) {
-                        mode = kernel::MetaStore::effective_mode(mode, *rec);
-                        if (rec->have & kernel::MetaRecord::kUid) uid = rec->uid;
-                        if (rec->have & kernel::MetaRecord::kGid) gid = rec->gid;
-                    }
-                    auto& p = me();
-                    if (mnt & kernel::mnt_attr::kNosuid) mode &= ~06000u;
-                    p.exec_setuid = (mode & 04000u) ? uid : creds::kKeep;
-                    p.exec_setgid = (mode & 02000u) ? gid : creds::kKeep;
-                }
-            }
+            creds::note_set_ids(me(), k_.files(), abs, pc.host_path);
             // termux-exec's inspectFileHeader lesson: a FOREIGN-arch ELF (an
             // aarch64 binary on an x86-64 host, say) cannot run natively —
             // linuxity executes guest code directly on the host CPU, there is
@@ -4385,7 +4612,7 @@ private:
                 // the interpreter is the same file on the host: the kernel can
                 // load both itself, with the auxv a debugger expects
                 if (ipc.realm == kernel::Realm2::host_backed && ipc.host_path == interp_abs &&
-                    extra.empty()) {
+                    extra.empty() && !needs_stub(pc.host_path)) {
                     // an exec waits for its other threads to be reaped, so
                     // the tree must keep running meanwhile
                     Redirect rd{PathArg{path_arg, std::move(pc.host_path)}};
@@ -4449,10 +4676,25 @@ private:
                 ei.prefix = std::move(prefix);
                 return ei;
             }
+            if (struct ::stat st{}; needs_stub(pc.host_path) && ::stat(pc.host_path.c_str(), &st) == 0 &&
+                                    S_ISREG(st.st_mode)) {
+                // (the host would say EACCES, where a shell looks for ENOEXEC
+                // to run a script that names no interpreter)
+                if (!loader::is_elf(pc.host_path)) return eno(Errno::enoexec);
+                return ExecInterp{path_arg, std::move(pc.host_path), {}};
+            }
             return Redirect{PathArg{path_arg, std::move(pc.host_path)}};
         }
         return eno(pc.realm == kernel::Realm2::virtual_file ? Errno::eacces
                                                             : pc.error);
+    }
+
+    [[nodiscard]] static bool needs_stub([[maybe_unused]] const std::string& host) {
+#if defined(__linux__)
+        return host::needs_exec_stub(host);
+#else
+        return false;
+#endif
     }
 
 #if defined(__linux__)
@@ -4619,6 +4861,12 @@ private:
                 if (auto o = host_statfs(uaddr(r.arg[1]), host, /*as_tmpfs=*/true)) return *std::move(o);
         return fwd();
     }
+    // Is `path` a file linuxity keeps in place of the image's (/etc/hosts,
+    // /etc/hostname, /etc/resolv.conf): virtual, but on no filesystem of
+    // linuxity's own making (/proc, /sys, /dev)?
+    [[nodiscard]] bool managed_file(std::string_view path) const {
+        return wire::synthetic_fs_type(path, wire::FsMagic::ext4) == wire::FsMagic::ext4;
+    }
     // A file linuxity writes in place of the image's (/etc/hosts) is on the
     // image's filesystem, as the mount table says. Reported as a filesystem
     // of its own it was a 4 GiB disk in df. Nothing for any other path.
@@ -4669,7 +4917,11 @@ private:
         // Generic netlink where the host refuses it (Android's shell): a
         // local datagram socket the guest binds to a private abstract name,
         // whose nl80211 requests we answer (see nl_answer).
-        if (r.arg[0] == kAfNetlink && r.arg[2] == kNetlinkGeneric && host_refuses_genl()) {
+        // The same for rtnetlink in a network namespace on paper: it is about
+        // a loopback interface that isn't there (see lo_netlink.hpp).
+        const bool paper_route = r.arg[0] == kAfNetlink && r.arg[2] == 0 && k_.procs().net_isolated(ids().pid) &&
+                                 !host::host_can_netns();
+        if (paper_route || (r.arg[0] == kAfNetlink && r.arg[2] == kNetlinkGeneric && host_refuses_genl())) {
             constexpr std::uint64_t kAfUnix = 1, kDgram = 2, kKeepFlags = 0x80800;  // CLOEXEC|NONBLOCK
             const std::string name = "lx-nl-" + std::to_string(::getpid()) + "-" +
                                      std::to_string(++nl_seq_);
@@ -4689,10 +4941,10 @@ private:
                         {Sysno::fcntl, {GuestCalls::prev_of(0), dupcmd, kNlFdLo, 0, 0, 0}},
                         {Sysno::close, {GuestCalls::prev_of(0), 0, 0, 0, 0, 0}}};
             gc.result_of = 2;
-            gc.done = [this, name](std::int64_t fd) {
+            gc.done = [this, name, paper_route](std::int64_t fd) {
                 if (fd < 0) return;
                 if (const std::uint64_t ino = socket_inode(static_cast<int>(fd)))
-                    nl_socks_[ino] = name;
+                    nl_socks_[ino] = {name, paper_route};
             };
             return gc;
         }
@@ -4736,6 +4988,9 @@ private:
         // the file name against "security." instead of the attribute.
         if (for_write) {
             std::string name = read_string(uaddr(r.arg[at ? 3 : 1]));
+#if defined(__linux__)
+            if (!at && acl_name(name)) return acl_xattr_write(r, name, abs, follow);
+#endif
             if (name.starts_with("system.") || (at && shadow_xattr(name))) return val(0);
 #if defined(__linux__)
             if (shadow_xattr(name)) {
@@ -4831,6 +5086,154 @@ private:
         return val(0);
     }
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::map<std::string, std::string>> link_xattrs_;
+
+    // POSIX ACLs (system.posix_acl_access, system.posix_acl_default). The
+    // host would take one on a file linuxity owns, but its ids are the
+    // guest's and its mask is the file's group bits, the guest's as well: so
+    // it is kept beside the file under linuxity's own name, the mode follows
+    // it the way the kernel has it, and chmod writes back into it. What is
+    // kept is read back and listed. It does not decide who may open the
+    // file, and a directory's default isn't handed to what is made in it.
+    [[nodiscard]] static bool acl_name(std::string_view n) noexcept {
+        return n == "system.posix_acl_access" || n == "system.posix_acl_default";
+    }
+    enum : std::uint16_t { kAclUserObj = 1, kAclUser = 2, kAclGroupObj = 4, kAclGroup = 8, kAclMask = 0x10, kAclOther = 0x20 };
+    struct AclEntry { std::uint16_t tag, perm; std::uint32_t id; };
+    // The kernel's posix_acl_from_xattr and posix_acl_valid. An empty list
+    // (a header alone) is no ACL at all.
+    [[nodiscard]] static std::optional<std::vector<AclEntry>> acl_parse(std::span<const std::byte> v, Errno& why) {
+        why = Errno::einval;
+        std::uint32_t ver = 0;
+        if (v.size() < 4) return std::nullopt;
+        std::memcpy(&ver, v.data(), 4);
+        if (ver != 2) { why = Errno::enotsup; return std::nullopt; }
+        if ((v.size() - 4) % 8) return std::nullopt;
+        std::vector<AclEntry> acl((v.size() - 4) / 8);
+        if (!acl.empty()) std::memcpy(acl.data(), v.data() + 4, v.size() - 4);
+        int state = kAclUserObj;
+        bool needs_mask = false;
+        for (const AclEntry& e : acl) {
+            if (e.perm & ~7u) return std::nullopt;
+            switch (e.tag) {
+                case kAclUserObj:  if (state != kAclUserObj) return std::nullopt; state = kAclUser; break;
+                case kAclUser:     if (state != kAclUser) return std::nullopt; needs_mask = true; break;
+                case kAclGroupObj: if (state != kAclUser) return std::nullopt; state = kAclGroup; break;
+                case kAclGroup:    if (state != kAclGroup) return std::nullopt; needs_mask = true; break;
+                case kAclMask:     if (state != kAclGroup) return std::nullopt; state = kAclOther; break;
+                case kAclOther:
+                    if (state != kAclOther && !(state == kAclGroup && !needs_mask)) return std::nullopt;
+                    state = 0;
+                    break;
+                default: return std::nullopt;
+            }
+        }
+        if (!acl.empty() && state != 0) return std::nullopt;
+        return acl;
+    }
+    [[nodiscard]] static std::string acl_key(std::string_view name) {
+        return std::string{kShadowXattr} + std::string{name};
+    }
+    // set/remove of an ACL by path (follow or not) or by fd (always the file)
+    [[nodiscard]] Outcome acl_xattr_write(const Regs& r, const std::string& name, const std::string& abs, bool follow) {
+        const auto sc = decode(arch_, r.nr);
+        const bool removing = sc == Sysno::removexattr || sc == Sysno::lremovexattr || sc == Sysno::fremovexattr;
+        const std::string target = follow ? k_.files().resolve_links(abs) : abs;
+        const auto wc = k_.files().classify(target, /*for_write=*/true, /*follow=*/false, Wi::copy_leaf);
+        if (wc.realm == kernel::Realm2::virtual_file) return eno(Errno::enotsup);
+        if (wc.host_path.empty()) return eno(wc.error);
+        struct ::stat st{};
+        if (::lstat(wc.host_path.c_str(), &st) != 0) return eno(wire::errno_from_host(errno));
+        if (S_ISLNK(st.st_mode)) return eno(Errno::enotsup);
+        if (k_.files().read_only(target)) return eno(Errno::erofs);
+        if (!creds_may_chown_or_chmod(target)) return eno(Errno::eperm);
+        const bool dflt = name.ends_with("default");
+        const std::string key = acl_key(name);
+        std::vector<AclEntry> acl;
+        if (!removing) {
+            if (r.arg[3] > 65536) return eno(Errno::e2big);
+            std::vector<std::byte> v(static_cast<std::size_t>(r.arg[3]));
+            if (!v.empty() && !mem_.copy_in(uaddr(r.arg[2]), v)) return eno(Errno::efault);
+            if (!v.empty()) {
+                Errno why = Errno::ok;
+                auto got = acl_parse(v, why);
+                if (!got) return eno(why);
+                acl = std::move(*got);
+                // the ids are the caller's user namespace's
+                for (AclEntry& e : acl)
+                    if (e.tag == kAclUser || e.tag == kAclGroup) e.id = in_ns(e.id, e.tag == kAclGroup);
+            }
+        }
+        if (dflt && !S_ISDIR(st.st_mode)) return acl.empty() ? val(0) : eno(Errno::eacces);
+        if (!dflt && !acl.empty()) {
+            // owner and other from their entries, the group bits from the mask
+            std::uint32_t u = 0, g = 0, o = 0;
+            bool mask = false;
+            for (const AclEntry& e : acl) switch (e.tag) {
+                case kAclUserObj: u = e.perm; break;
+                case kAclGroupObj: if (!mask) g = e.perm; break;
+                case kAclMask: g = e.perm; mask = true; break;
+                case kAclOther: o = e.perm; break;
+                default: break;
+            }
+            const auto rec = k_.files().meta().lookup(target);
+            std::uint32_t mode = rec && (rec->have & kernel::MetaRecord::kMode) ? rec->mode : st.st_mode;
+            mode = (mode & 07000u) | (u << 6) | (g << 3) | o;
+            if ((mode & 02000u) && !creds::capable(me(), creds::kCapFsetid) && !in_group(owner_of(target).second))
+                mode &= ~02000u;
+            k_.files().meta().set_mode(target, mode);
+            if (acl.size() == 3) acl.clear();   // says no more than the mode does
+        }
+        if (acl.empty()) {
+            (void)::removexattr(wc.host_path.c_str(), key.c_str());
+            return val(0);
+        }
+        std::vector<std::byte> out(4 + acl.size() * 8);
+        const std::uint32_t ver = 2;
+        std::memcpy(out.data(), &ver, 4);
+        std::memcpy(out.data() + 4, acl.data(), acl.size() * 8);
+        if (::setxattr(wc.host_path.c_str(), key.c_str(), out.data(), out.size(), 0) != 0)
+            return eno(errno == ENOSPC || errno == EDQUOT ? wire::errno_from_host(errno) : Errno::enotsup);
+        return val(0);
+    }
+    // A kept ACL, with its ids as the caller's user namespace names them.
+    [[nodiscard]] std::optional<std::vector<std::byte>> acl_read(const std::string& host, std::string_view name, bool nofollow) {
+        std::vector<std::byte> raw(4 + 8 * 1024);
+        const std::string key = acl_key(name);
+        const ::ssize_t n = nofollow ? ::lgetxattr(host.c_str(), key.c_str(), raw.data(), raw.size())
+                                     : ::getxattr(host.c_str(), key.c_str(), raw.data(), raw.size());
+        if (n < 12) return std::nullopt;
+        raw.resize(static_cast<std::size_t>(n));
+        for (std::size_t off = 4; off + 8 <= raw.size(); off += 8) {
+            AclEntry e{};
+            std::memcpy(&e, raw.data() + off, 8);
+            if (e.tag != kAclUser && e.tag != kAclGroup) continue;
+            e.id = ns_id(e.id, e.tag == kAclGroup);
+            std::memcpy(raw.data() + off, &e, 8);
+        }
+        return raw;
+    }
+    // chmod writes the new bits back into the ACL kept for the file.
+    void acl_follow_mode(const std::string& host, std::uint32_t mode) {
+        std::byte raw[4 + 8 * 1024];
+        const std::string key = acl_key("system.posix_acl_access");
+        const ::ssize_t n = ::getxattr(host.c_str(), key.c_str(), raw, sizeof raw);
+        if (n < 12) return;
+        bool mask = false;
+        for (::ssize_t off = 4; off + 8 <= n; off += 8) {
+            AclEntry e{};
+            std::memcpy(&e, raw + off, 8);
+            mask = mask || e.tag == kAclMask;
+        }
+        for (::ssize_t off = 4; off + 8 <= n; off += 8) {
+            AclEntry e{};
+            std::memcpy(&e, raw + off, 8);
+            if (e.tag == kAclUserObj) e.perm = (mode >> 6) & 7;
+            else if (e.tag == kAclMask || (e.tag == kAclGroupObj && !mask)) e.perm = (mode >> 3) & 7;
+            else if (e.tag == kAclOther) e.perm = mode & 7;
+            std::memcpy(raw + off, &e, 8);
+        }
+        (void)::setxattr(host.c_str(), key.c_str(), raw, static_cast<std::size_t>(n), 0);
+    }
     // The f*xattr calls: the same, on the file the guest's fd is open on.
     [[nodiscard]] Outcome fd_xattr(const Regs& r, Sysno sc) {
         if constexpr (requires { mem_.host_tid(); }) {
@@ -4840,6 +5243,11 @@ private:
             const std::string host = "/proc/" + std::to_string(mem_.host_tid()) + "/fd/" + std::to_string(fd);
             if (sc == Sysno::flistxattr) return host_xattr_read(r, sc, host);
             const std::string name = read_string(uaddr(r.arg[1]));
+            if (acl_name(name)) {
+                if (sc == Sysno::fgetxattr) return host_xattr_read(r, sc, host);
+                const std::string gp{k_.files().path_of_fd(fd)};
+                return gp.empty() ? val(0) : acl_xattr_write(r, name, gp, true);
+            }
             if (!shadow_xattr(name)) return name.starts_with("system.") && sc != Sysno::fgetxattr ? val(0) : fwd();
             return sc == Sysno::fgetxattr ? host_xattr_read(r, sc, host) : shadow_xattr_write(r, name, host, true);
         }
@@ -4879,6 +5287,12 @@ private:
             if (cap && !seen.empty() && !mem_.copy_out(buf, std::as_bytes(std::span{seen}))) return eno(Errno::efault);
             return val(static_cast<std::int64_t>(seen.size()));
         }
+        if (acl_name(name))
+            if (const auto acl = acl_read(host, name, nofollow)) {
+                if (cap && acl->size() > cap) return eno(Errno::erange);
+                if (cap && !mem_.copy_out(buf, *acl)) return eno(Errno::efault);
+                return val(static_cast<std::int64_t>(acl->size()));
+            }
         if (const auto key = shadow_xattr(name)) {
             if (name.starts_with("trusted.") && !creds::capable(me(), 21)) return eno(Errno::enodata);
             if (nofollow && !link_xattrs_.empty())
@@ -5229,6 +5643,9 @@ private:
             if (!now) return eno(Errno::eperm);
             if (!guest_may(abs, 2)) return eno(Errno::eacces);
         }
+        // (a file kept in place of the image's has the time linuxity gives it: see do_chmod)
+        if (k_.files().classify(abs, /*for_write=*/false, /*follow=*/false).realm == kernel::Realm2::virtual_file && managed_file(abs))
+            return val(0);
         auto pc = k_.files().classify(abs, /*for_write=*/true, /*follow=*/false, Wi::copy_leaf);
         if (pc.realm != kernel::Realm2::host_backed) return eno(pc.error);
         return Redirect{PathArg{path_arg, std::move(pc.host_path), abs}};
@@ -5546,10 +5963,18 @@ private:
         // says ENOENT. Same bug its sibling do_chown already fixed, and the
         // same ::access test fixes it.
         auto pc = k_.files().classify(abs, /*for_write=*/false, /*follow=*/true);
-        if (pc.realm == kernel::Realm2::virtual_file)
+        if (pc.realm == kernel::Realm2::virtual_file) {
+            // A file linuxity keeps in place of the image's (/etc/hosts,
+            // /etc/resolv.conf) is, to the guest, a file of the image: root
+            // may set its mode. Nothing changes, and that is said to be done:
+            // a package that ships the file sets its mode when it is
+            // installed, and Void's base-files failed every upgrade on the
+            // EPERM ("failed to set perms -rw-r--r-- to ./etc/hosts").
+            if (managed_file(abs)) return creds_may_chown_or_chmod(abs) ? val(0) : eno(Errno::eperm);
             // Even comm, which accepts writes, refuses a mode change: procfs
             // inodes have no setattr for the mode.
             return eno(virtual_mut_errno(abs, VMut::meta));
+        }
         if (pc.realm == kernel::Realm2::absent)
             // classify collapses several lookup failures to ENOENT. When the
             // host can still be asked (the path maps somewhere), let IT name
@@ -5614,6 +6039,9 @@ private:
                     std::uint32_t got = 0;
                     if (hostcompat::host_mode_of(wc.host_path.c_str(), got))
                         landed = got;
+#if defined(__linux__)
+                    acl_follow_mode(wc.host_path, mode);
+#endif
                 } else if (errno == ENOENT || errno == ENOTDIR) {
                     // Recording-only (see above) must still refuse a path that
                     // does not exist: chmod on a missing file reported success
@@ -5635,6 +6063,8 @@ private:
         // write by its (unprivileged) owner, linuxity, where guest root's
         // CAP_FSETID would keep them -- so the inode can't be the record.
         if (mode & 06000u) landed = 0xffffffffu;
+        // (and a sticky directory anyone may write: see seed_sticky)
+        if ((mode & 01002u) == 01002u) { landed = 0xffffffffu; note_sticky(target); }
         k_.files().meta().set_mode(target, mode, landed);
         return val(0);
     }
@@ -5695,6 +6125,9 @@ private:
             std::uint32_t got = 0;
             if (hostcompat::host_mode_of(wc.host_path.c_str(), got))
                 landed = got;
+#if defined(__linux__)
+            acl_follow_mode(wc.host_path, mode);
+#endif
         } else if (const int own = open_tracee_fd(static_cast<int>(r.arg[0])); own >= 0) {
             // no name to go by (an O_TMPFILE): the inode, through the fd
             struct ::stat st{};
@@ -5702,6 +6135,7 @@ private:
                 landed = st.st_mode & wire::kPermMask;
             ::close(own);
         }
+        if ((mode & 01002u) == 01002u) { landed = 0xffffffffu; note_sticky(std::string{gp}); }
         k_.files().meta().set_mode(std::string{gp}, mode, landed);
         return val(0);
     }
@@ -5726,7 +6160,10 @@ private:
             wire::has_at(r.arg[4], wire::AtFlag::empty_path)) {
             std::string_view gp =
                 k_.files().path_of_fd(static_cast<int>(r.arg[0]));
-            if (gp.empty()) return fwd();
+            if (gp.empty())
+                return chown_no_path(static_cast<int>(r.arg[0]),
+                                     static_cast<std::uint32_t>(r.arg[static_cast<std::size_t>(uid_arg)]),
+                                     static_cast<std::uint32_t>(r.arg[static_cast<std::size_t>(gid_arg)]));
             return record_chown(
                 std::string{gp},
                 static_cast<std::uint32_t>(r.arg[static_cast<std::size_t>(uid_arg)]),
@@ -5737,6 +6174,8 @@ private:
         auto pc = k_.files().classify(abs, /*for_write=*/false, follow);
         if (pc.realm == kernel::Realm2::virtual_file) {
             if (virtual_is_writable(abs)) return val(0);
+            // (a file kept in place of the image's: see do_chmod)
+            if (managed_file(abs)) return creds_may_chown_or_chmod(abs) ? val(0) : eno(Errno::eperm);
             return eno(virtual_mut_errno(abs, VMut::meta));
         }
         if (pc.realm == kernel::Realm2::absent)       return eno(pc.error);
@@ -5793,6 +6232,7 @@ private:
             if (tpc.realm == kernel::Realm2::host_backed && !tpc.host_path.empty() &&
                 ::lstat(tpc.host_path.c_str(), &st) == 0) {
                 dir = S_ISDIR(st.st_mode);
+                if (dir) closed_dirs_.clear();   // whom it is closed to
                 if (!have) { m = st.st_mode & 07777u; have = true; }
                 if (S_ISLNK(st.st_mode)) have = false;
             }
@@ -5856,6 +6296,40 @@ private:
     }
 
     // fchown(fd, uid, gid): same as do_chown but the target is an open fd.
+    // fchown of an fd with no path. A socket's or a pipe's owner is kept by
+    // the kernel in memory and shown by nothing but fstat: the guest's root
+    // may set it, where the host would refuse linuxity's own user the same
+    // (EPERM for a chown to root). A file with no path here is one another
+    // thread put on this number a moment ago (its dup2 is on the way to us):
+    // the host knows which file. Anything else, and a closed fd, is the
+    // kernel's to answer.
+    [[nodiscard]] Outcome chown_no_path(int fd, std::uint32_t nu, std::uint32_t ng) {
+#if defined(__linux__)
+        struct ::stat st{};
+        if (host_fstat(fd, st) != Errno::ok) return fwd();
+        if (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)) {
+            if (nu == ~std::uint32_t{0} && ng == ~std::uint32_t{0}) return val(0);
+            if (creds::capable(me(), creds::kCapChown)) return val(0);
+        }
+        if constexpr (requires { mem_.host_tid(); }) {
+            if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+                char link[64], buf[4096];
+                std::snprintf(link, sizeof link, "/proc/%d/fd/%d", mem_.host_tid(), fd);
+                const ::ssize_t n = ::readlink(link, buf, sizeof buf - 1);
+                if (n > 0 && buf[0] == '/') {
+                    const std::string_view hp{buf, static_cast<std::size_t>(n)};
+                    if (!hp.ends_with(" (deleted)"))
+                        if (std::string g = k_.files().guest_path_of(hp); !g.empty())
+                            return record_chown(g, nu, ng, /*follow=*/false);
+                }
+            }
+        }
+#else
+        (void)fd; (void)nu; (void)ng;
+#endif
+        return fwd();
+    }
+
     [[nodiscard]] Outcome do_fchown(const Regs& r) {
         std::string_view gp = k_.files().path_of_fd(static_cast<int>(r.arg[0]));
         if (gp.empty()) {
@@ -5864,7 +6338,8 @@ private:
             // decide and answer EBADF for a closed one. Returning 0 here
             // meant fchown on a closed fd silently succeeded -- the same bug
             // as its sibling fchmod, caught by the cwdfs probe.
-            return fwd();
+            return chown_no_path(static_cast<int>(r.arg[0]), static_cast<std::uint32_t>(r.arg[1]),
+                                 static_cast<std::uint32_t>(r.arg[2]));
         }
         // an O_PATH fd names a file without opening it (as fchmod)
         if (fd_is_o_path(static_cast<int>(r.arg[0]))) return eno(Errno::ebadf);
@@ -5931,6 +6406,7 @@ private:
         const std::uint64_t rflags = rename_flags_arg >= 0 ? r.arg[static_cast<std::size_t>(rename_flags_arg)] : 0;
         const bool no_replace = !move_meta || rflags == 1u;
         const bool dst_taken = no_replace && guest_exists(dst);
+        if (!move_meta && !dst_taken && guest_exists(src) && hardlink_refused(src)) return eno(Errno::eperm);
         auto ps = move_meta ? k_.files().classify_name(src, true, false, Wi::copy_leaf)
                             : k_.files().classify(src, true, false, Wi::copy_leaf);
         auto pd = move_meta ? k_.files().classify_name(dst, true, false, Wi::parents_only)
@@ -6397,7 +6873,8 @@ private:
             rc = host::rename(from.c_str(), to.c_str());
         } else {
 #if defined(__linux__)
-            rc = ::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), flags);
+            // (by number: Android's libc has it only from API 30 on)
+            rc = static_cast<int>(::syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), flags));
 #else
             errno = EINVAL;
 #endif
@@ -6483,10 +6960,23 @@ private:
         const std::size_t path_bytes = std::min<std::size_t>(len - 2, 108);
         std::vector<std::byte> pb(path_bytes);
         if (!mem_.copy_in(uaddr(addr + 2), pb)) return fwd();
-        if (pb.empty() || pb[0] == std::byte{0}) return fwd();   // abstract
-        std::string guest_path(reinterpret_cast<const char*>(pb.data()),
-                               ::strnlen(reinterpret_cast<const char*>(pb.data()),
-                                         path_bytes));
+        if (pb.empty()) return fwd();
+        std::string guest_path;
+        if (pb[0] == std::byte{0}) {
+            // An abstract name: the host's, and every other environment's too
+            // (there is one network namespace). Left alone, but for one: an X
+            // client tries "@/tmp/.X11-unix/X<n>" before the socket in /tmp,
+            // and where this environment has X displays of its own that name
+            // reached whatever X server the HOST runs on that number, or
+            // another environment's. It is the environment's display that is
+            // meant: the socket in its own /tmp.
+            const std::string_view name{reinterpret_cast<const char*>(pb.data()) + 1, path_bytes - 1};
+            if (!kernel::own_x11().load(std::memory_order_relaxed) || !name.starts_with("/tmp/.X11-unix/X")) return fwd();
+            guest_path = std::string{name.substr(0, name.find('\0'))};
+        } else {
+            guest_path.assign(reinterpret_cast<const char*>(pb.data()),
+                              ::strnlen(reinterpret_cast<const char*>(pb.data()), path_bytes));
+        }
         if (guest_path.empty()) return fwd();
         const std::string raw_guest_path = guest_path;   // getsockname reports this spelling
         // A relative sun_path resolves against the caller's cwd. Ours is
@@ -6844,6 +7334,7 @@ private:
             // a pty slave's owner is ours to report (scrub_ids), not root
             if (pts_owner(guest_path)) return std::nullopt;
             auto fields = mem_.stat_host_path(host_path);
+            if (fields && k_.files().host_owners()) std::tie(fields->uid, fields->gid) = default_owner(guest_path);
             // An inode with emulated extra names: the host counts only the
             // backing, so report every name, as the scrub does on the slow
             // path. Missing this made os.stat say 1 right after a link.
@@ -6876,6 +7367,7 @@ private:
         auto h = synth_hstat(vf.is_dir, size, is_link);
         if (vf.uid) h.uid = ns_id(*vf.uid, false);
         if (vf.gid) h.gid = ns_id(*vf.gid, true);
+        if (vf.refused) h.mode = wire::bits(wire::FileType::regular) | 0400u;
         return h;
     }
 
@@ -7048,7 +7540,10 @@ private:
             if (host <= 0) return eno(Errno::esrch);
             ::cpu_set_t real;
             CPU_ZERO(&real);
-            if (::sched_getaffinity(host, sizeof real, &real) == 0) {
+            bool have = false;
+            // (held beside the supervisor: its mask is the one it had before)
+            if constexpr (requires { mem_.held_mask(host, real); }) have = mem_.held_mask(host, real);
+            if (have || ::sched_getaffinity(host, sizeof real, &real) == 0) {
                 std::vector<std::byte> clip(bytes, std::byte{0});
                 bool any = false;
                 for (long c = 0; c < ncpu && c < CPU_SETSIZE; ++c)
@@ -7982,12 +8477,21 @@ private:
 
     // The owner the guest sees for a file: what it chown'd, else root.
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> owner_of(const std::string& guest) {
-        std::uint32_t uid = 0, gid = 0;
+        auto [uid, gid] = default_owner(guest);
         if (auto rec = k_.files().meta().lookup(guest)) {
             if (rec->have & kernel::MetaRecord::kUid) uid = rec->uid;
             if (rec->have & kernel::MetaRecord::kGid) gid = rec->gid;
         }
         return {uid, gid};
+    }
+    // With no owner on record: root, or the host's (FileNamespace::host_owners).
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> default_owner(const std::string& guest) {
+        if (!k_.files().host_owners()) return {0u, 0u};
+        const auto pc = k_.files().classify(guest, /*for_write=*/false, /*follow=*/false);
+        struct ::stat st{};
+        if (pc.realm != kernel::Realm2::host_backed || pc.host_path.empty() || ::lstat(pc.host_path.c_str(), &st) != 0)
+            return {0u, 0u};
+        return {static_cast<std::uint32_t>(st.st_uid), static_cast<std::uint32_t>(st.st_gid)};
     }
     [[nodiscard]] bool in_group(std::uint32_t gid) {
         const auto& p = me();
@@ -8095,6 +8599,8 @@ private:
     M& mem_;
     Arch arch_;
     std::string pending_open_;   // guest path awaiting fd assignment by trap
+    std::vector<std::string> sticky_dirs_;   // see seed_sticky
+    bool sticky_seeded_{false};
     // The open flags that go with pending_open_, so note_opened_fd can apply
     // the ctty rule: opening a tty WITHOUT O_NOCTTY in a session that has
     // none makes it the controlling terminal.
@@ -8301,15 +8807,18 @@ public:
         if (!req.empty() && !mem_.copy_in(buf, std::as_writable_bytes(std::span{req})))
             return eno(Errno::efault);
         const std::string ifname = "wlan0";
-        const auto reply = kernel::nl80211::answer(
-            req.data(), req.size(), kernel::nl80211::android_status(), host_ifindex(ifname),
-            ifname, static_cast<std::uint32_t>(ids().pid));
+        const std::string& name = it->second.name;
+        const auto port = static_cast<std::uint32_t>(k_.procs().view_pid(ids().pid));
+        const auto reply = it->second.route
+            ? kernel::lo_netlink::answer(req.data(), req.size(), port)
+            : kernel::nl80211::answer(req.data(), req.size(), kernel::nl80211::android_status(), host_ifindex(ifname),
+                                      ifname, port);
         if (!reply.empty()) {
             if (nl_reply_fd_ < 0) nl_reply_fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
             sockaddr_un to{};
             to.sun_family = AF_UNIX;
-            std::memcpy(to.sun_path + 1, it->second.data(), it->second.size());
-            const auto tl = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + it->second.size());
+            std::memcpy(to.sun_path + 1, name.data(), name.size());
+            const auto tl = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
             (void)::sendto(nl_reply_fd_, reply.data(), reply.size(), MSG_DONTWAIT,
                            reinterpret_cast<sockaddr*>(&to), tl);
         }
@@ -8378,11 +8887,13 @@ public:
 #endif
     }
 
-    // emulated generic netlink sockets: socket inode -> its abstract name.
+    // emulated netlink sockets: socket inode -> its abstract name, and
+    // whether it is rtnetlink (else generic netlink).
     // They live at fds kNlFdLo..kNlFdHi so the filter can trap their sendto
     // alone (seccomp sees fd numbers, not socket types).
     static constexpr std::uint64_t kNlFdLo = 1008, kNlFdHi = 1023;
-    std::unordered_map<std::uint64_t, std::string> nl_socks_;
+    struct NlSock { std::string name; bool route{false}; };
+    std::unordered_map<std::uint64_t, NlSock> nl_socks_;
     std::uint32_t nl_seq_{0};
     int nl_reply_fd_{-1};
 
@@ -8399,7 +8910,7 @@ public:
                 return eno(Errno::efault);
             std::array<std::uint8_t, 12> nl{};
             nl[0] = 16;                                   // AF_NETLINK
-            const auto pid = peer ? 0u : static_cast<std::uint32_t>(ids().pid);
+            const auto pid = peer ? 0u : static_cast<std::uint32_t>(k_.procs().view_pid(ids().pid));
             std::memcpy(nl.data() + 4, &pid, 4);
             const std::size_t n = std::min<std::size_t>(cap, nl.size());
             if (!mem_.copy_out(uaddr(r.arg[1]), std::as_bytes(std::span{nl.data(), n})) ||
@@ -8443,9 +8954,12 @@ public:
         struct ::stat st{};
         if (::stat(pc.host_path.c_str(), &st) != 0) return true;
         std::uint32_t mode = st.st_mode & 07777u;
-        if (auto rec = k_.files().meta().lookup(guest); rec && (rec->have & kernel::MetaRecord::kMode))
+        // the file's own record and owner: under its real name, not one that
+        // goes through a link (a user couldn't write its own file by such)
+        const std::string own = k_.files().canonical(guest);
+        if (auto rec = k_.files().meta().lookup(own); rec && (rec->have & kernel::MetaRecord::kMode))
             mode = rec->mode & 07777u;
-        auto [uid, gid] = owner_of(guest);
+        auto [uid, gid] = owner_of(own);
         auto p = me();
         if (const auto o = pts_owner(guest)) {
             // a pty we never saw handed out: the host says it's ours
@@ -8756,6 +9270,21 @@ public:
                                               "/fd/" + std::to_string(give)}};
     }
 #endif
+    // reboot(magic1, magic2, cmd, arg). To the kernel the guest would be a
+    // pid namespace: its root may not touch the machine, so anything but a
+    // restart or a halt is EINVAL there, after the capability and the magic
+    // numbers. Restart and halt stay refused: `linuxity stop` ends an
+    // environment.
+    [[nodiscard]] Outcome do_reboot(const Regs& r) {
+        if (!creds::capable(me(), 22 /*CAP_SYS_BOOT*/)) return eno(Errno::eperm);
+        const auto m1 = static_cast<std::uint32_t>(r.arg[0]), m2 = static_cast<std::uint32_t>(r.arg[1]);
+        if (m1 != 0xfee1dead || (m2 != 672274793 && m2 != 85072278 && m2 != 369367448 && m2 != 537993216))
+            return eno(Errno::einval);
+        switch (static_cast<std::uint32_t>(r.arg[2])) {
+            case 0x01234567: case 0xA1B2C3D4: case 0xCDEF0123: case 0x4321FEDC: return eno(Errno::eperm);
+            default: return eno(Errno::einval);
+        }
+    }
     // syslog(2)/klogctl over the same log, in its classic text form.
     [[nodiscard]] Outcome do_syslog(const Regs& r) {
         kmsg_seed();
@@ -8773,12 +9302,15 @@ public:
             }
             return s;
         };
+        // all but "read all" and "buffer size" are for CAP_SYSLOG (dmesg_restrict is 0)
+        if (type != 3 && type != 10 && !creds::capable(me(), 34 /*CAP_SYSLOG*/) && !creds::capable(me(), 21))
+            return eno(Errno::eperm);
         switch (type) {
             case 0: case 1: return val(0);                       // close, open
             case 2: case 3: case 4: {                            // read, read all, read+clear
                 const std::string all = text(true);
                 const std::size_t cap = static_cast<std::size_t>(r.arg[2]);
-                if (static_cast<std::int64_t>(r.arg[2]) < 0) return eno(Errno::einval);
+                if (!r.arg[1] || static_cast<std::int32_t>(r.arg[2]) < 0) return eno(Errno::einval);
                 const std::string_view out = std::string_view{all}.substr(all.size() > cap ? all.size() - cap : 0);
                 if (!out.empty() && !mem_.copy_out(uaddr(r.arg[1]),
                         {reinterpret_cast<const std::byte*>(out.data()), out.size()}))
@@ -8787,7 +9319,10 @@ public:
                 return val(static_cast<std::int64_t>(out.size()));
             }
             case 5: kmsg_cleared_ = kmsg_seq_; return val(0);  // clear
-            case 6: case 7: case 8: return val(0);               // console on/off/level
+            case 6: case 7: return val(0);                       // console on/off
+            case 8:                                              // console level
+                return static_cast<std::int32_t>(r.arg[2]) < 1 || static_cast<std::int32_t>(r.arg[2]) > 8
+                           ? eno(Errno::einval) : val(0);
             case 9: return val(0);                               // unread bytes
             case 10: return val(1 << 17);                        // buffer size
             default: return eno(Errno::einval);
@@ -9177,6 +9712,7 @@ public:
 
         // --- uid/gid: default root (0,0); honor recorded owner if present ---
         std::uint32_t uid = 0, gid = 0;
+        if (!s.guest_path.empty()) std::tie(uid, gid) = default_owner(s.guest_path);
         if (rec) {
             if (rec->have & kernel::MetaRecord::kUid) uid = rec->uid;
             if (rec->have & kernel::MetaRecord::kGid) gid = rec->gid;

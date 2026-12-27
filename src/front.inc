@@ -15,9 +15,13 @@ int cmd_completion(std::string_view shell);
 
 int no_env_yet() {
     std::puts("No Linux environments yet. Make one:\n");
-    for (const auto& i : kImages)
-        if (i.arch == kHostArch)
-            std::printf("  linuxity new %-8s %s\n", std::string{i.distro}.c_str(), std::string{i.title}.c_str());
+    // (the first of each distribution; `linuxity new` alone lists them all)
+    std::string_view last;
+    for (const auto& i : kImages) {
+        if (i.arch != kHostArch || i.distro == last) continue;
+        last = i.distro;
+        std::printf("  linuxity new %-10s %s\n", std::string{i.distro}.c_str(), std::string{i.title}.c_str());
+    }
     std::puts("\nor bring your own:  linuxity new ROOTFS.tar.gz NAME  (or a directory)");
     return 1;
 }
@@ -164,7 +168,7 @@ namespace {
 
 int v_new(int argc, char** argv) {
     Words w;
-    if (!split_words(argc, argv, 2, w, {"--user", "-u", "--file", "--checksum"})) return 2;
+    if (!split_words(argc, argv, 2, w, {"--user", "-u", "--file", "--checksum", "--size"})) return 2;
     if (w.pos.empty()) { (void)cmd_images(has(w, "--json")); return 0; }
     if (w.pos.size() > 2) return fail("usage: linuxity new DISTRO|FILE|DIR [NAME]");
     const std::string src = w.pos[0];
@@ -288,6 +292,12 @@ int dispatch(const lx::cli::Verb& v, int argc, char** argv) {
     if (name == "config") return v_config(argc, argv);
     if (name == "user") return v_user(argc, argv);
     if (name == "snap") return v_snap(argc, argv);
+    if (name == "trash") {
+        if (!split_words(argc, argv, 2, w, {"--older-than"})) return 2;
+        std::string older;
+        for (int i = 2; i + 1 < argc; ++i) if (std::string_view{argv[i]} == "--older-than") older = argv[i + 1];
+        return cmd_trash(w.pos, has(w, "--json"), older);
+    }
     if (!split_words(argc, argv, 2, w)) return 2;
 
     if (name == "ls") return env_cmd(with_flags({"list"}, w));
@@ -320,13 +330,27 @@ int dispatch(const lx::cli::Verb& v, int argc, char** argv) {
         if (!env) return 1;
         return run_argv(cmd_export, {"linuxity", "export", *env, w.pos[0]});
     }
+    if (name == "backup") {
+        if (has(w, "--check") && w.pos.size() == 1) return cmd_backup_check(w.pos[0], has(w, "--json"), has(w, "--progress"));
+        const bool print = has(w, "--fingerprint");
+        if (w.pos.size() != (print ? 0u : 1u)) return fail("usage: linuxity backup [@ENV] FILE   (or --check FILE)");
+        const auto env = pick_env(w.env);
+        if (!env) return 1;
+        if (print) { std::puts(backup::fingerprint(Store{}, *env).c_str()); return 0; }
+        return cmd_backup(*env, w.pos[0], has(w, "--progress"));
+    }
+    if (name == "recover") {
+        if (w.pos.empty() || w.pos.size() > 2) return fail("usage: linuxity recover FILE [NAME]");
+        return cmd_recover(w.pos[0], w.pos.size() == 2 ? w.pos[1] : "", has(w, "--progress"), has(w, "--rename"));
+    }
     if (name == "start") {
         const auto env = env_of(w, v.usage);
         if (!env) return 1;
         Conn c;
         if (!connect_env(*env, c)) return ensure_up(*env, c) ? 0 : 1;
         // already up: bring it up to date with env.vibe (hand edits included)
-        const auto r = request(c, R"({"op":"reload"})");
+        // (request_up: one that was just stopping is started again)
+        const auto r = request_up(c, R"({"op":"reload"})");
         if (print_reply(r)) return 1;
         const auto applied = r->strs("applied");
         if (applied.empty()) std::printf("%s is running and up to date\n", env->c_str());
@@ -505,7 +529,7 @@ void prepare_storage(Store& s, bool create) {
 int lx_cli_main(int argc, char** argv) {
     using namespace lx::cli;
     Store s;
-    prepare_storage(s, argc > 1 && std::string_view{argv[1]} == "new");
+    prepare_storage(s, argc > 1 && (std::string_view{argv[1]} == "new" || std::string_view{argv[1]} == "recover"));
     if (argc < 2) { help(); return 0; }
     const std::string sub = argv[1];
     if (sub == "__complete") return cmd_complete(argc, argv);

@@ -2,7 +2,7 @@
 # scenario: fsmutate
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 mkdirat = 0 | mkdir the scratch dir
 mkdirat = -EEXIST | mkdir an existing dir is EEXIST
 mkdirat = -ENOENT | mkdir with a missing parent is ENOENT

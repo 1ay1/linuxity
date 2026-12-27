@@ -25,7 +25,7 @@ run() {
             $w/hard1 $w/hard2 $w/rmme/gone $w/fifo $w/nope $w/file/x $w/./file $w/../fpw/file \
             /usr//bin/bash /usr/bin/ "" \
             /var/lib/pacman/local /var/lib/pacman/local/nonexistent \
-            --cd $w file link dirlink/sub dir/sub nope ./file ../fpw/file \
+            --cd $w file link dirlink/sub dir/sub nope ./file ././file ./dir/./sub ./nope .//file ./ ./. ./.. ./dir/ ./link ../fpw/file \
             --cd / usr/bin/bash etc
     ' 2>&1
 }

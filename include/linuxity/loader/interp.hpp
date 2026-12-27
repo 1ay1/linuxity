@@ -132,6 +132,15 @@ enum class ForeignArch : std::uint8_t {
                                                        : ForeignArch::foreign;
 }
 
+[[nodiscard]] inline bool is_elf(const std::string& host_path) {
+    std::FILE* f = std::fopen(host_path.c_str(), "rb");
+    if (!f) return false;
+    unsigned char m[4];
+    const bool got = std::fread(m, 1, sizeof m, f) == sizeof m;
+    std::fclose(f);
+    return got && m[0] == kMag0 && m[1] == kMag1 && m[2] == kMag2 && m[3] == kMag3;
+}
+
 // The verdict of inspecting a program's first file-header block ONCE — exactly
 // termux-exec's inspectFileHeader(), modernized. A single 256-byte read tells
 // us everything the exec path needs to decide how to launch the file:

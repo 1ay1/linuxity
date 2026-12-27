@@ -25,6 +25,10 @@ struct HeadlessLog {
     int attention{0}, activations{0}, bells{0};
     std::uint32_t cursor_shape{0};         // 0: a client bitmap (or none yet)
     std::optional<Rect> text_input;        // the host's IME is on, here
+    bool touch{false}, hidden{false};      // has a touch screen; its windows are out of sight
+    WindowSink* window{nullptr};           // the newest window's, to touch it
+    int dialogs{0};                        // windows opened as another's dialog
+    std::string title, app_id;             // what a window was last told it is called, and whose it is
 };
 
 // dump_dir: write <dir>/<n>-<title>.ppm per present ("" = don't).

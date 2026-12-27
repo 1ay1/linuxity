@@ -192,6 +192,8 @@ from; the guest does **not** see them as special):
 | `LINUXITY_PROFILE=1` | At exit, print how many calls were trapped and how many the guest answered itself, with the time spent per syscall number (see [§14](#14-performance)). |
 | `LINUXITY_NO_DSO_PATCH=1` | Don't use rewritten copies of the loader and libraries (see [§14](#14-performance)); syscall sites are then patched one by one as they get hot, as on hosts other than x86-64. |
 | `LINUXITY_DSO_CACHE=<dir>` | Where the rewritten copies are kept. Default: `$XDG_CACHE_HOME/linuxity/dso`, else `~/.cache/linuxity/dso`. Safe to delete at any time; copies not used for a month are dropped. |
+| `LINUXITY_NO_COLOCATE=1` | Leave every guest task wherever the scheduler puts it, instead of keeping the ones in a run of stops on the supervisor's CPU (see [§14](#14-performance)). |
+| `LINUXITY_URING=off` | Give the guest no io_uring (`ENOSYS`), so programs fall back to plain system calls: faster for one that submits a single operation at a time, since each submission stops in linuxity (see [§16](#16-limitations--scope)). `msg` makes linuxity carry results the way it does on hosts before Linux 6.11. |
 | `LINUXITY_DELEGATED=1` | **Internal.** Set automatically when linuxity re-execs itself through `systemd-run` for a delegated cgroup scope. You should not set this yourself. |
 
 The guest **inherits your environment** (so `PATH`, `TERM`, `HOME`, `LANG`
@@ -464,6 +466,19 @@ a call can go, from cheapest to dearest:
    renaming, `chmod`, `exec`, `fork`, `wait`, signals to guest pids, …) stops
    in the supervisor: two context switches, roughly 5-30 µs a call.
 
+A stop is two wake-ups, the supervisor's and then the task's again, and left
+to itself the scheduler puts each on an idle CPU of its own: an interrupt and
+a CPU just gone idle, both ways. So a task in a run of stops (a process that
+forks and its child, until they settle down to work) is **kept on the
+supervisor's CPU**, where a stop is a plain switch between two tasks; that
+alone took 40% off a fork+exec. A task is let go the moment it stops stopping
+(it is computing, or asleep), when it has to wait for that CPU (more work
+than one CPU has time for: nothing is kept there for a while then), and for
+good when it makes a thread or sets an affinity of its own. The guest doesn't
+see any of it: `sched_getaffinity`, `nproc` and `/proc/<pid>/status` report
+the CPUs it had. Linux desktops and servers only (Android places tasks by
+core size itself); `LINUXITY_NO_COLOCATE=1` turns it off.
+
 How a call gets to the handler in (2):
 
 - On **x86-64**, the dynamic loader and every library it maps are **rewritten
@@ -493,8 +508,18 @@ force it with `LINUXITY_TEST_NO_SECCOMP=1` for debugging.
 **Rule of thumb:** CPU-bound work, I/O on open files, and networking run at
 bare-metal speed. Reading a tree (`ls -lR`, `grep -r`, `tar c`, an interpreter
 importing modules) costs 1.1-1.8x, `find` over thousands of directories up to
-3.5x. What stays expensive is what has to trap: starting processes (2-2.5x for
-a bare fork+exec+wait) and creating or deleting many small files (4-5x).
+3x. What stays expensive is what has to trap: starting processes (1.4x for the
+first, 1.7-1.9x for a bare fork+exec+wait after it, a third of a millisecond
+against a fifth) and creating or deleting many small files (2x). A compile
+(`gcc -c`, or twelve at once under `make -j12`) is 1.1x in CPU time.
+
+Two things about the host decide a good part of a process start, and linuxity
+takes both out of the picture where it can: with transparent huge pages set
+to `always`, the handler's own pages are marked as not for them (the kernel
+otherwise cleared two megabytes at every exec for the few pages a process
+touches there); and whether the host lets an unprivileged process make a
+network namespace, which takes making one to find out, is remembered for ten
+minutes in `~/.cache/linuxity/host-netns`.
 
 ---
 
@@ -607,20 +632,74 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
 - **`chattr +i` and `+a`** are kept and enforced by linuxity, on the filesystems
   that have such flags, for guest processes only. While any file has one, the
   guest's file calls take the slower path.
+- **POSIX ACLs** (`setfacl`, `getfacl`, `cp -a`, `tar --acls`) are kept beside
+  the file and read back, with ids as the caller's user namespace names them;
+  the file's group bits are the ACL's mask and `chmod` writes into it, as on
+  Linux. They are not consulted when a file is opened, and what is made in a
+  directory doesn't take the directory's default ACL. On macOS an ACL is
+  accepted and forgotten.
+- **`reboot(2)`** is refused (`EPERM`) for a restart, a halt or a power-off:
+  `linuxity stop` ends an environment. Anything else it is asked is `EINVAL`,
+  as for the root of a pid namespace.
 - Some `/proc` counters are static snapshots rather than live-advancing.
 - **Sysctls** under `/proc/sys` show the host's limits and linuxity's own
   facts, and are read-only but for the few that are the guest's to set
-  (`kernel/hostname`, `kernel/domainname`, `vm/drop_caches`, and the
-  `user/max_*_namespaces` limits, of which `max_user_namespaces` is
-  enforced): the guest's root is refused the rest (`EACCES`, by `access` as
-  by `open`), as root in a user namespace is. `kernel/ns_last_pid` reads the
-  last pid given out and can't be set: guest pids are never reused.
-- **`io_uring`** is not offered (`ENOSYS`): its operations take paths the
-  kernel reads from a shared ring, where linuxity can't translate them.
-  Programs fall back to plain system calls.
-- **POSIX message queues** are the host's, with the host user's limits: the
-  guest's root can't make one larger than `/proc/sys/fs/mqueue/msg_max` and
-  `msgsize_max` allow, nor set those. In the guest's first IPC namespace
+  (`kernel/hostname`, `kernel/domainname`, `vm/drop_caches`, `kernel/msgmni`
+  and the `user/max_*_namespaces` limits; `msgmni` and `max_user_namespaces`
+  are enforced): the guest's root is refused the rest (`EACCES`, by `access`
+  as by `open`), as root in a user namespace is. A write is taken as it
+  comes: one the kernel would refuse as malformed (`EINVAL`) is not.
+  `kernel/ns_last_pid` reads the last pid given out and can't be set (guest
+  pids are never reused), and there is no `msg_next_id`, `sem_next_id` or
+  `shm_next_id`: in the first IPC namespace the objects, and so their ids,
+  are the host kernel's.
+- **`io_uring`** rings are the host kernel's own, and run at its speed:
+  reads, writes, accepts, polls, timeouts and waits for completions never
+  stop in linuxity. What a ring is asked to do that names something of the
+  guest's (open, statx, rename, unlink, mkdir, link, symlink, the xattr
+  calls by path, a bind or a send to a unix socket's path, a socket of a
+  family linuxity has a say in) is made as the guest's own system call when
+  it is submitted, in the order it was queued, and completes with that
+  call's result; a connect to a unix socket's path is the kernel's, to the
+  path as the host has it. Where it differs from a kernel:
+  - such an entry is done while it is submitted, not in the background (a
+    send to a full unix datagram socket holds up its `io_uring_enter`).
+    Linked behind another entry, it is cancelled if that one fails in a
+    way that cuts a chain on the host's kernel (linuxity finds out which
+    failures do, once: a failed open does, a failed mkdir doesn't on Linux 6
+    and 7), and it waits for a file operation still running (a write, an
+    fsync). Behind an entry that waits on someone else (an accept, a read
+    of a pipe or socket, a timeout) it doesn't wait: it is made at once,
+    and isn't cancelled if that entry fails later. A close is the
+    kernel's, so a close at the end of any chain does wait;
+  - a ring made with `IORING_SETUP_SQPOLL` has no kernel thread: it says
+    its thread sleeps (`IORING_SQ_NEED_WAKEUP`, always), and the wake-up its
+    owner then makes is what submits. liburing and anything else that
+    follows the protocol work unchanged; `sq_thread_idle` means nothing;
+  - `IORING_OP_WAITID`, BPF filters on a ring (`IORING_REGISTER_BPF_FILTER`)
+    and restrictions on a whole task are refused the way a kernel without
+    them does (the probe leaves waitid out); a file opened into any free
+    slot gets the lowest one;
+  - the kernel's own worker threads don't show in `/proc/<pid>/task`; while
+    a guest's fanotify group is open, reads and writes of files through a
+    ring are made as calls too, so that the group hears of them.
+  It takes Linux 6.11 on the host to give every result exactly; from 5.18 a
+  failed entry of ours doesn't cancel what is linked behind it and rings
+  can't be registered by index; before that, and on Android, io_uring is
+  `ENOSYS` and programs fall back to plain system calls. `LINUXITY_URING=off`
+  says `ENOSYS` anywhere. liburing's own test suite gives the same results
+  as on the kernel in 262 of its 273 programs, and none of the others is a
+  wrong answer: four pass here where the unprivileged kernel run can't,
+  three test the refused features, two fail on the kernel too, one times
+  the polling thread's sleep and one looks for the kernel's worker threads
+  in `/proc` (see `tests/run_uring_guest.c` for linuxity's own).
+- **POSIX message queues** are the host's, with the host user's limits on
+  how many bytes of them there may be in all (`RLIMIT_MSGQUEUE`). A queue
+  larger than `/proc/sys/fs/mqueue/msg_max` and `msgsize_max` allow, which
+  only the guest's root may make, is made in an IPC namespace of linuxity's
+  own where the host allows user namespaces (up to the kernel's 65536
+  messages of 16 MiB), and is not among the names `/dev/mqueue` lists;
+  elsewhere it is `EINVAL`. The limits themselves can't be set. In the guest's first IPC namespace
   their names are the host's own, shared with it, and `/dev/mqueue` shows
   them. A namespace made later (`unshare -i`) has names of its own, and
   `mount -t mqueue` there shows those; they go when linuxity ends, not when
@@ -649,6 +728,70 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
   trapped call (the owner and mode are the guest's to check), so a program
   that lives on them (`fakeroot`'s default transport) runs slower than its
   other calls would suggest.
+- **`fs.protected_symlinks` and `protected_hardlinks`** read as the host has
+  them and, when on, hold between the guest's users by the guest's owners
+  and modes: a link another user left in a sticky directory anyone may write
+  is not followed (`EACCES`, for root too), and nobody links to a file that
+  isn't theirs and that they couldn't read and write anyway (`EPERM`). The
+  sticky directories linuxity looks at are `/tmp`, `/var/tmp`, `/dev/shm`,
+  `/run/lock`, `/var/lock`, `/var/crash` and every one the guest made so
+  itself (`chmod`, `mkdir`, a new tmpfs). Not seen: one that came with the
+  image under another name, and a link elsewhere whose target leads through
+  such a directory.
+- `/proc/config.gz` is the host kernel's, where the host shows one; there are
+  no kernel modules to load.
+- A System V object a guest made in the first IPC namespace is the host's
+  until it is removed: linuxity removes what is left when it ends, but not
+  if it is killed outright (`ipcs` on the host shows them, `ipcrm` clears
+  them).
+
+### How this is measured
+
+linuxity is not Linux, and is not 100% of it: it is checked against two
+real ones with the Linux Test Project's tests (release 20250930, x86-64,
+host kernel 7.3).
+
+- **Root of a machine** (a privileged container). Of the 1441 tests of the
+  `syscalls` lists that can be run without changing the host, the reference
+  passes 1079, and linuxity gives the same result on all of them but
+  `nice05` (a negative nice value, which takes privilege on the host). Half
+  a dozen that measure time (`fcntl14`, `msgstress01`, `sendmsg03`,
+  `clock_gettime04`, `futex_cmp_requeue01`) need a quiet host to do so.
+  The same holds for 188 of 188 in the pty, filesystem, container,
+  capability, direct I/O and watch-queue lists.
+- **Root of a user namespace** (what an unprivileged user can be on Linux
+  itself, and the least the guest's root is). Over 1481 tests of the
+  `syscalls` lists linuxity gave the same result on 1366, a better one on
+  95 (mounts, device nodes, ownership, namespaces, keys) and a worse one on
+  13, apart from the timing ones above. Eight of the 13 are fixed since and
+  were checked one by one rather than by another full run (six module tests,
+  `prot_hsymlinks`,
+  and `msgget03`, which has to run by itself: it fills the host's message
+  queue table). The five that remain want to write a sysctl that
+  the namespace's root may and linuxity has no way to honour
+  (`msg_next_id`, `shm_next_id`, `ns_last_pid`). Over the other 197 it is
+  never worse.
+
+What neither of them can show is what only a machine's own root has, and
+the guest's root is refused like a container's: setting the clock,
+loading modules, swap, raw I/O ports, poisoning memory, process
+accounting, and filesystems on block devices (some 150 tests of the lists
+above need a loop device to mount).
+
+The lists beyond those: over 386 tests of the kernel misc, commands, CVE,
+bind-mount, container and capability lists linuxity gives the user
+namespace's result on 350, a better one on 29 and a worse one on seven. Five
+of the seven are races against the clock that a traced process loses (three
+fuzzy-sync CVE reproducers, a perf counter test, and `aslr01`, which starts
+thousands of processes), one writes a malformed value to a sysctl and wants
+it refused, and one is two tests run side by side using the same message
+queue key. Mount propagation is checked against the kernel step by step:
+all 94 of LTP's `fs_bind` scripts leave the same mounts, peer groups and
+masters after every command as they do for the root of a user namespace
+(`tests/mount_prop.sh` keeps five of them in the test suite). The image-based
+`ima` tests and `read02` differ only because the guest's `/tmp` is a tmpfs.
+The memory, scheduler, cgroup, network and asynchronous I/O lists have been
+run in the guest but not yet compared with a reference.
 
 None of these affect the common case: running a distro shell, building
 software, and using the package manager.

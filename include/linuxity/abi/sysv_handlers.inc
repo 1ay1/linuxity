@@ -58,6 +58,13 @@
             if (!ipc_allowed(o->perm, ipc_want(flg))) return eno(Errno::eacces);
             return val(id);
         }
+        // (a limit the guest's root set for itself: the host's own is the host's)
+        if (k == IpcKind::msg) {
+            apply_map_writes();   // a write to the file a moment ago
+            if (const std::string* lim = k_.procs().sysctl("/proc/sys/kernel/msgmni");
+                lim && k_.procs().ipc().host_objects(k) >= std::strtoull(lim->c_str(), nullptr, 10))
+                return eno(Errno::enospc);
+        }
         const long id = get(key, (flg & ~0777u) | 0600u, true);
         if (id < 0) return eno(wire::errno_from_host(errno));
         kernel::SysvIpc::HostObject o;

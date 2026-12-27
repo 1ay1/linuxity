@@ -239,6 +239,11 @@ public:
         host_[{k, id}] = o;
     }
     void forget_host_object(Kind k, std::int32_t id) { host_.erase({k, id}); }
+    [[nodiscard]] std::size_t host_objects(Kind k) const {
+        std::size_t n = 0;
+        for (const auto& [key, o] : host_) n += key.first == k;
+        return n;
+    }
 
 private:
     ShmSeg* seg(const ShmAttach& a) {

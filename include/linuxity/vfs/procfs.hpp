@@ -14,8 +14,12 @@
 // process monitor walks.
 #pragma once
 
+#include "linuxity/host/affinity.hpp"
 #include "linuxity/host/dirent_type.hpp"
 #include "linuxity/host/entropy.hpp"
+#if defined(__linux__)
+#include "linuxity/host/exec_stub.hpp"
+#endif
 #include "linuxity/host/stdio.hpp"
 #include "linuxity/host/sysv_table.hpp"
 #include "linuxity/host/win_posix.hpp"
@@ -110,11 +114,17 @@ inline std::string fixed_auxv(int h) {
     };
     if (get(7 /*AT_BASE*/) != 0) return raw;   // a direct exec: already right
     // the program's file and lowest mapping (ld.so has mapped it by now)
-    char exe[4096];
-    const ::ssize_t n = ::readlink(("/proc/" + std::to_string(h) + "/exe").c_str(), exe, sizeof exe - 1);
-    if (n <= 0) return raw;
-    exe[n] = '\0';
-    const std::string ldso = exe;   // the kernel ran the loader
+#if defined(__linux__)
+    std::string ldso = host::started_from(h);   // the kernel ran the loader
+    // the exec stub's own auxv: a static program it started has no loader
+    const std::string& stub = host::exec_stub();
+    if (const auto base = std::string_view{ldso}.substr(ldso.rfind('/') + 1);
+        !stub.empty() && !base.starts_with("ld-") && !base.starts_with("ld.so") && !base.starts_with("ld64.so"))
+        ldso = stub;
+#else
+    const std::string ldso, stub;
+#endif
+    if (ldso.empty()) return raw;
     std::string prog;
     std::uint64_t prog_lo = 0, ld_lo = 0;
     if (std::FILE* m = host::fopen_cloexec(("/proc/" + std::to_string(h) + "/maps").c_str(), "r")) {
@@ -125,7 +135,7 @@ inline std::string fixed_auxv(int h) {
             if (std::sscanf(line, "%lx-%lx %7s %lx %*s %*s %4095[^\n]", &lo, &hi, perms, &off, path) < 4) continue;
             std::string p = path;
             while (!p.empty() && p.front() == ' ') p.erase(0, 1);
-            if (p.empty() || p[0] != '/' || off != 0) continue;
+            if (p.empty() || p[0] != '/' || off != 0 || (p == stub && !stub.empty())) continue;
             if (p == ldso) { if (!ld_lo) ld_lo = lo; continue; }
             if (prog.empty() && !p.ends_with(".so") && p.find(".so.") == std::string::npos) {
                 prog = p;
@@ -701,7 +711,16 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if ((mach.host_hw || d[0] == 'p') &&
                     ::access((std::string{"/proc/"} + d).c_str(), F_OK) == 0)
                     e.push_back({d, true});
+            if (::access("/proc/config.gz", R_OK) == 0) e.push_back({"config.gz", false});
             return ok(dir_file(std::move(e)));
+        }
+        // The configuration of the kernel that runs the guest's code, where
+        // that kernel shows it: what a program asking "is CONFIG_X on" means.
+        if (abs == "/proc/config.gz") {
+            if (::access("/proc/config.gz", R_OK) != 0) return err<kernel::VirtualFile>(Errno::enoent);
+            kernel::VirtualFile vf;
+            vf.redirect_host = "/proc/config.gz";
+            return ok(std::move(vf));
         }
         // PSI: the host's own files. A file the host lists but hides (Android
         // shows io and refuses cpu and memory) still redirects, so the open
@@ -1111,7 +1130,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             for (const auto& b : mach.binds) views.push_back(b);
             auto gm = mach.host_hw ? guest_mounts(views) : std::vector<GuestMount>{};
             const std::string who = mountinfo || p != "/proc/mounts" ? p.substr(6, p.find('/', 6) - 6) : std::string{};
-            const auto rows = procs.mount_rows(static_cast<std::int32_t>(std::atoi(who.c_str())));
+            // (the number is the reader's: its pid namespace may have its own)
+            auto of = static_cast<std::int32_t>(std::atoi(who.c_str()));
+            if (const auto pns = procs.reader_pid_ns(); pns && of > 0) of = procs.pid_from(pns, of);
+            const auto rows = procs.mount_rows(of);
             // the host's disk not shown, the guest's own mounts still are
             if (!rows.empty() && (gm.empty() || gm.front().guest != "/"))
                 gm.insert(gm.begin(), {"0:1", "/", "/", "rw,relatime", "ext4", "/dev/root"});
@@ -1237,6 +1259,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/kernel/panic", "0", true},
                 {"/proc/sys/kernel/pid_max", "4194304", true},
                 {"/proc/sys/kernel/sched_autogroup_enabled", "1", true},
+                {"/proc/sys/kernel/timer_migration", "1", true},
                 {"/proc/sys/fs/file-max", "9223372036854775807", true},
                 {"/proc/sys/fs/nr_open", "1048576", true},
                 {"/proc/sys/fs/pipe-max-size", "1048576", true},
@@ -1265,6 +1288,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 {"/proc/sys/user/max_net_namespaces", "63203", true},
                 {"/proc/sys/vm/overcommit_memory", "0", true},
                 {"/proc/sys/vm/max_map_count", "65530", true},
+                {"/proc/sys/vm/mmap_min_addr", "65536", true},
                 {"/proc/sys/vm/swappiness", "60", true},
                 {"/proc/sys/vm/overcommit_ratio", "50", true},
                 {"/proc/sys/vm/dirty_ratio", "20", true},
@@ -1386,8 +1410,36 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     {"personality",false},{"timerslack_ns",false},{"coredump_filter",false},
                     {"loginuid",false},{"sessionid",false},{"syscall",false},{"stack",false},
                     {"uid_map",false},{"gid_map",false},{"setgroups",false},{"timens_offsets",false},
-                    {"mem",false},{"auxv",false},
+                    {"mem",false},{"auxv",false},{"attr",true},
                 }));
+            // attr/: the task's security labels, which are the host kernel's
+            // to keep (its LSM reads and checks them): the host task's own
+            // files, so a write is judged as the kernel judges it.
+#if defined(__linux__)
+            if (tail == "attr" || tail.starts_with("attr/")) {
+                const int host = procs.host_of(self_tid);
+                if (host <= 0) return err<kernel::VirtualFile>(Errno::enoent);
+                const std::string hd = "/proc/" + std::to_string(host) + "/attr";
+                if (tail == "attr") {
+                    std::vector<kernel::VirtualDirent> e;
+                    if (::DIR* d = ::opendir(hd.c_str())) {
+                        while (const ::dirent* de = ::readdir(d))
+                            if (de->d_name[0] != '.' && de->d_type == DT_REG) e.push_back({de->d_name, false});
+                        ::closedir(d);
+                    }
+                    return ok(dir_file(std::move(e)));
+                }
+                const std::string_view leaf = tail.substr(5);
+                if (leaf.empty() || leaf.find('/') != std::string_view::npos || leaf.starts_with("."))
+                    return err<kernel::VirtualFile>(Errno::enoent);
+                std::string hp = hd + "/" + std::string{leaf};
+                struct ::stat st{};
+                if (::stat(hp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return err<kernel::VirtualFile>(Errno::enoent);
+                kernel::VirtualFile vf;
+                vf.redirect_host = std::move(hp);
+                return ok(std::move(vf));
+            }
+#endif
             // the process's network namespace
             if (tail == "net" || tail.starts_with("net/"))
                 if (auto r = net_view(tail.size() > 4 ? std::string_view{tail}.substr(4) : std::string_view{},
@@ -1731,10 +1783,28 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 s += caps;
                 s += std::string{"NoNewPrivs:\t"} + (I.no_new_privs ? "1" : "0") + "\n";
                 s += "Seccomp:\t0\nSeccomp_filters:\t0\n";
+                // (a task linuxity keeps on its own CPU for a while has the
+                // mask it had before: host/affinity.hpp)
+                std::string wide;
+                if (const auto twin = host::affinity_twin(static_cast<int>(host)); twin > 0)
+                    if (std::FILE* f = host::fopen_cloexec(("/proc/" + std::to_string(twin) + "/status").c_str(), "r")) {
+                        char buf[4096];
+                        while (std::size_t n = std::fread(buf, 1, sizeof buf, f)) wide.append(buf, n);
+                        std::fclose(f);
+                    }
+                const auto wide_line = [&](std::string_view key) {
+                    const std::string head = "\n" + std::string{key} + ":";
+                    const std::size_t at = wide.find(head);
+                    if (at == std::string::npos) return std::string{};
+                    const std::size_t from = at + head.size();
+                    return wide.substr(from, std::min(wide.find('\n', from), wide.size()) - from);
+                };
                 for (const char* k : {"Cpus_allowed", "Cpus_allowed_list", "Mems_allowed",
                                       "Mems_allowed_list", "voluntary_ctxt_switches",
                                       "nonvoluntary_ctxt_switches"}) {
                     std::string v = host_status(k);
+                    if (!wide.empty() && std::string_view{k}.starts_with("Cpus_"))
+                        if (std::string w = wide_line(k); !w.empty()) v = std::move(w);
                     if (!v.empty()) s += std::string{k} + ":" + v + "\n";
                 }
                 return ok(text_file(std::move(s)));

@@ -39,6 +39,18 @@ const Message WpFractionalScaleV1_requests[] = {
 const Message WpFractionalScaleV1_events[] = {
     {"preferred_scale", "u", 1, false, {}},
 };
+const Interface* const ZwpIdleInhibitManagerV1_requests_1_types[] = { &ZwpIdleInhibitorV1::iface, &WlSurface::iface };
+const Message ZwpIdleInhibitManagerV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"create_inhibitor", "no", 1, false, ZwpIdleInhibitManagerV1_requests_1_types},
+};
+const Message ZwpIdleInhibitorV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+};
+const Message LinuxityX11V1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"describe", "ussii", 1, false, {}},
+};
 const Interface* const ZwpPointerConstraintsV1_requests_1_types[] = { &ZwpLockedPointerV1::iface, &WlSurface::iface, &WlPointer::iface, &WlRegion::iface, nullptr };
 const Interface* const ZwpPointerConstraintsV1_requests_2_types[] = { &ZwpConfinedPointerV1::iface, &WlSurface::iface, &WlPointer::iface, &WlRegion::iface, nullptr };
 const Message ZwpPointerConstraintsV1_requests[] = {
@@ -143,6 +155,20 @@ const Message ZwpRelativePointerV1_requests[] = {
 };
 const Message ZwpRelativePointerV1_events[] = {
     {"relative_motion", "uuffff", 1, false, {}},
+};
+const Interface* const OrgKdeKwinServerDecorationManager_requests_0_types[] = { &OrgKdeKwinServerDecoration::iface, &WlSurface::iface };
+const Message OrgKdeKwinServerDecorationManager_requests[] = {
+    {"create", "no", 1, false, OrgKdeKwinServerDecorationManager_requests_0_types},
+};
+const Message OrgKdeKwinServerDecorationManager_events[] = {
+    {"default_mode", "u", 1, false, {}},
+};
+const Message OrgKdeKwinServerDecoration_requests[] = {
+    {"release", "", 1, true, {}},
+    {"request_mode", "u", 1, false, {}},
+};
+const Message OrgKdeKwinServerDecoration_events[] = {
+    {"mode", "u", 1, false, {}},
 };
 const Interface* const WpSinglePixelBufferManagerV1_requests_1_types[] = { &WlBuffer::iface, nullptr, nullptr, nullptr, nullptr };
 const Message WpSinglePixelBufferManagerV1_requests[] = {
@@ -666,6 +692,9 @@ const Interface WpCursorShapeManagerV1::iface{"wp_cursor_shape_manager_v1", 2, W
 const Interface WpCursorShapeDeviceV1::iface{"wp_cursor_shape_device_v1", 2, WpCursorShapeDeviceV1_requests, {}};
 const Interface WpFractionalScaleManagerV1::iface{"wp_fractional_scale_manager_v1", 1, WpFractionalScaleManagerV1_requests, {}};
 const Interface WpFractionalScaleV1::iface{"wp_fractional_scale_v1", 1, WpFractionalScaleV1_requests, WpFractionalScaleV1_events};
+const Interface ZwpIdleInhibitManagerV1::iface{"zwp_idle_inhibit_manager_v1", 1, ZwpIdleInhibitManagerV1_requests, {}};
+const Interface ZwpIdleInhibitorV1::iface{"zwp_idle_inhibitor_v1", 1, ZwpIdleInhibitorV1_requests, {}};
+const Interface LinuxityX11V1::iface{"linuxity_x11_v1", 1, LinuxityX11V1_requests, {}};
 const Interface ZwpPointerConstraintsV1::iface{"zwp_pointer_constraints_v1", 1, ZwpPointerConstraintsV1_requests, {}};
 const Interface ZwpLockedPointerV1::iface{"zwp_locked_pointer_v1", 1, ZwpLockedPointerV1_requests, ZwpLockedPointerV1_events};
 const Interface ZwpConfinedPointerV1::iface{"zwp_confined_pointer_v1", 1, ZwpConfinedPointerV1_requests, ZwpConfinedPointerV1_events};
@@ -679,6 +708,8 @@ const Interface ZwpPrimarySelectionOfferV1::iface{"zwp_primary_selection_offer_v
 const Interface ZwpPrimarySelectionSourceV1::iface{"zwp_primary_selection_source_v1", 1, ZwpPrimarySelectionSourceV1_requests, ZwpPrimarySelectionSourceV1_events};
 const Interface ZwpRelativePointerManagerV1::iface{"zwp_relative_pointer_manager_v1", 1, ZwpRelativePointerManagerV1_requests, {}};
 const Interface ZwpRelativePointerV1::iface{"zwp_relative_pointer_v1", 1, ZwpRelativePointerV1_requests, ZwpRelativePointerV1_events};
+const Interface OrgKdeKwinServerDecorationManager::iface{"org_kde_kwin_server_decoration_manager", 1, OrgKdeKwinServerDecorationManager_requests, OrgKdeKwinServerDecorationManager_events};
+const Interface OrgKdeKwinServerDecoration::iface{"org_kde_kwin_server_decoration", 1, OrgKdeKwinServerDecoration_requests, OrgKdeKwinServerDecoration_events};
 const Interface WpSinglePixelBufferManagerV1::iface{"wp_single_pixel_buffer_manager_v1", 1, WpSinglePixelBufferManagerV1_requests, {}};
 const Interface ZwpTabletManagerV2::iface{"zwp_tablet_manager_v2", 1, ZwpTabletManagerV2_requests, {}};
 const Interface ZwpTabletSeatV2::iface{"zwp_tablet_seat_v2", 1, ZwpTabletSeatV2_requests, ZwpTabletSeatV2_events};

@@ -60,6 +60,19 @@ static const char* kSrc =
     "  if (linkat(AT_FDCWD, pp, AT_FDCWD, \"/w/t\", AT_SYMLINK_FOLLOW)) return 28;\n"
     "  close(f);\n"
     "  rd(\"/w/t\", b); if (strcmp(b, \"tmp\")) return 29;\n"
+    "  f = open(\"/w\", O_TMPFILE|O_WRONLY, 0600);     /* one it can't read */\n"
+    "  if (f < 0 || write(f, \"hw\", 2) != 2 || fchmod(f, 0444)) return 31;\n"
+    "  snprintf(pp, sizeof pp, \"/proc/self/fd/%d\", f);\n"
+    "  if (linkat(AT_FDCWD, pp, AT_FDCWD, \"/w/h\", AT_SYMLINK_FOLLOW)) return 32;\n"
+    "  close(f);\n"
+    "  rd(\"/w/h\", b); if (strcmp(b, \"hw\")) return 33;\n"
+    "  f = open(\"/w\", O_TMPFILE|O_WRONLY, 0640);     /* through an O_PATH fd (systemd-hwdb) */\n"
+    "  if (f < 0 || write(f, \"db\", 2) != 2) return 34;\n"
+    "  snprintf(pp, sizeof pp, \"/proc/self/fd/%d\", f);\n"
+    "  int o = open(pp, O_PATH);\n"
+    "  if (o < 0 || linkat(o, \"\", AT_FDCWD, \"/w/o\", AT_EMPTY_PATH)) return 35;\n"
+    "  close(o); close(f);\n"
+    "  rd(\"/w/o\", b); if (strcmp(b, \"db\")) return 36;\n"
     "  f = open(\"/w/keep\", O_WRONLY|O_CREAT|O_TRUNC, 0644); write(f, \"K\", 1); close(f);\n"
     "  if (link(\"/w/keep\", \"/w/keep2\")) return 30;  /* checked after restart */\n"
     "  return 42;\n"
@@ -88,7 +101,7 @@ int main() {
     if (!r1) { lxtest::remove_tree(tree); std::puts("run_link_emulation: skipped (ptrace unavailable)"); return 0; }
     if (*r1 != 42) {
         lxtest::remove_tree(tree);
-        std::printf("run_link_emulation: FAIL guest exit=%d (10-30 name the step, see the "
+        std::printf("run_link_emulation: FAIL guest exit=%d (10-36 name the step, see the "
                     "source; 14/19 = names stopped sharing data, 16 = data lost when the "
                     "original was unlinked, 20/21 = a failed rename clobbered a linked "
                     "file, 28/29 = /proc/self/fd link)\n", *r1);
@@ -97,7 +110,29 @@ int main() {
     // A second, separate run on the same overlay: the link must survive.
     if (!lxtest::compile_guest("run_link_emulation", tree, kAfter)) { lxtest::remove_tree(tree); return 0; }
     auto r2 = lxtest::run_guest(tree);
+    // A third, with the environment somewhere else: as it is now, and with
+    // the absolute names journals used to have.
+    auto moved = tree;
+    moved.upper = tree.upper + "_moved";
+    const std::string keep = " && printf 'K' > " + moved.upper + "/w/keep";
+    std::optional<int> r3, r4;
+    if (std::system(("rm -rf " + moved.upper + " && mv " + tree.upper + " " + moved.upper + keep).c_str()) == 0)
+        r3 = lxtest::run_guest(moved);
+    // (where the original is still there, a copy must leave it alone)
+    const std::string was = "/tmp/lx_link_emulation_was/upper";
+    if (std::system(("rm -rf /tmp/lx_link_emulation_was && mkdir -p " + was + "/w && printf 'K' > " + was + "/w/keep && : > " + was +
+                     "/w/keep2 && printf '+\\t" + was + "/w/keep2\\t" + was + "/w/keep\\n' > " + moved.upper +
+                     "/.linuxity-links" + keep).c_str()) == 0)
+        r4 = lxtest::run_guest(moved);
+    if (std::system(("[ \"$(cat " + was + "/w/keep)\" = K ]").c_str()) != 0) r4 = -2;
+    (void)!std::system("rm -rf /tmp/lx_link_emulation_was");
+    lxtest::remove_tree(moved);
     lxtest::remove_tree(tree);
+    if (r2 == 43 && (r3 != 43 || r4 != 43)) {
+        std::printf("run_link_emulation: FAIL after the environment moved, exit=%d (relative names) "
+                    "%d (absolute ones)\n", r3 ? *r3 : -1, r4 ? *r4 : -1);
+        return 1;
+    }
     if (!r2 || *r2 != 43) {
         std::printf("run_link_emulation: FAIL after a restart, exit=%d (50/51 = the link "
                     "table was not journaled, so the alias became an empty placeholder)\n",

@@ -22,6 +22,9 @@
 
 #include <cstddef>
 #include <cstdio>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <cstring>
 #include <string>
 
@@ -66,6 +69,17 @@ inline constexpr char kFopenCloexec = 'e';
     m[n] = kFopenCloexec;
     m[n + 1] = '\0';
     return std::fopen(path, m);
+}
+
+// Close `f` with its bytes on the disk, not just handed to the kernel: what is
+// then renamed over an older file must not come back empty after a power cut.
+[[nodiscard]] inline bool close_synced(std::FILE* f) {
+#if defined(_WIN32)
+    const bool ok = std::fflush(f) == 0;
+#else
+    const bool ok = std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+#endif
+    return std::fclose(f) == 0 && ok;
 }
 
 } // namespace lx::host

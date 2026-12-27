@@ -1,0 +1,4 @@
+XZ Embedded: the .xz decoder images are unpacked with (env/archive.hpp).
+From https://github.com/tukaani-project/xz-embedded at 52f2742 (2026-11-20),
+unchanged: linux/include/linux/xz.h, linux/lib/xz/*.{c,h} (the decoder),
+userspace/xz_config.h. 0BSD, see COPYING.

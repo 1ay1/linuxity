@@ -77,6 +77,23 @@ set_target_properties(linuxity_vibe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED
 target_compile_options(linuxity_vibe PRIVATE -w)
 target_link_libraries(linuxity_core INTERFACE linuxity_vibe)
 
+# ---- XZ Embedded: the .xz decoder for images (vendored, 0BSD) --------------
+# Most distributions publish their root filesystems as .tar.xz, and a phone
+# has no `xz` to hand them to: env/archive.hpp decodes them itself with this.
+if(NOT WIN32)
+    add_library(linuxity_xz STATIC
+        third_party/xz-embedded/xz_crc32.c third_party/xz-embedded/xz_crc64.c
+        third_party/xz-embedded/xz_sha256.c third_party/xz-embedded/xz_dec_stream.c
+        third_party/xz-embedded/xz_dec_lzma2.c third_party/xz-embedded/xz_dec_bcj.c)
+    target_include_directories(linuxity_xz PUBLIC ${CMAKE_SOURCE_DIR}/third_party/xz-embedded)
+    # every integrity check an .xz may carry, streams one after another (xz -T,
+    # pixz), and the filters distributions' own tools may have applied
+    target_compile_definitions(linuxity_xz PUBLIC XZ_DEC_CONCATENATED XZ_USE_CRC64 XZ_USE_SHA256
+        PRIVATE XZ_DEC_X86 XZ_DEC_ARM XZ_DEC_ARMTHUMB XZ_DEC_ARM64 XZ_DEC_RISCV XZ_DEC_POWERPC XZ_DEC_IA64 XZ_DEC_SPARC)
+    set_target_properties(linuxity_xz PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(linuxity_xz PRIVATE -w -O2)
+endif()
+
 # ---- Win32: the host calls the UCRT lacks (host/win_posix.hpp, entropy) ----
 # Declared in headers, implemented here, so <windows.h> -- and the `near`,
 # `far` and `interface` macros it defines -- never reaches a portable header.
@@ -107,7 +124,7 @@ set_source_files_properties(src/cli.cpp PROPERTIES
     COMPILE_DEFINITIONS LINUXITY_VERSION="${PROJECT_VERSION}")
 if(NOT WIN32)
     list(APPEND LX_MAIN_SOURCES src/cli.cpp)
-    list(APPEND LX_MAIN_LIBS z)          # env import/export (archive.hpp)
+    list(APPEND LX_MAIN_LIBS z linuxity_xz)   # env import/export (archive.hpp)
 endif()
 
 # ---- Host backends -------------------------------------------------------
@@ -145,6 +162,32 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
         ".incbin \"${LX_BRIDGE_BIN}\"\n.global lx_bridge_blob_end\nlx_bridge_blob_end:\n"
         ".section .note.GNU-stack,\"\",%progbits\n")
     set_source_files_properties(${CMAKE_BINARY_DIR}/bridge_blob.S PROPERTIES OBJECT_DEPENDS ${LX_BRIDGE_BIN})
+
+    # X11 programs where the display is Wayland: starts the environment's
+    # Xwayland when one connects, and is its window manager. Static and
+    # embedded, like the bridge.
+    add_executable(linuxity-x11 src/guest/linuxity-x11.c)
+    target_compile_options(linuxity-x11 PRIVATE -O2 -fno-sanitize=all)
+    target_link_options(linuxity-x11 PRIVATE -static -fno-sanitize=all)
+    set_target_properties(linuxity-x11 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    set(LX_X11_BIN ${CMAKE_BINARY_DIR}/linuxity-x11)
+    file(WRITE ${CMAKE_BINARY_DIR}/x11_blob.S
+        ".section .rodata\n.balign 16\n.global lx_x11_blob\nlx_x11_blob:\n"
+        ".incbin \"${LX_X11_BIN}\"\n.global lx_x11_blob_end\nlx_x11_blob_end:\n"
+        ".section .note.GNU-stack,\"\",%progbits\n")
+    set_source_files_properties(${CMAKE_BINARY_DIR}/x11_blob.S PROPERTIES OBJECT_DEPENDS ${LX_X11_BIN})
+
+    # What an Android app hands the kernel to exec in place of a guest program
+    # (host/exec_stub.hpp). Named as a library because an APK only installs
+    # those; a guest-side binary, so no sanitizer here either.
+    add_executable(linuxity_exec src/guest/linuxity-exec.c)
+    target_include_directories(linuxity_exec PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_options(linuxity_exec PRIVATE -O2 -fPIE -ffreestanding -fno-builtin -fno-stack-protector
+        -fno-asynchronous-unwind-tables -fvisibility=hidden -fno-sanitize=all -U_FORTIFY_SOURCE)
+    target_link_options(linuxity_exec PRIVATE -nostdlib -static-pie -fno-sanitize=all
+        -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-z,max-page-size=16384)
+    set_target_properties(linuxity_exec PROPERTIES
+        PREFIX lib SUFFIX .so RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/exec-stub)
 
     # the in-guest handler (src/inguest): freestanding, position
     # independent, linked flat with no relocations, embedded like the bridge.
@@ -190,7 +233,8 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     target_link_libraries(linuxity_engine PUBLIC linuxity_core)
 
     add_executable(linuxity ${LX_MAIN_SOURCES} src/run_linux.cpp
-                            ${CMAKE_BINARY_DIR}/bridge_blob.S ${CMAKE_BINARY_DIR}/inguest_blob.S)
+                            ${CMAKE_BINARY_DIR}/bridge_blob.S ${CMAKE_BINARY_DIR}/x11_blob.S
+                            ${CMAKE_BINARY_DIR}/inguest_blob.S)
     target_link_libraries(linuxity PRIVATE ${LX_MAIN_LIBS} linuxity_engine linuxity_host)
     # Every guest exec re-runs nothing of ours, but every linuxity run does:
     # resolving symbols against a shared libstdc++ was 0.7ms of a 0.9ms
@@ -198,7 +242,7 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT ANDROID)
         target_link_options(linuxity PRIVATE -static-libstdc++ -static-libgcc)
     endif()
-    add_dependencies(linuxity linuxity-bridge linuxity-inguest)
+    add_dependencies(linuxity linuxity-bridge linuxity-x11 linuxity-inguest)
 elseif(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
     # macOS: the Hypervisor.framework backend. hv_vm_create is entitlement-
     # gated, so sign ad-hoc with com.apple.security.hypervisor after linking.

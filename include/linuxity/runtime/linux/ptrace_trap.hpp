@@ -24,13 +24,18 @@
 #include "linuxity/conform/arch.hpp"
 #include "linuxity/runtime/linux/ptrace_regs.hpp"
 #include "linuxity/abi/wire/errno_map.hpp"
+#include "linuxity/abi/wire/io_uring.hpp"
 #include "linuxity/runtime/trap.hpp"
 #include "linuxity/runtime/linux/seccomp_filter.hpp"
 #include "linuxity/runtime/linux/inguest.hpp"
+#include "linuxity/runtime/linux/colocate.hpp"
 
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -39,6 +44,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <csignal>
+#include <dirent.h>
+#include <memory>
 #include <poll.h>
 #include <cerrno>
 
@@ -59,6 +66,8 @@
 #include <vector>
 #include <fcntl.h>
 #include <set>
+#include "linuxity/host/exec_stub.hpp"
+#include "linuxity/runtime/linux/exec_stub_abi.h"
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/host/stat_fields.hpp"
 #include "linuxity/host/stdio.hpp"
@@ -88,6 +97,42 @@ public:
     // Per-task state machine. Declared here (before the methods that take a
     // Task&) so the public entry/exit helpers can name it.
     enum class Action { none, set_ret };
+    // An entry of an io_uring ring being made as the system call it stands
+    // for, in place of the io_uring_enter that would have submitted it
+    // (uring.inc).
+    struct UringStep {
+        Regs entry{};            // the io_uring_enter, as the task made it
+        Regs as{};               // the call made instead
+        std::uint64_t ring{0};   // which ring, and which of its entries
+        std::uint32_t slot{0};
+        int ring_fd{-1};         // the ring as the task named it; -1: by a registered index
+        // what the call gives goes into a registered-file slot (file_index,
+        // as the entry has it): made by a second call, the descriptor then
+        // closed by a third
+        bool install{false};
+        std::uint32_t file_index{0};
+        std::uint8_t phase{0};
+        std::int64_t keep{0}, res{0};
+        std::optional<kernel::Creds> persona{};   // whose call it is, if not the task's own
+    };
+    // One io_uring_enter of the guest's being made in several steps (uring.inc).
+    struct UringRun {
+        bool on{false};
+        bool expect{false};      // the task was put back on the instruction: its next enter there goes on
+        bool sqpoll{false};
+        Regs entry{};            // as the guest made it
+        std::uint32_t total{0}, done{0};   // entries to submit; submitted by earlier steps
+        enum class Step : std::uint8_t { none, first, last, wait } step{Step::none};   // the enter now running
+        std::uint32_t n{0};      // ...and for how many
+        // the entry of ours next in line is linked behind one with this
+        // user_data, submitted by the enter now running (softly: its
+        // failing cancels ours); where the ring's completions stood before
+        // it; whether it can be waited for, is being, and failed
+        bool link_any{false}, link_soft{false}, link_waits{false}, wait{false}, cancel{false};
+        std::uint64_t link_ud{0}, link_ring{0};
+        std::uint32_t link_tail{0};
+        std::uint8_t link_op{0};
+    };
     struct Task {
         bool in_call{false};   // currently between an ENTRY and its EXIT stop
         Action action{Action::none};
@@ -103,6 +148,17 @@ public:
         // run once the guest's call is over, whichever way it was served,
         // with its result
         std::function<void(std::int64_t)> on_done{};
+        // io_uring entries on their way through a call of their own (the
+        // last one is the one being made; more only if a signal handler
+        // submits while another waits)
+        std::vector<UringStep> uring{};
+        UringRun uring_run{};
+        // descriptors closed by entries the io_uring_enter being given out submits
+        std::vector<int> uring_forget{};
+        // ...and its entries (of that ring, named that way) that connect to a path
+        std::vector<std::uint32_t> uring_paths{};
+        std::uint64_t uring_paths_ring{0};
+        int uring_paths_fd{-1};
         // the number of a call the filter lets by, while it stands in for
         // one it doesn't (see set_watching)
         std::optional<std::uint64_t> stand_in{};
@@ -111,9 +167,13 @@ public:
         // the call is being forwarded as the guest issued it (so the normal
         // exit translations apply even with an on_exit hook)
         bool forwarded{false};
-        // this call was refused by a host seccomp filter and is being
-        // answered by the dispatcher (see next())
-        bool refused{false};
+        std::uint64_t stand_pc{0};   // where it stands in
+        bool stand_banned{false};
+        bool step_refused{false};    // a SIGSYS already answered is still to come (answer_refused_step)
+        // The host's seccomp filter refuses this call (Android's app policy):
+        // it came to us under a number the filter allows. It can be answered,
+        // or done with calls that are allowed, but never run itself.
+        bool banned{false};
         // a sigtimedwait with a timeout: when that runs out, and whether the
         // call coming in is that wait going on (see rerun_if_ignored)
         std::chrono::steady_clock::time_point wait_end{};
@@ -122,12 +182,18 @@ public:
 
     [[nodiscard]] Status start(UAddr, UAddr) {
         short_slice(kTracerSliceNs, /*own=*/true);
+        // the in-guest handler's key: ig_setup, which runs next, needs it, and
+        // so does the filter every guest installs. An instance has launched
+        // nothing yet, and left to launch() it never had the handler at all.
+        if (inguest::wanted()) inguest::arm();
+        colo_.arm();
         // No program: an instance. Sessions arrive later through spawn().
         if (path_.empty()) { instance_ = true; return ok(); }
         const ::pid_t pid = launch(path_, argv_, envp_, pre_exec_, {});
         if (pid < 0) return err(Errno::eagain);
         root_pid_ = pid;
         tasks_[pid];                       // create, at-entry state
+        colo_.adopt(pid, born_narrow_);
         resume_run(pid, 0);
         ++live_;
         return ok();
@@ -145,6 +211,7 @@ public:
         const ::pid_t pid = launch(path, argv, envp, pre, setup);
         if (pid < 0) return {-1, 0};
         tasks_[pid];
+        colo_.adopt(pid, born_narrow_);
         ++live_;
         bootstrapping_.insert(pid);
         tgid_cache_[pid] = pid;
@@ -186,19 +253,24 @@ public:
                    const std::vector<std::string>& envp,
                    const std::function<void()>& pre,
                    const std::function<void()>& setup) {
-        // the in-guest handler's key must be in the filter the child installs
-        if (inguest::wanted()) inguest::arm();
         // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
         std::string exec_path = path;
-#if defined(__x86_64__)
         if (const std::string* copy = ig_copy_of(path, /*for_current=*/false)) exec_path = *copy;
-#endif
+        // (looked up here: the child's own calls are trapped by then)
+        const bool stub = host::needs_exec_stub(exec_path);
+        (void)host::host_can_netns();   // for its filter; it forks to find out
         // A tiny pipe lets the child report whether the seccomp trap filter
         // installed, so the parent knows to drive tasks with PTRACE_CONT (only
         // filtered syscalls stop) versus PTRACE_SYSCALL (every syscall stops).
         int seccomp_pipe[2] = {-1, -1};
         (void)::pipe2(seccomp_pipe, O_CLOEXEC);
-        ::pid_t pid = ::fork();
+        // (the netns probe above forks too, and that child is none of the guest's)
+        born_narrow_ = colo_.narrow();
+        ::pid_t pid;
+        {
+            const host::KeepChildNarrow keep;
+            pid = ::fork();
+        }
         if (pid < 0) {
             if (seccomp_pipe[0] >= 0) { ::close(seccomp_pipe[0]); ::close(seccomp_pipe[1]); }
             return -1;
@@ -287,12 +359,18 @@ public:
                 ::syscall(SYS_tkill, pre_tid, SIGSTOP);
             }
             std::vector<char*> cargv;
+            if (stub) {
+                cargv.push_back(const_cast<char*>(exec_path.c_str()));
+                cargv.push_back(const_cast<char*>(LX_EXEC_STUB_MARK));
+            }
             for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
             cargv.push_back(nullptr);
             std::vector<char*> cenvp;
             for (const auto& e : envp) cenvp.push_back(const_cast<char*>(e.c_str()));
             cenvp.push_back(nullptr);
-            ::execve(exec_path.c_str(), cargv.data(), cenvp.data());
+            const char* const image = stub ? host::exec_stub().c_str() : exec_path.c_str();
+            ::execve(image, cargv.data(), cenvp.data());
+            ::dprintf(2, "linuxity: cannot start %s: %s\n", image, std::strerror(errno));
             ::_exit(127);
         }
         int st = 0;
@@ -325,6 +403,7 @@ public:
         if (seccomp_) opts |= PTRACE_O_TRACESECCOMP;
         base_opts_ = opts;
         ::ptrace(PTRACE_SETOPTIONS, pid, 0, opts);
+        if (stub) stubbed_[pid] = {exec_path, false};
         return pid;
     }
 
@@ -344,6 +423,7 @@ public:
                 if (!Regs::fetch(w, rr)) continue;
                 Task& t = tasks_[w];
                 cur_ = w;
+                if (uring_any_) uring_at_entry(w, rr, t);
                 t.regs = rr;
                 t.guest_regs = rr;
                 t.in_call = true;
@@ -429,6 +509,7 @@ public:
                 if (WIFSIGNALED(st)) trace_killed(w, WTERMSIG(st));
                 if (w == root_pid_) exit_code_ = code;
                 if (!strict_tgids_.empty()) strict_tgids_.erase(w);
+                colo_.at_exit(w);
                 gt_on_exit(w, st);
                 // a creator killed in its clone never announces the child
                 if (!newborn_.empty()) free_orphans(w);
@@ -466,13 +547,17 @@ public:
                 // taking it off the count anyway ran the count down to nothing
                 // with the guest still running -- which ended the session.
                 const bool counted = tasks_.erase(w) != 0;
+                lean_.erase(w);
                 stopped_.erase(w);
                 stop_owed_.erase(w);
                 // a thread group's leader gone: its region (and pid) go too
                 if (tgid_cache_.count(w) && tgid_cache_[w] == w) ig_reaped(w);
+                if (!rings_.empty()) uring_task_gone(w);
                 // the host may hand this tid to an unrelated new process
                 tgid_cache_.erase(w);
                 bootstrapping_.erase(w);
+                stubbed_.erase(w);
+                ig_exec_copy_.erase(w);
                 if (counted) --live_;
                 if (on_exit_) on_exit_(w, exited_g, code);
                 // The ROOT task is the guest's init/session leader. When it
@@ -494,6 +579,7 @@ public:
                 continue;
             }
             if (!WIFSTOPPED(st)) continue;
+            colo_.at_stop(w);
 
             int sig = WSTOPSIG(st);
             int event = st >> 16;
@@ -511,6 +597,7 @@ public:
                 if (np && !gone) {
                     announced_.insert(child);
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first
+                    if (lean_.count(w)) lean_.insert(child);   // the kernel copies the options
                     release_newborn(child);
                 }
                 // A fork/vfork is a new PROCESS in the guest's world; a
@@ -533,6 +620,7 @@ public:
                 // And a CLONE_THREAD whose exit signal is SIGCHLD says FORK.
                 const bool is_thread = np && (event == PTRACE_EVENT_CLONE || thread_clone_.erase(w)) &&
                                        !gone && tgid_of(child) == host_tgid_of(w);
+                if (np && !gone) colo_.at_fork(w, child, is_thread);
                 if (gone) {
                 } else if (np && !is_thread) {
                     std::int32_t gpid = gpid_of(child);
@@ -541,6 +629,7 @@ public:
                     if (sibling_clone_.erase(w))
                         if (const auto pp = gppid_.find(gppid); pp != gppid_.end()) gppid = pp->second;
                     set_parent(gpid, gppid);
+                    if (ig_table_) ig_table_->add_pid(child, gpid);
                     tgid_cache_[child] = child;
                     std::uint64_t nsf = 0;
                     if (auto it = pending_clone_ns_.find(w); it != pending_clone_ns_.end()) {
@@ -551,7 +640,13 @@ public:
                     if (pending_real_netns_.erase(w))
                         (void)host::write_identity_maps(static_cast<int>(child));
                     proc_events_.push_back({ProcEvent::spawn, gpid, gppid, {}, {}, nsf});
-                    ig_inherit(host_tgid_of(w), child);
+                    cur_ = w;   // (a fork the blob made isn't a call we were handling)
+                    ig_inherit(host_tgid_of(w), child, nsf != 0);
+                    if (!rings_.empty()) uring_forked(host_tgid_of(w), child);
+                    // The parent forked by itself (do_fork in the blob): what
+                    // it did to its fds before that is the child's as well,
+                    // what it does from here on is not.
+                    if (seccomp_ && on_fork_ && !tasks_[w].in_call) on_fork_(w);
                 } else if (np) {
                     note_thread(w, child);
                 }
@@ -584,6 +679,7 @@ public:
                 // dispatched through path_exec.
                 if (w == root_pid_) booted_root_ = true;
                 bootstrapping_.erase(w);
+                colo_.at_exec(w);
                 {
                     std::string prog;
                     std::string cmd = cmdline_of(w, &prog);
@@ -591,8 +687,14 @@ public:
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
                 tasks_[w] = Task{};        // fresh image, back at-entry
+                if (!rings_.empty()) uring_execed(w);
+                if (seccomp_ && !watching_ && !gtr_.count(w)) exit_stop(w, false);
+                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)))
+                    if (Regs er{}; Regs::fetch(w, er)) name_execfn(w, er.sp());
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
+                // (the exec stub's image is not the program yet: see stub_call)
+                if (!stub_started(w) && on_exec_ && !gtr_.count(w)) on_exec_(w);
                 resume_run(w, 0);
                 continue;
             }
@@ -604,10 +706,19 @@ public:
             if (event == PTRACE_EVENT_SECCOMP) {
                 Regs rr{};
                 (void)Regs::fetch(w, rr);
-                if (auto it = tasks_.find(w); it != tasks_.end() && it->second.stand_in) {
-                    rr.set_nr(*std::exchange(it->second.stand_in, {}));
+                if (stub_call(w, rr)) {
                     (void)rr.store(w);
-                    (void)rr.commit_nr(w);
+                    resume_run(w, 0);
+                    continue;
+                }
+                tasks_[w].banned = false;
+                // (a signal handler can get in between and make calls of its own)
+                if (Task& tk = tasks_[w]; tk.stand_in && rr.pc() == tk.stand_pc && rr.nr() == kStandIn) {
+                    rr.set_nr(*std::exchange(tk.stand_in, {}));
+                    (void)rr.store(w);
+                    tk.banned = std::exchange(tk.stand_banned, false);
+                    // left latched as the stand-in where the host would refuse the call itself
+                    if (!tk.banned) (void)rr.commit_nr(w);
                 }
                 // The ROOT's bootstrap execve targets path_, already a resolved
                 // HOST path; path_exec expects a GUEST path and would
@@ -615,6 +726,13 @@ public:
                 // after the image is live goes through the dispatcher.
                 std::uint64_t sysno = rr.nr();
                 const abi::Sysno boot_sc = abi::decode(kTraceeArch, sysno);
+                // shared memory to write to: a lock in it is to be let go of
+                // when its holder dies. The mapping itself is the host's to make.
+                if (boot_sc == abi::Sysno::mmap) {
+                    exit_stop(w, true);
+                    resume_run(w, 0);
+                    continue;
+                }
                 if (booting(w) &&
                     (boot_sc == abi::Sysno::execve ||
                      boot_sc == abi::Sysno::execveat)) {
@@ -632,6 +750,7 @@ public:
                 }
                 Task& t = tasks_[w];
                 cur_ = w;
+                if (uring_any_) uring_at_entry(w, rr, t);
                 t.regs = rr;
                 t.guest_regs = rr;
                 t.in_call = true;
@@ -765,9 +884,11 @@ public:
                 if (seccomp_ && watched_ && !t.in_call && op > 0) {
                     // not a stop of a call we are serving
                     if (!watching_) { resume_run(w, 0); continue; }
-                    if (op == 1 && touches_files(abi::decode(kTraceeArch, rr.nr()))) {
+                    if (op == 1 && !in_stub(w) && touches_files(abi::decode(kTraceeArch, rr.nr()))) {
                         t.stand_in = rr.nr();
-                        rr.set_nr(encode(kTraceeArch, abi::Sysno::fanotify_init));
+                        t.stand_pc = rr.pc();
+                        t.stand_banned = false;
+                        rr.set_nr(kStandIn);
                         (void)rr.store(w);
                         (void)rr.commit_nr(w);
                     }
@@ -784,6 +905,11 @@ public:
                     // path_exec would mis-resolve as a guest path. Forward it
                     // natively; its PTRACE_EVENT_EXEC sets booted_root_ and
                     // every later guest exec is dispatched normally.
+                    if (stub_call(w, rr)) {
+                        t.in_call = true;
+                        ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+                        continue;
+                    }
                     std::uint64_t sysno = rr.nr();
                     const abi::Sysno bsc = abi::decode(kTraceeArch, sysno);
                     if (booting(w) &&
@@ -794,6 +920,7 @@ public:
                         continue;
                     }
                     cur_ = w;
+                    if (uring_any_) uring_at_entry(w, rr, t);
                     t.regs = rr;
                     t.guest_regs = rr;
                     t.in_call = true;
@@ -807,11 +934,48 @@ public:
                 resume_run(w, 0);
                 continue;
             }
+            // The host's filter refusing a call is between it and us: before any
+            // guest tracer hears of a signal (strace saw its program killed).
+            if (sig == SIGSYS && (cancelled_by_us(w) || step_refusal_seen(w))) { resume_run(w, 0); continue; }
+            if (sig == SIGSYS) {
+                siginfo_t si{};
+                if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == 1 /*SYS_SECCOMP*/) {
+                    // A refused call with an allowed equivalent runs again as
+                    // that: Android's app filter has accept4 but not accept,
+                    // which glibc's accept() uses (gpg-agent spun on ENOSYS).
+                    if (rerun_as_allowed(w, si.si_syscall)) continue;
+                    // A filter the HOST installed refused this call (Android's
+                    // app policy: setfsuid, set_robust_list, rseq, ...). Its
+                    // SIGSYS outranks our trace rule, so the dispatcher never
+                    // saw it. Make the call again under a number that filter
+                    // allows and ours traps: the task then stops at an entry
+                    // like any other, where the call can be answered or done
+                    // by other means (SysV memory, a mount tree, a wait).
+                    Regs rr{};
+                    if (Regs::fetch(w, rr)) {
+                        if (refused_.insert(si.si_syscall).second)
+                            std::fprintf(stderr, "linuxity: the host refuses syscall %d; linuxity answers it\n",
+                                         si.si_syscall);
+                        if (si.si_syscall == SYS_set_robust_list) ig_own_.set_no_robust_list();
+                        if (si.si_syscall == SYS_rseq) ig_own_.set_no_rseq();
+                        Task& t = tasks_[w];
+                        t.stand_in = static_cast<std::uint64_t>(si.si_syscall);
+                        t.stand_pc = rr.pc();
+                        t.stand_banned = true;
+                        rr.set_nr(kStandIn);
+                        rr.rewind_to_syscall();
+                        (void)rr.store(w);
+                        resume_run(w, 0);
+                        continue;
+                    }
+                }
+            }
             // Any other signal: deliver it to the task. Rewrite si_pid first,
             // so a SA_SIGINFO handler sees the SENDER's guest pid rather than
             // a host pid that does not exist in its namespace.
             if (gt_on_signal_stop(w, sig)) continue;   // its tracer decides
             if (sig == SIGCHLD) {
+                if (!ig_no_wait_.empty()) ig_wait_to_trap(w);
                 siginfo_t csi{};
                 if (::ptrace(PTRACE_GETSIGINFO, w, 0, &csi) == 0) {
                     if (gt_fix_chld(w, csi)) {
@@ -831,36 +995,6 @@ public:
                         rerun_if_ignored(w, sig);
                         resume_run(w, sig);
                         continue;
-                    }
-                }
-            }
-            if (sig == SIGSYS) {
-                siginfo_t si{};
-                if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == 1 /*SYS_SECCOMP*/) {
-                    // A refused call with an allowed equivalent runs again as
-                    // that: Android's app filter has accept4 but not accept,
-                    // which glibc's accept() uses (gpg-agent spun on ENOSYS).
-                    if (rerun_as_allowed(w, si.si_syscall)) continue;
-                    // A filter the HOST installed refused this call (Android's
-                    // app policy: setfsuid, set_robust_list, rseq, ...). Its
-                    // SIGSYS outranks our trace rule, so the dispatcher never
-                    // saw it. Hand it over now; the kernel already skipped
-                    // the call, so resume() only has to write the answer.
-                    Regs rr{};
-                    if (Regs::fetch(w, rr)) {
-                        if (refused_.insert(si.si_syscall).second)
-                            std::fprintf(stderr, "linuxity: the host refuses syscall %d; linuxity answers it\n",
-                                         si.si_syscall);
-                        Task& t = tasks_[w];
-                        cur_ = w;
-                        t.regs = rr;
-                        t.guest_regs = rr;
-                        t.in_call = true;
-                        t.refused = true;
-                        translate_entry_args(w, rr, t);
-                        fill_frame(f, rr);
-                        f.regs.nr = static_cast<std::uint64_t>(si.si_syscall);
-                        return ok(true);
                     }
                 }
             }
@@ -942,6 +1076,9 @@ public:
         return n > 0 ? info.op : 0;
     }
 
+    // A call every host filter lets by and ours traps, to stand in for one
+    // that isn't trapped, or that the host refuses.
+    inline static const std::uint64_t kStandIn = encode(kTraceeArch, abi::Sysno::getppid);
     // Syscalls a host seccomp policy refused, reported once each.
     std::set<int> refused_;
 
@@ -951,13 +1088,97 @@ public:
     bool rerun_as_allowed(::pid_t w, int nr) {
         const abi::Sysno sc = abi::decode(kTraceeArch, static_cast<std::uint64_t>(nr));
         Regs rr{};
-        if (sc != abi::Sysno::accept || !Regs::fetch(w, rr)) return false;
-        rr.set_nr(encode(kTraceeArch, abi::Sysno::accept4));
-        rr.set_arg(3, 0);   // accept4 flags: none, i.e. plain accept
+        if (!Regs::fetch(w, rr)) return false;
+        if (sc == abi::Sysno::accept) {
+            rr.set_nr(encode(kTraceeArch, abi::Sysno::accept4));
+            rr.set_arg(3, 0);   // accept4 flags: none, i.e. plain accept
+            rr.rewind_to_syscall();
+            if (!rr.store(w)) return false;
+            resume_run(w, 0);
+            return true;
+        }
+#if defined(__x86_64__)
+        // x86-64 has the calls of the 1990s beside those that replaced them
+        // (open and openat, stat and newfstatat, pipe and pipe2, poll and
+        // ppoll), and programs still make them: musl's and busybox's every
+        // stat, pipe, dup2 and poll. Android allows an app only what its own
+        // libc makes, the new ones. Refused, each was "Function not
+        // implemented": no shell could make a pipe, and making an environment
+        // on an x86-64 Android (an emulator, a Chromebook) never ended. Each
+        // is made again as the call that replaced it, which says the same.
+        const auto a = [&](int i) { return rr.arg(i); };
+        const std::uint64_t cwd = static_cast<std::uint64_t>(static_cast<std::int64_t>(AT_FDCWD));
+        // somewhere of the task's own to put a timeout: under its stack, past the red zone
+        const std::uint64_t scratch = (rr.sp() - 512) & ~std::uint64_t{15};
+        const auto put = [&](const void* p, std::size_t n) {
+            ::iovec l{const_cast<void*>(p), n}, m{reinterpret_cast<void*>(scratch), n};
+            return ::process_vm_writev(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(n);
+        };
+        abi::Sysno to = abi::Sysno::unknown;
+        std::array<std::uint64_t, 6> v{a(0), a(1), a(2), a(3), a(4), a(5)};
+        using S = abi::Sysno;
+        switch (sc) {
+            case S::open: to = S::openat; v = {cwd, a(0), a(1), a(2)}; break;
+            case S::creat: to = S::openat; v = {cwd, a(0), O_CREAT | O_WRONLY | O_TRUNC, a(1)}; break;
+            case S::stat: to = S::newfstatat; v = {cwd, a(0), a(1), 0}; break;
+            case S::lstat: to = S::newfstatat; v = {cwd, a(0), a(1), AT_SYMLINK_NOFOLLOW}; break;
+            case S::access: to = S::faccessat; v = {cwd, a(0), a(1)}; break;
+            case S::pipe: to = S::pipe2; v = {a(0), 0}; break;
+            case S::dup2:
+                if (a(0) == a(1)) return false;     // (dup3 refuses that; dup2 said "it is")
+                to = S::dup3; v = {a(0), a(1), 0}; break;
+            case S::epoll_create: to = S::epoll_create1; v = {0}; break;
+            case S::epoll_wait: to = S::epoll_pwait; v = {a(0), a(1), a(2), a(3), 0, 8}; break;
+            case S::eventfd: to = S::eventfd2; v = {a(0), 0}; break;
+            case S::signalfd: to = S::signalfd4; v = {a(0), a(1), a(2), 0}; break;
+            case S::inotify_init: to = S::inotify_init1; v = {0}; break;
+            case S::mkdir: to = S::mkdirat; v = {cwd, a(0), a(1)}; break;
+            case S::rmdir: to = S::unlinkat; v = {cwd, a(0), AT_REMOVEDIR}; break;
+            case S::unlink: to = S::unlinkat; v = {cwd, a(0), 0}; break;
+            case S::rename: to = S::renameat; v = {cwd, a(0), cwd, a(1)}; break;
+            case S::link: to = S::linkat; v = {cwd, a(0), cwd, a(1), 0}; break;
+            case S::symlink: to = S::symlinkat; v = {a(0), cwd, a(1)}; break;
+            case S::readlink: to = S::readlinkat; v = {cwd, a(0), a(1), a(2)}; break;
+            case S::chmod: to = S::fchmodat; v = {cwd, a(0), a(1)}; break;
+            case S::chown: to = S::fchownat; v = {cwd, a(0), a(1), a(2), 0}; break;
+            case S::lchown: to = S::fchownat; v = {cwd, a(0), a(1), a(2), AT_SYMLINK_NOFOLLOW}; break;
+            case S::poll: {
+                // its timeout is a count of milliseconds; ppoll's a time, in memory
+                const auto ms = static_cast<std::int32_t>(a(2));
+                std::uint64_t ts = 0;
+                if (ms >= 0) {
+                    const ::timespec t{ms / 1000, static_cast<long>(ms % 1000) * 1000000L};
+                    if (!put(&t, sizeof t)) return false;
+                    ts = scratch;
+                }
+                to = S::ppoll; v = {a(0), a(1), ts, 0, 8};
+                break;
+            }
+            case S::select: {
+                // (the time left is not written back: nobody portable counts on it)
+                std::uint64_t ts = 0;
+                if (a(4) != 0) {
+                    ::timeval tv{};
+                    ::iovec l{&tv, sizeof tv}, m{reinterpret_cast<void*>(a(4)), sizeof tv};
+                    if (::process_vm_readv(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(sizeof tv)) return false;
+                    const ::timespec t{tv.tv_sec, static_cast<long>(tv.tv_usec) * 1000L};
+                    if (!put(&t, sizeof t)) return false;
+                    ts = scratch;
+                }
+                to = S::pselect6; v = {a(0), a(1), a(2), a(3), ts, 0};
+                break;
+            }
+            default: return false;
+        }
+        rr.set_nr(encode(kTraceeArch, to));
+        for (int i = 0; i < 6; ++i) rr.set_arg(i, v[static_cast<std::size_t>(i)]);
         rr.rewind_to_syscall();
         if (!rr.store(w)) return false;
         resume_run(w, 0);
         return true;
+#else
+        return false;
+#endif
     }
 
     // A guest died on a signal. Under LINUXITY_TRACE say so, because the
@@ -1057,6 +1278,8 @@ public:
                 flags = static_cast<std::uint64_t>(f);
             }
             note_clone_tids(w, rr, sc, flags);
+            // (a vfork child holds no locks: it has no robust list)
+            if ((flags & 0x00000100 /*CLONE_VM*/) && !(flags & 0x00004000 /*CLONE_VFORK*/)) exit_stop(w, true);
             // CLONE_UNTRACED keeps a debugger from following the child. On the
             // host it would keep LINUXITY from following it: the child ran
             // with no tracer, and every filtered call it made was ENOSYS
@@ -1239,13 +1462,151 @@ public:
     // otherwise (every syscall entry/exit stops). `sig` is delivered on resume.
     void resume_run(::pid_t w, int sig) {
         if (any_on_done_) run_on_done(w);
+        if (watching_) exit_stop(w, true);
         // a guest-traced task with a stop queued waits for its tracer
         if (auto it = gtr_.find(w); it != gtr_.end()) {
+            exit_stop(w, true);
             if (!it->second.q.empty()) { if (sig) it->second.carry_sig = sig; gt_park(w); return; }
             gt_plain_resume(w, sig);
             return;
         }
         ::ptrace(seccomp_ && !watching_ && !strict_tgids_.count(host_tgid_of(w)) ? PTRACE_CONT : PTRACE_SYSCALL, w, 0, sig);
+    }
+    // Whether stopped task w stops once more as it exits. That stop puts
+    // right the locks it dies holding (robust_on_exit) and tells whoever
+    // watches it: nothing to do for a program with one thread, no memory
+    // another process shares, no tracer and no watch on its files, which is
+    // most of them, and it is a sixth of what starting one costs.
+    void exit_stop(::pid_t w, bool on) {
+        if (on == !lean_.count(w)) return;
+        if (::ptrace(PTRACE_SETOPTIONS, w, 0, on ? base_opts_ : base_opts_ & ~PTRACE_O_TRACEEXIT) != 0) return;
+        if (on) lean_.erase(w);
+        else lean_.insert(w);
+    }
+    std::unordered_set<::pid_t> lean_;   // tasks without that stop
+
+    // Processes started through the exec stub (host/exec_stub.hpp), and the
+    // host file each was told to map. `live` from the exec until the stub
+    // says the program is in place.
+    struct Stubbed { std::string path; bool live{false}; };
+    std::unordered_map<::pid_t, Stubbed> stubbed_;
+    std::uint64_t image_pc_{0};   // where that program starts, for ig_mail
+    [[nodiscard]] bool in_stub(::pid_t w) const {
+        if (stubbed_.empty()) return false;
+        const auto it = stubbed_.find(w);
+        return it != stubbed_.end() && it->second.live;
+    }
+    // The exec event of w: is it the stub that runs now?
+    bool stub_started(::pid_t w) {
+        const auto it = stubbed_.find(w);
+        if (it == stubbed_.end()) return false;
+        if (!host::started_by_stub(w)) { stubbed_.erase(it); return false; }
+        return it->second.live = true;
+    }
+    // AT_EXECFN is the name a program was run by: "/usr/bin/ls". The kernel
+    // makes it the file IT was given, and that is the loader we run programs
+    // through (a path of the host's, at that). Nothing minded until a program
+    // took its own name from there: uutils' coreutils, which is every `ls`
+    // and `chown` of Ubuntu 26.04, said "unknown program 'ld-linux-x86-64.so'"
+    // to all of them. The program's path is one of the new image's arguments
+    // (which one: execfn_arg_), so the entry is pointed at that string.
+    // `sp`: the new image's stack as the kernel made it (argc, argv, envp, auxv).
+    void name_execfn(::pid_t w, std::uint64_t sp) {
+        const auto it = execfn_arg_.find(host_tgid_of(w));
+        if (it == execfn_arg_.end()) return;
+        const std::size_t idx = it->second;
+        execfn_arg_.erase(it);
+        const auto peek = [&](std::uint64_t at, std::uint64_t* to, std::size_t words) {
+            ::iovec l{to, words * 8}, m{reinterpret_cast<void*>(at), words * 8};
+            return ::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(words * 8);
+        };
+        std::uint64_t argc = 0, prog = 0;
+        if (!peek(sp, &argc, 1) || idx >= argc || argc > (std::uint64_t{1} << 21)) return;
+        if (!peek(sp + 8 * (1 + idx), &prog, 1) || prog == 0) return;
+        // past the environment to the auxiliary vector, a page's worth at a time
+        std::uint64_t at = sp + 8 * (argc + 2);
+        std::array<std::uint64_t, 64> buf{};
+        for (bool in_env = true;;) {
+            std::size_t n = std::min<std::size_t>(buf.size(), (4096 - (at & 4095)) / 8);
+            if (n == 0) n = 1;
+            if (!in_env) n &= ~std::size_t{1};
+            if (n == 0 || at - sp > (std::uint64_t{64} << 20) || !peek(at, buf.data(), n)) return;
+            std::size_t i = 0;
+            if (in_env) {
+                while (i < n && buf[i] != 0) ++i;
+                if (i == n) { at += 8 * n; continue; }
+                in_env = false;
+                at += 8 * (i + 1);
+                continue;               // (read again from where the vector starts: pairs)
+            }
+            for (; i + 1 < n; i += 2) {
+                if (buf[i] == 0) return;                    // AT_NULL
+                if (buf[i] == 31) {                         // AT_EXECFN
+                    // The kernel keeps a copy of the vector (prctl
+                    // PR_GET_AUXV, /proc/<pid>/auxv: where rustix, and so
+                    // uutils, reads it), and both name the same string at the
+                    // top of the stack. So the string itself is rewritten
+                    // where the program's path fits in it, which it does but
+                    // for a path longer than the loader's own; then the entry
+                    // on the stack (what getauxval reads) is pointed at the
+                    // argument instead.
+                    const auto text = [&](std::uint64_t from) {
+                        std::string out;
+                        char c[256];
+                        for (std::uint64_t p2 = from; out.size() < 4096;) {
+                            const std::size_t k = std::min<std::size_t>(sizeof c, 4096 - (p2 & 4095));
+                            ::iovec l{c, k}, m{reinterpret_cast<void*>(p2), k};
+                            if (::process_vm_readv(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(k)) return std::string{};
+                            const std::size_t z = ::strnlen(c, k);
+                            out.append(c, z);
+                            if (z < k) return out;
+                            p2 += k;
+                        }
+                        return std::string{};
+                    };
+                    const std::string was = text(buf[i + 1]), name = text(prog);
+                    if (name.empty()) return;
+                    if (!was.empty() && name.size() <= was.size()) {
+                        ::iovec l{const_cast<char*>(name.c_str()), name.size() + 1}, m{reinterpret_cast<void*>(buf[i + 1]), name.size() + 1};
+                        if (::process_vm_writev(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(name.size() + 1)) return;
+                    }
+                    ::iovec l{&prog, 8}, m{reinterpret_cast<void*>(at + 8 * (i + 1)), 8};
+                    (void)::process_vm_writev(w, &l, 1, &m, 1, 0);
+                    return;
+                }
+            }
+            at += 8 * n;
+        }
+    }
+    std::unordered_map<::pid_t, std::size_t> execfn_arg_;
+
+    // A trapped call of w: is it one the stub makes, to run as it is? Only
+    // the open of the file it was given and its last close are, whatever else
+    // a tracer has made of it: the path is the host's, and nobody's to choose.
+    [[nodiscard]] bool stub_call(::pid_t w, const Regs& r) {
+        if (!in_stub(w)) return false;
+        const abi::Sysno nr = abi::decode(kTraceeArch, r.nr());
+        if (nr == abi::Sysno::openat && reg_arg(r, 2) == O_CLOEXEC) {
+            const std::string& want = stubbed_[w].path;
+            std::string got(want.size() + 1, 'x');
+            ::iovec l{got.data(), got.size()}, m{reinterpret_cast<void*>(reg_arg(r, 1)), got.size()};
+            if (::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(got.size()) &&
+                std::memcmp(got.data(), want.c_str(), got.size()) == 0)
+                return true;
+        }
+        // without a filter to let them by, the calls that need no translation
+        using S = abi::Sysno;
+        if (!seccomp_ && (nr == S::read || nr == S::pread64 || nr == S::mmap || nr == S::mprotect || nr == S::munmap))
+            return true;
+        stubbed_.erase(w);
+        if (nr != abi::Sysno::close || reg_arg(r, 2) != LX_EXEC_STUB_DONE) return false;
+        name_execfn(w, reg_arg(r, 3));
+        if (on_exec_ && !gtr_.count(w)) {
+            image_pc_ = reg_arg(r, 1);
+            on_exec_(w);
+            image_pc_ = 0;
+        }
+        return true;
     }
     // SECCOMP_MODE_STRICT can't stack on our filter in the kernel, so we
     // enforce it: the task stops on every call and anything not allowed dies.
@@ -1288,13 +1649,16 @@ private:
     // the task runs on.
     void run_on_done(::pid_t w) {
         const auto it = tasks_.find(w);
-        if (it == tasks_.end() || it->second.in_call || !it->second.on_done) return;
-        const auto fn = std::exchange(it->second.on_done, {});
-        Regs r{};
-        if (!Regs::fetch(w, r)) return;
-        const ::pid_t keep = std::exchange(cur_, w);
-        fn(static_cast<std::int64_t>(r.ret()));
-        cur_ = keep;
+        if (it == tasks_.end() || it->second.in_call) return;
+        if (it->second.on_done) {
+            const auto fn = std::exchange(it->second.on_done, {});
+            Regs r{};
+            if (!Regs::fetch(w, r)) return;
+            const ::pid_t keep = std::exchange(cur_, w);
+            fn(static_cast<std::int64_t>(r.ret()));
+            cur_ = keep;
+        }
+        if (!it->second.uring.empty()) uring_done(w, it->second);
     }
     static constexpr int kKickMark = 0x4c58eb1f;
     struct LateKick { ::pid_t tid; unsigned long long runs; };
@@ -1390,6 +1754,7 @@ private:
     }
     void task_exits(::pid_t w) {
         robust_on_exit(w);
+        note_pidfd_of(w);
         if (!watching_ || !on_task_exit_) return;
         const ::pid_t keep = std::exchange(cur_, w);
         on_task_exit_();
@@ -1411,17 +1776,6 @@ public:
     // VIRTUALIZE: neutralize the syscall now; write `ret` into RAX at exit.
     [[nodiscard]] Status resume(std::int64_t ret) {
         Task& t = tasks_[cur_];
-        if (t.refused) {
-            // the host refused it: nothing ran, nothing to skip, no exit stop
-            Regs r = t.regs;
-            r.set_ret(ret);
-            if (!r.store(cur_)) return err(Errno::eio);
-            t.refused = false;
-            t.in_call = false;
-            t.action = Action::none;
-            resume_run(cur_, 0);
-            return ok();
-        }
         Regs r = t.regs;
         r.skip_call();
         if (seccomp_) {
@@ -1514,7 +1868,38 @@ public:
                r.arg(3) != 0;
     }
     [[nodiscard]] bool needs_out_fixup(const Regs& r, ::pid_t w = -1) const {
-        return is_getlk(r) || is_peercred(r) || is_recv_creds(r, w) || ipc_pid_field(r) != 0;
+        return is_getlk(r) || is_peercred(r) || is_recv_creds(r, w) || ipc_pid_field(r) != 0 ||
+               recvmsg_name(r, w > 0 ? w : cur_) != 0;
+    }
+    // Where a recvmsg puts the sender's address, when the DNS forwarder runs
+    // (dns_proxy.hpp) and one is wanted; else 0. musl's resolver asks this
+    // way, and takes an answer only from the very address and port it asked.
+    [[nodiscard]] static std::uint64_t recvmsg_name(const Regs& r, ::pid_t w) {
+        if (!kernel::dns_proxy_port() || abi::decode(kTraceeArch, r.nr()) != abi::Sysno::recvmsg || r.arg(1) == 0)
+            return 0;
+        errno = 0;
+        const long at = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(r.arg(1)), 0);
+        return errno == 0 ? static_cast<std::uint64_t>(at) : 0;
+    }
+    // An answer from the DNS forwarder reads back as from port 53: `sa` is
+    // the address task `w` just got.
+    static void name_dns_reply(::pid_t w, std::uint64_t sa) {
+        const std::uint16_t port = kernel::dns_proxy_port();
+        if (!port || !sa) return;
+        errno = 0;
+        const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(sa), 0);
+        if (errno != 0) return;
+        const auto u = static_cast<std::uint64_t>(word);
+        const std::uint16_t fam = static_cast<std::uint16_t>(u & 0xffff);
+        const std::uint16_t p_be = static_cast<std::uint16_t>((u >> 16) & 0xffff);
+        const std::uint16_t p = static_cast<std::uint16_t>((p_be >> 8) | (p_be << 8));
+        const std::uint32_t a = static_cast<std::uint32_t>(u >> 32);
+        std::uint32_t want = 0;
+        std::memcpy(&want, kernel::kDnsGuestAddr.data(), 4);
+        if (fam == AF_INET && p == port && a == want) {
+            const std::uint64_t nw = (u & ~0xffff0000ull) | (std::uint64_t{0x3500} << 16);
+            ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(sa), reinterpret_cast<void*>(nw));
+        }
     }
     // SysV IPC answers that carry host pids: the *ctl stat structs (msg
     // lspid/lrpid at 96/100, shm cpid/lpid at 80/84) and semctl(GETPID)'s
@@ -1721,7 +2106,7 @@ public:
         // (run_seccomp, 15 vs 0). The exit stop is where that translation
         // happens, so skipping it is only safe per-syscall.
         if (seccomp_ && !owes_exit_stop(t.regs.nr()) && !needs_out_fixup(t.regs) && !t.on_exit && !t.on_done &&
-            !gt_wants_exit(cur_) && !args_rewritten(t)) {
+            t.uring.empty() && !gt_wants_exit(cur_) && !args_rewritten(t)) {
             sys_done(cur_);
             resume_run(cur_, 0);
             return ok(std::int64_t{0});
@@ -1870,6 +2255,7 @@ public:
                 r.set_arg(k, v);
             }
             r.set_nr(encode(kTraceeArch, calls[i].nr));
+            if (calls[i].nr == abi::Sysno::mmap && (calls[i].a[3] & 1 /*MAP_SHARED*/)) exit_stop(cur_, true);
             if (!r.store(cur_) || !r.commit_nr(cur_)) return err<std::int64_t>(Errno::eio);
             if (!step_to_exit(cur_)) return ok(std::int64_t{-1});   // task died
             Regs after{};
@@ -2079,10 +2465,8 @@ public:
         // A rewritten loader's open: what it opens it maps, so a library
         // goes in as its rewritten copy (dso_patch.hpp).
         const std::string* use = &host_path_in;
-#if defined(__x86_64__)
         if (std::exchange(t.loader_open, false))
             if (const std::string* copy = ig_copy_of(host_path_in)) use = copy;
-#endif
         const std::string& host_path = *use;
         // Park the translated path in the child's own stack, below the red
         // zone. The child is stopped at its syscall-ENTRY; on resume the
@@ -2358,6 +2742,10 @@ public:
     // `keep_argv0`: the loader takes `--argv0 NAME`, so the caller's argv[0]
     // goes along and is what the program sees:
     //   [ &interp, "--argv0", orig_argv[0], &prog, orig_argv[1], ..., NULL ]
+    //
+    // An empty `prog_guest`: `interp_host` is the program itself and gets the
+    // caller's argv as it is. Where the host won't exec our files, argv goes
+    // behind the two words the exec stub takes (host/exec_stub.hpp).
     [[nodiscard]] Result<std::int64_t> exec_through_interp(
             int path_arg, const std::string& interp_host_in,
             const std::string& prog_guest,
@@ -2368,9 +2756,10 @@ public:
         Regs r = t.regs;
         // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
         const std::string* loader = &interp_host_in;
-#if defined(__x86_64__)
-        if (const std::string* copy = ig_copy_of(interp_host_in)) loader = copy;
-#endif
+        if (const std::string* copy = ig_copy_of(interp_host_in)) {
+            loader = copy;
+            ig_exec_copy_[host_tgid_of(cur_)] = *copy;
+        }
         const std::string& interp_host = *loader;
         int argv_reg = path_arg + 1;
         std::uint64_t argv_ptr = reg_arg(r, argv_reg);
@@ -2397,6 +2786,11 @@ public:
         // [ &interp, &prefix..., &prog, orig_argv[1..], NULL ].
         // an empty argv has no argv[0] to keep (the kernel makes one up: "")
         const bool keep = keep_argv0 && !orig.empty();
+        const bool direct = prog_guest.empty();
+        execfn_arg_.erase(host_tgid_of(cur_));
+        const std::string& stub = host::needs_exec_stub(interp_host) ? host::exec_stub() : std::string{};
+        static const std::string kMark{LX_EXEC_STUB_MARK};
+        if (!stub.empty()) stubbed_[host_tgid_of(cur_)] = {interp_host, false};
         static const std::string kArgv0{kArgv0Opt};
         std::size_t nprefix = prefix.size();
         std::size_t narg = 2 + nprefix + (keep ? 2 : 0) +
@@ -2405,6 +2799,8 @@ public:
         std::size_t strbytes = interp_host.size() + 1 + prog_guest.size() + 1 + kArgv0.size() + 1;
         for (const auto& s : prefix) strbytes += s.size() + 1;
         for (const auto& s : extra_args) strbytes += s.size() + 1;
+        if (!stub.empty()) { narg += 2; arr_bytes += 16; strbytes += stub.size() + 1 + kMark.size() + 1; }
+        if (direct && !orig.empty()) { ++narg; arr_bytes += 8; }
         std::size_t block = strbytes + arr_bytes + 64;
         std::uint64_t base = (t.regs.sp() - 512 - block) & ~std::uint64_t{15};
 
@@ -2421,19 +2817,29 @@ public:
         std::uint64_t p_prog = put(prog_guest);
         std::vector<std::uint64_t> p_extra;
         for (const auto& s : extra_args) p_extra.push_back(put(s));
+        const std::uint64_t p_stub = stub.empty() ? 0 : put(stub);
+        const std::uint64_t p_mark = stub.empty() ? 0 : put(kMark);
 
         std::uint64_t arr = (cursor + 15) & ~std::uint64_t{15};
         std::vector<std::uint64_t> ptrs;
-        ptrs.push_back(p_interp);          // argv[0] = interpreter
-        if (keep) {                        // the name the program is to see
-            ptrs.push_back(p_opt);
+        if (p_stub) { ptrs.push_back(p_interp); ptrs.push_back(p_mark); }
+        if (!direct) {
+            ptrs.push_back(p_interp);          // argv[0] = interpreter
+            if (keep) {                        // the name the program is to see
+                ptrs.push_back(p_opt);
+                ptrs.push_back(orig[0]);
+            }
+            for (auto p : p_prefix) ptrs.push_back(p);  // shebang arg / sh host path
+            // (which argument of the new image it is: what AT_EXECFN is to
+            // name, see name_execfn; the stub takes its own two off first)
+            execfn_arg_[host_tgid_of(cur_)] = ptrs.size() - (p_stub ? 2 : 0);
+            ptrs.push_back(p_prog);            // the program (guest path)
+            // --overwrite "*" goes before the guest's own arguments: yay ends its
+            // with "--", and anything after that is a package name to pacman
+            for (auto p : p_extra) ptrs.push_back(p);
+        } else if (!orig.empty()) {
             ptrs.push_back(orig[0]);
         }
-        for (auto p : p_prefix) ptrs.push_back(p);  // shebang arg / sh host path
-        ptrs.push_back(p_prog);            // the program (guest path)
-        // --overwrite "*" goes before the guest's own arguments: yay ends its
-        // with "--", and anything after that is a package name to pacman
-        for (auto p : p_extra) ptrs.push_back(p);
         for (std::size_t i = 1; i < orig.size(); ++i)
             ptrs.push_back(orig[i]);       // original argv[1..]
         ptrs.push_back(0);                 // NULL terminator
@@ -2447,10 +2853,11 @@ public:
         for (std::size_t i = 0; i < nprefix; ++i) lay(p_prefix[i], prefix[i]);
         lay(p_prog, prog_guest);
         for (std::size_t i = 0; i < extra_args.size(); ++i) lay(p_extra[i], extra_args[i]);
+        if (p_stub) { lay(p_stub, stub); lay(p_mark, kMark); }
         std::memcpy(all.data() + (arr - base), ptrs.data(), ptrs.size() * 8);
         if (!put_scratch(base, all)) return err<std::int64_t>(Errno::efault);
 
-        set_arg(r, path_arg, p_interp);   // exec the interpreter
+        set_arg(r, path_arg, p_stub ? p_stub : p_interp);   // exec the interpreter
         set_arg(r, argv_reg, arr);        // with the rebuilt argv
         (void)r.store(cur_);
         // Forward: the kernel runs the (rewritten) execve; on success it
@@ -2558,6 +2965,9 @@ public:
             else cur.push_back(c);
         }
         if (!cur.empty()) args.push_back(cur);
+        // the exec stub's own two words (a guest that writes them itself
+        // only shortens its own command line)
+        if (args.size() >= 2 && args[1] == LX_EXEC_STUB_MARK) args.erase(args.begin(), args.begin() + 2);
         if (args.empty()) return {};
         // De-translate a host path back to the guest view: strip the overlay
         // upper prefix or the --root prefix so the guest sees its own path.
@@ -2622,6 +3032,7 @@ public:
         if (fresh) {
             it->second = next_gpid_++;
             host_of_gpid_[it->second] = tid;
+            if (ig_table_) ig_own_.set_pid_top(static_cast<std::uint32_t>(it->second));
         }
         return it->second;
     }
@@ -2672,6 +3083,8 @@ public:
         // them only now and then: with 2000 unreaped children of one program,
         // each call of every other took milliseconds.
         if (!zombies_.empty()) {
+            if (ig_table_ && !ig_table_->take_waited([this](std::int32_t g) { zombies_due_.push_back(g); }))
+                zombie_sweep_at_ = {};
             const auto gone = [](::pid_t host) {
                 char p[32];
                 std::snprintf(p, sizeof p, "/proc/%d", static_cast<int>(host));
@@ -2682,6 +3095,7 @@ public:
             if (zombies_.size() <= 8 || now >= zombie_sweep_at_) {
                 for (auto it = zombies_.begin(); it != zombies_.end();) {
                     if (gone(it->second)) {
+                        if (ig_table_) ig_table_->pid_gone(it->second, it->first);
                         proc_events_.push_back({ProcEvent::reap, it->first, 0, {}, {}});
                         it = zombies_.erase(it);
                     } else ++it;
@@ -2692,6 +3106,7 @@ public:
             } else {
                 for (const std::int32_t g : zombies_due_)
                     if (const auto it = zombies_.find(g); it != zombies_.end() && gone(it->second)) {
+                        if (ig_table_) ig_table_->pid_gone(it->second, g);
                         proc_events_.push_back({ProcEvent::reap, g, 0, {}, {}});
                         zombies_.erase(it);
                     }
@@ -2756,9 +3171,16 @@ public:
         while (std::size_t n = std::fread(buf, 1, sizeof buf, f))
             out.append(buf, n);
         std::fclose(f);
-#if defined(__x86_64__)
+        if (!host::exec_stub().empty()) {   // the kernel's way in, not the guest's
+            std::string kept;
+            for (std::size_t at = 0, end; at < out.size(); at = end) {
+                end = std::min(out.find('\n', at), out.size() - 1) + 1;
+                const std::string_view line{out.data() + at, end - at};
+                if (line.find(host::exec_stub()) == std::string_view::npos) kept += line;
+            }
+            out = std::move(kept);
+        }
         ig_guest_maps(out);
-#endif
         return out;
     }
 
@@ -2778,6 +3200,13 @@ public:
     // needs it to read the tracee's own /proc (e.g. /proc/<tid>/fd/<n> to
     // identify an fd it never saw opened); guest pids do not exist there.
     [[nodiscard]] int host_tid() const noexcept { return cur_; }
+
+    // Where tasks run (colocate.hpp). The mask the kernel has for `tid` is
+    // not the guest's while the task is held on the supervisor's CPU: then
+    // this fills in the one to report and says so.
+    [[nodiscard]] bool held_mask(::pid_t tid, ::cpu_set_t& out) { return colo_.mask_of(tid, out); }
+    // The guest sets `tid`'s affinity itself: it is left where that puts it.
+    void guest_sets_affinity(::pid_t tid) { colo_.guest_sets(tid); }
 
     // The GUEST-namespace identity of the task that trapped: its pid, its
     // thread id (== pid for the main thread; a distinct host tid otherwise),
@@ -2853,6 +3282,7 @@ public:
         const ::pid_t ctg = tgid_of(child);
         if (ctg > 0 && ctg != tg) return;
         tgid_cache_[child] = tg;
+        ig_bar_wait(tg);
         proc_events_.push_back({ProcEvent::thread, gpid_of(child), gpid_of(tg), {}, {}});
     }
 
@@ -3305,6 +3735,35 @@ public:
         if (!found) return -1;
         return host > 0 ? std::max(guest_pid_of_host(host), 0) : 0;
     }
+    // Once a process has been waited for, the host no longer says whose a
+    // pidfd was. A pidfd's inode is its process's alone (pidfs, Linux 6.9),
+    // so each process leaves its own behind as it exits. Only asked about
+    // by a caller in a pid namespace of its own, so only kept once there
+    // is one: four system calls an exit that everything else is spared.
+    void note_pidfd_of(::pid_t w) {
+        if (!ig_ns_used_) return;
+        const std::int32_t g = known_gpid_of(w);
+        if (g <= 0) return;
+        const int fd = static_cast<int>(::syscall(SYS_pidfd_open, w, 0));   // a process, not a thread
+        if (fd < 0) return;
+        struct ::stat st{};
+        struct ::statfs fs{};
+        if (::fstatfs(fd, &fs) == 0 && fs.f_type == 0x50494446 /*PID_FS_MAGIC*/ && ::fstat(fd, &st) == 0) {
+            gone_pidfd_[st.st_ino] = g;
+            if (gone_pidfd_.size() > 4096) gone_pidfd_.erase(gone_pidfd_.begin());
+        }
+        ::close(fd);
+    }
+    // The guest process the current task's pidfd `fd` named, 0 if unknown.
+    [[nodiscard]] std::int32_t gone_pid_of_pidfd(int fd) const {
+        char path[64];
+        std::snprintf(path, sizeof path, "/proc/%d/fd/%d", static_cast<int>(cur_), fd);
+        struct ::stat st{};
+        if (gone_pidfd_.empty() || ::stat(path, &st) != 0) return 0;
+        const auto it = gone_pidfd_.find(st.st_ino);
+        return it == gone_pidfd_.end() ? 0 : it->second;
+    }
+    std::map<std::uint64_t, std::int32_t> gone_pidfd_;
     [[nodiscard]] Status copy_in(UAddr src, std::span<std::byte> dst) const {
         ::iovec local{dst.data(), dst.size()};
         ::iovec remote{reinterpret_cast<void*>(value(src)), dst.size()};
@@ -3910,32 +4369,14 @@ private:
                     }
                 }
             } else if (abi::decode(kTraceeArch, r.nr()) == abi::Sysno::recvfrom) {
-                // an answer from the DNS forwarder reads back as from port 53
-                const std::uint16_t port = kernel::dns_proxy_port();
-                const std::uint64_t sa = r.arg(4);
-                if (port && sa && static_cast<long long>(r.ret()) >= 0) {
-                    errno = 0;
-                    const long word = ::ptrace(PTRACE_PEEKDATA, w, reinterpret_cast<void*>(sa), 0);
-                    if (errno == 0) {
-                        const auto u = static_cast<std::uint64_t>(word);
-                        const std::uint16_t fam = static_cast<std::uint16_t>(u & 0xffff);
-                        const std::uint16_t p_be = static_cast<std::uint16_t>((u >> 16) & 0xffff);
-                        const std::uint16_t p = static_cast<std::uint16_t>((p_be >> 8) | (p_be << 8));
-                        const std::uint32_t a = static_cast<std::uint32_t>(u >> 32);
-                        std::uint32_t want = 0;
-                        std::memcpy(&want, kernel::kDnsGuestAddr.data(), 4);
-                        if (fam == AF_INET && p == port && a == want) {
-                            const std::uint64_t nw = (u & ~0xffff0000ull) | (std::uint64_t{0x3500} << 16);
-                            ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(sa), reinterpret_cast<void*>(nw));
-                        }
-                    }
-                }
+                if (static_cast<long long>(r.ret()) >= 0) name_dns_reply(w, r.arg(4));
             } else if (is_getlk(r)) {
                 translate_getlk(w, r);
             } else if (is_peercred(r)) {
                 translate_peercred(w, r);
-            } else if (is_recv_creds(r, w)) {
-                translate_recv_creds(w, r);
+            } else if (abi::decode(kTraceeArch, r.nr()) == abi::Sysno::recvmsg) {
+                if (static_cast<long long>(r.ret()) >= 0) name_dns_reply(w, recvmsg_name(r, w));
+                if (is_recv_creds(r, w)) translate_recv_creds(w, r);
             } else if (ipc_pid_field(r)) {
                 translate_ipc_pids(w, r);
             } else if (is_sockname(r)) {
@@ -3993,7 +4434,8 @@ private:
             if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_SECCOMP) return true;
             if (WSTOPSIG(st) == SIGTRAP && (st >> 16) == PTRACE_EVENT_EXIT) task_exits(w);
             // a signal arrived first: hold it for after the chain
-            if (WSTOPSIG(st) != SIGTRAP && (st >> 16) == 0 && !is_kick(w, WSTOPSIG(st)))
+            if (WSTOPSIG(st) != SIGTRAP && (st >> 16) == 0 && !is_kick(w, WSTOPSIG(st)) &&
+                !(WSTOPSIG(st) == SIGSYS && (cancelled_by_us(w) || step_refusal_seen(w))))
                 if (auto it = tasks_.find(w); it != tasks_.end()) it->second.pending_sig = WSTOPSIG(st);
         }
     }
@@ -4012,6 +4454,7 @@ private:
                 int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
                 if (w == root_pid_) exit_code_ = code;
                 if (!strict_tgids_.empty()) strict_tgids_.erase(w);
+                colo_.at_exit(w);
                 gt_on_exit(w, st);
                 if (const std::int32_t g = exited_gpid(w)) {
                     const auto tc = tgid_cache_.find(w);
@@ -4029,6 +4472,7 @@ private:
                 // Retained past exit — see the note in next(): the parent's
                 // wait4 still needs to translate this reaped pid.
                 const bool counted = tasks_.erase(w) != 0;   // see next()
+                lean_.erase(w);
                 stopped_.erase(w);
                 stop_owed_.erase(w);
                 tgid_cache_.erase(w);
@@ -4050,6 +4494,7 @@ private:
                 auto child = static_cast<::pid_t>(np);
                 if (np && tasks_.emplace(child, Task{}).second)
                     ++live_;
+                if (lean_.count(w)) lean_.insert(child);
                 release_newborn(child);
                 const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
                                        tgid_of(child) == host_tgid_of(w);
@@ -4080,6 +4525,8 @@ private:
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
                 tasks_[w] = Task{};
+                if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)))
+                    if (Regs er{}; Regs::fetch(w, er)) name_execfn(w, er.sp());
                 ig_forget(host_tgid_of(w));
                 gt_on_exec(w);
                 return true;
@@ -4090,6 +4537,7 @@ private:
                 // still receives it — but on the NEXT resume, after we've read
                 // the result and (for a redirect) any post_exit patch has run.
                 if (held_sig) tasks_[w].pending_sig = held_sig;
+                if (host_filters()) answer_refused_step(w);
                 return true;
             }
             // A real signal arrived while we were stepping the rewritten path
@@ -4103,7 +4551,8 @@ private:
                 ::ptrace(PTRACE_SYSCALL, w, 0, 0);
                 continue;
             }
-            if (sig != SIGTRAP && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig)) {
+            if (sig != SIGTRAP && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig) &&
+                !(sig == SIGSYS && (cancelled_by_us(w) || step_refusal_seen(w)))) {
                 rewrite_siginfo_pid(w);
                 trace_fault(w, sig);
                 held_sig = sig;
@@ -4160,6 +4609,44 @@ private:
         si.si_value.sival_int = 0;
         return true;
     }
+    // A call we cancel becomes number -1. Cancelled at a syscall-entry stop
+    // it still passes the host's own seccomp filter, and Android's (the one
+    // every app runs under) traps a number it doesn't know: the SIGSYS that
+    // follows is about our -1, not about anything the guest did. The answer
+    // is unharmed, it is written at the exit stop, which came before.
+    [[nodiscard]] static bool cancelled_by_us(::pid_t w) {
+        siginfo_t si{};
+        return ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == 1 /*SYS_SECCOMP*/ && si.si_syscall == -1;
+    }
+
+    // Does a filter from before linuxity apply to every guest?
+    [[nodiscard]] static bool host_filters() {
+        static const bool on = ::prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 2;
+        return on;
+    }
+    // At the exit stop of a call we had the task make: if the host's filter
+    // refused it, the call never ran, its "result" is its first argument, and
+    // a SIGSYS is queued. Make it ENOSYS, and note that the signal is dealt
+    // with. (Taken for the guest's own refused call, it had the dispatcher
+    // make the same step again, forever: mq_open.)
+    void answer_refused_step(::pid_t w) {
+        struct { std::uint64_t off; std::uint32_t flags; std::int32_t nr; } ask{0, 0, 8};
+        siginfo_t q[8]{};
+        const long n = ::syscall(SYS_ptrace, 0x4209L /*PTRACE_PEEKSIGINFO*/, static_cast<long>(w), &ask, q);
+        for (long i = 0; i < n; ++i) {
+            if (q[i].si_signo != SIGSYS || q[i].si_code != 1 /*SYS_SECCOMP*/ || q[i].si_syscall == -1) continue;
+            Regs r{};
+            if (!Regs::fetch(w, r)) return;
+            r.set_ret(-ENOSYS);
+            if (r.store(w)) tasks_[w].step_refused = true;
+            return;
+        }
+    }
+    [[nodiscard]] bool step_refusal_seen(::pid_t w) {
+        const auto it = tasks_.find(w);
+        return it != tasks_.end() && std::exchange(it->second.step_refused, false);
+    }
+
     // The init of a pid namespace is spared what it has no handler for: the
     // kernel drops such a signal as it would deliver it (SIGNAL_UNKILLABLE),
     // and here the host's kernel doesn't know this process is an init. A
@@ -4313,6 +4800,8 @@ private:
     std::chrono::steady_clock::time_point last_poll_{};
     std::function<void(::pid_t, std::int32_t, int)> on_exit_;
     std::function<void()> flush_events_;
+    std::function<void(::pid_t)> on_exec_;
+    std::function<void(::pid_t)> on_fork_;
     int chld_fd_{-1};
     [[nodiscard]] bool booting(::pid_t w) const {
         return (w == root_pid_ && !booted_root_) || bootstrapping_.count(w) != 0;
@@ -4345,12 +4834,15 @@ public:
     // Called for every process that exits: (host pid, guest pid, status).
     void set_on_exit(std::function<void(::pid_t, std::int32_t, int)> f) { on_exit_ = std::move(f); }
     void set_flush_events(std::function<void()> f) { flush_events_ = std::move(f); }
+    // Called with a task that forked without a trapped call, stopped at it.
+    void set_on_fork(std::function<void(::pid_t)> f) { on_fork_ = std::move(f); }
+    // Called with a task that has just exec'd, still stopped at it.
+    void set_on_exec(std::function<void(::pid_t)> f) { on_exec_ = std::move(f); }
     void request_stop() { stop_requested_ = true; }
-    // The current call was refused by the host: only a virtualized answer
-    // can complete it.
+    // The host refuses the current call: whatever is done for it, it can't run.
     [[nodiscard]] bool refused_call() const {
         auto it = tasks_.find(cur_);
-        return it != tasks_.end() && it->second.refused;
+        return it != tasks_.end() && it->second.banned;
     }
     // Graceful stop: SIGTERM everything, SIGKILL what's left after the grace.
     void shutdown() { if (!draining_) begin_drain(); }
@@ -4373,8 +4865,11 @@ private:
     bool seccomp_{false};          // trap filter active -> drive with PTRACE_CONT
     int base_opts_{0};             // linuxity's own ptrace options on every task
     std::unordered_map<::pid_t, Task> tasks_;
+    Colocate colo_;
+    bool born_narrow_{false};      // the last launch()'s child was forked on the supervisor's one CPU
 #include "linuxity/runtime/linux/guest_ptrace.inc"
 #include "linuxity/runtime/linux/inguest.inc"
+#include "linuxity/runtime/linux/uring.inc"
 
 };
 

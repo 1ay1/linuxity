@@ -2,7 +2,7 @@
 # scenario: memory
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 mmap = 1 | anonymous 4 pages
 mmap = 1 | the mapping is readable and writable
 mmap = 1 | a second anonymous page

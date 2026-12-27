@@ -13,6 +13,7 @@
 //   zxdg_output_manager_v1       logical output geometry (layout-aware apps)
 //   wp_content_type_v1           accepted; a hint we don't act on yet
 #include "compositor.hpp"
+#include "us_keys.hpp"
 
 #include <algorithm>
 #include <random>
@@ -249,6 +250,76 @@ private:
     Compositor* comp_;
 };
 
+// -- idle inhibit ------------------------------------------------------------------------
+//
+// zwp_idle_inhibit_manager_v1: a player keeps the screen from dimming while
+// its window shows a film. The host is told per window; it counts for as
+// long as the inhibitor lives and its surface has a window.
+
+class IdleInhibitor final : public Object<ZwpIdleInhibitorV1> {
+public:
+    IdleInhibitor(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::weak_ptr<Surface> s)
+        : Object(c, v, id), comp_(&comp), surface_(std::move(s)) { set(true); }
+protected:
+    void request(std::uint16_t, wire::Args&) override {}
+    void on_destroy() override { set(false); }
+private:
+    void set(bool on) {
+        const auto s = surface_.lock();
+        ShellSurface* w = s ? comp_->window_of(s.get()) : nullptr;
+        if (w && w->window()) w->window()->set_keep_awake(on);
+    }
+    Compositor* comp_;
+    std::weak_ptr<Surface> surface_;
+};
+
+class IdleInhibitManager final : public Object<ZwpIdleInhibitManagerV1> {
+public:
+    IdleInhibitManager(Client& c, std::uint32_t v, ObjectId id, Compositor& comp) : Object(c, v, id), comp_(&comp) {}
+protected:
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != ZwpIdleInhibitManagerV1::Req::create_inhibitor) return;
+        (void)client().create<IdleInhibitor>(a.new_id(0), version(), *comp_, client().get<Surface>(a.obj(1)));
+    }
+private:
+    Compositor* comp_;
+};
+
+// -- X11 ---------------------------------------------------------------------------------
+//
+// linuxity_x11_v1 (third_party/wayland-protocols/linuxity-x11.xml): an X
+// screen that is one window here is, to us, "Xwayland on :N". The X window
+// manager of the environment (src/guest/linuxity-x11.c) says what is on it.
+
+class X11 final : public Object<LinuxityX11V1> {
+public:
+    X11(Client& c, std::uint32_t v, ObjectId id, Compositor& comp) : Object(c, v, id), comp_(&comp) {}
+protected:
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != LinuxityX11V1::Req::describe) return;
+        const std::uint32_t display = a.u(0);
+        // The window: the one this window manager described as that display
+        // before, else the newest that calls itself that and is nobody's yet
+        // (two environments may each have a :0; each has its own manager).
+        const std::string was = "Xwayland on :" + std::to_string(display);
+        Toplevel* mine = nullptr;
+        Toplevel* fresh = nullptr;
+        for (const auto& w : comp_->windows()) {
+            Toplevel* t = w->toplevel();
+            if (!t) continue;
+            if (t->x11_owner == client().serial_no() && t->x11_display == display + 1) mine = t;
+            else if (t->x11_owner == 0 && t->title() == was) fresh = t;
+        }
+        Toplevel* t = fresh ? fresh : mine;      // (a new server on the display: the old window is going)
+        if (!t) return;
+        t->x11_owner = client().serial_no();
+        t->x11_display = display + 1;
+        t->describe(a.str(1), a.str(2), Size{a.i(3), a.i(4)});
+    }
+private:
+    Compositor* comp_;
+};
+
 // -- text input -------------------------------------------------------------------------------
 //
 // One text_input per client seat binding. The focused client's text_input
@@ -264,6 +335,7 @@ struct TextInputState {
     std::vector<std::weak_ptr<TextInput>> inputs;
     std::weak_ptr<TextInput> active;      // enabled, on the focused surface
     std::weak_ptr<Surface> focus;
+    bool asked{false};                    // this refresh is for an `enable`
     void focus_changed(Surface* now);
     void refresh_host();
 };
@@ -275,15 +347,19 @@ public:
 
     bool enabled{false};
     std::optional<Rect> cursor;           // surface-local
+    bool terminal{false};                 // it says it is one
+    bool composing{false};                // it shows a preedit
     std::uint32_t commits{0};
     std::weak_ptr<Surface> entered;
 
     void preedit(const std::string& text, std::int32_t b, std::int32_t e) {
+        composing = !text.empty();
         if (text.empty()) send(ZwpTextInputV3::Ev::preedit_string, wire::Null{}, 0, 0);
         else send(ZwpTextInputV3::Ev::preedit_string, text, b, e);
         send(ZwpTextInputV3::Ev::done, commits);
     }
     void commit_text(const std::string& text) {
+        composing = false;
         send(ZwpTextInputV3::Ev::preedit_string, wire::Null{}, 0, 0);
         send(ZwpTextInputV3::Ev::commit_string, text);
         send(ZwpTextInputV3::Ev::done, commits);
@@ -295,15 +371,20 @@ protected:
         switch (op) {
             case R::enable: pending_enabled_ = true; pending_cursor_.reset(); break;
             case R::disable: pending_enabled_ = false; break;
+            case R::set_content_type:
+                terminal = a.u(1) == 13 /*purpose: terminal*/;
+                break;
             case R::set_cursor_rectangle: pending_cursor_ = Rect{a.i(0), a.i(1), a.i(2), a.i(3)}; break;
             case R::commit:
                 ++commits;
+                // (an app says so again when its field is clicked again)
+                state_->asked = pending_enabled_.value_or(false);
                 if (pending_enabled_) enabled = *pending_enabled_;
                 if (pending_cursor_) cursor = pending_cursor_;
                 pending_enabled_.reset();
                 state_->refresh_host();
                 break;
-            default: break;   // surrounding text, content type, change cause: hints
+            default: break;   // surrounding text, change cause: hints
         }
     }
     void on_destroy() override {
@@ -362,7 +443,9 @@ void TextInputState::refresh_host() {
             const auto o = sw->origin_of(s);
             r = want->cursor->moved(o.value_or(Point{}));
         }
+        sw->window()->set_text_terminal(want->terminal);
         sw->window()->set_text_input(r.value_or(Rect{0, 0, 1, 1}));
+        if (std::exchange(asked, false)) sw->window()->text_input_asked();
     }
 }
 
@@ -463,9 +546,17 @@ void bind_extra_globals(Compositor& comp) {
         auto x = wex.lock();
         if (auto t = x ? x->text->active.lock() : nullptr) t->preedit(text, b, e);
     };
-    comp.on_text_commit = [wex](std::string text) {
+    comp.on_text_commit = [wex](const std::string& text) {
         auto x = wex.lock();
-        if (auto t = x ? x->text->active.lock() : nullptr) t->commit_text(text);
+        auto t = x ? x->text->active.lock() : nullptr;
+        // Plain characters go to a terminal as the keys they are: foot drops
+        // committed text that crosses with a commit of its own, which it makes
+        // whenever its cursor moves.
+        if (t && t->terminal && !t->composing &&
+            std::ranges::all_of(text, [](char c) { return us_key(static_cast<unsigned char>(c)).has_value(); }))
+            return false;
+        if (t) t->commit_text(text);
+        return t != nullptr;
     };
 
     Server& s = comp.server();
@@ -481,6 +572,12 @@ void bind_extra_globals(Compositor& comp) {
     });
     s.add_global<XdgSystemBellV1>(1, [&comp](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<SystemBell>(id, v, comp);
+    });
+    s.add_global<ZwpIdleInhibitManagerV1>(1, [&comp](Client& c, std::uint32_t v, ObjectId id) {
+        (void)c.create<IdleInhibitManager>(id, v, comp);
+    });
+    s.add_global<LinuxityX11V1>(1, [&comp](Client& c, std::uint32_t v, ObjectId id) {
+        (void)c.create<X11>(id, v, comp);
     });
     s.add_global<ZwpTextInputManagerV3>(1, [ex](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<TextInputManager>(id, v, ex->text);

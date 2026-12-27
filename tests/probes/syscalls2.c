@@ -275,6 +275,9 @@ int main(void) {
         const long rd = LX_SYS3(SYS_syslog, 3 /*READ_ALL*/, klog, sizeof klog);
         lx_emit("syslog", rd > 0 ? 1 : rd, "READ_ALL returns records");
     }
+    // reboot with no magic numbers at all: refused whoever asks (EPERM
+    // without CAP_SYS_BOOT, EINVAL with it), and nothing restarts.
+    lx_emit("reboot", LX_SYS3(SYS_reboot, 0, 0, 0), "no magic numbers is refused");
     // Connecting to a socket that is not there must be refused. WHICH
     // refusal depends on the namespace: a filesystem socket gives ENOENT
     // (no such path), but where the host forbids filesystem binds --
@@ -356,7 +359,7 @@ int main(void) {
             }
             char what[96];
             snprintf(what, sizeof what, "event %d of create, write, close (record %d, named %d)", k, kind, named);
-            lx_emit("fanotify_mark", (long)mask, what);
+            lx_emit("fanotify_mark", (g < 0) ? g : (long)mask, what);
         }
         LX_SYS3(SYS_mkdirat, AT_FDCWD, DIR "/fand", 0700);
         LX_SYS4(SYS_renameat, AT_FDCWD, DIR "/fan", AT_FDCWD, DIR "/fan2");
@@ -373,8 +376,8 @@ int main(void) {
             all |= mask;
             at += len;
         }
-        lx_emit("fanotify_mark", (long)all, "mkdir, rename, unlink and rmdir, together");
-        lx_emit("fanotify_mark", count, "in so many events");
+        lx_emit("fanotify_mark", (g < 0) ? g : (long)all, "mkdir, rename, unlink and rmdir, together");
+        lx_emit("fanotify_mark", (g < 0) ? g : count, "in so many events");
         if (g >= 0) LX_SYS1(SYS_close, g);
     }
 
@@ -385,8 +388,8 @@ int main(void) {
     {
         static char got[16];
         const long ring = LX_SYS2(SYS_keyctl, 1 /*JOIN_SESSION_KEYRING*/, 0);
-        const int none = ring < 0;
         const long key = LX_SYS5(SYS_add_key, "user", "lx-probe", "abc", 3, -3 /*session*/);
+        const int none = ring < 0 || key == -13 /*EACCES: SELinux lets one join, and keep nothing*/;
         lx_emit("add_key", none || (key > 0 && LX_SYS5(SYS_add_key, "user", 0, "abc", 3, -3) < 0),
                 "a key in our own session keyring; one with no name is refused");
         lx_emit("request_key", none || (LX_SYS4(SYS_request_key, "user", "lx-probe", 0, 0) == key &&
@@ -435,6 +438,12 @@ int main(void) {
         static unsigned long long no_map[9];
         lx_emit("bpf", LX_SYS3(SYS_bpf, 0 /*MAP_CREATE*/, no_map, sizeof no_map) < 0, "a map of no type is refused");
         lx_emit("perf_event_open", LX_SYS5(SYS_perf_event_open, 0, 0, -1, -1, 0) < 0, "a counter with no attributes is refused");
+        // a ring where there is io_uring, ENOSYS (or EPERM) where there isn't:
+        // what holds either way is what is refused
+        static unsigned params[30];
+        lx_emit("io_uring_setup", LX_SYS2(SYS_io_uring_setup, 0, params) < 0, "a ring of no entries is refused");
+        lx_emit("io_uring_enter", LX_SYS6(SYS_io_uring_enter, -1, 1, 0, 0, 0, 0) < 0, "nothing is submitted to no ring");
+        lx_emit("io_uring_register", LX_SYS4(SYS_io_uring_register, -1, 0, 0, 0) < 0, "nor registered with one");
     }
 
     // -- landlock ----------------------------------------------------------

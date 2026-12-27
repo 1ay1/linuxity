@@ -3,7 +3,7 @@
 // file looks like to a loader.
 #include <cstdio>
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 
 #include "linuxity/runtime/linux/dso_patch.hpp"
 
@@ -17,6 +17,48 @@ static int fails = 0;
     std::printf("dso_patch: FAIL line %d: %s\n", __LINE__, #cond); ++fails; } } while (0)
 
 namespace {
+template <class T>
+void put(std::vector<unsigned char>& v, std::size_t at, const T& x) { std::memcpy(v.data() + at, &x, sizeof x); }
+template <class T>
+T get(const std::vector<unsigned char>& v, std::size_t at) { T x; std::memcpy(&x, v.data() + at, sizeof x); return x; }
+
+// One executable segment (the whole file, from offset 0) holding `code` at
+// 0x200, as a shared object.
+std::vector<unsigned char> elf_with(const std::vector<unsigned char>& code) {
+    std::vector<unsigned char> f(0x1000, 0x90);
+    dso::detail::Ehdr eh{};
+    std::memcpy(eh.ident, "\177ELF\2\1\1", 7);
+    eh.type = 3;
+    eh.machine = dso::kMachine;
+    eh.version = 1;
+    eh.phoff = 64;
+    eh.ehsize = 64;
+    eh.phentsize = 56;
+    eh.phnum = 2;
+    put(f, 0, eh);
+    put(f, 64, dso::detail::Phdr{6 /*PHDR*/, 4, 64, 64, 64, 112, 112, 8});
+    put(f, 64 + 56, dso::detail::Phdr{1 /*LOAD*/, 5, 0, 0, 0, 0x1000, 0x1000, 0x1000});
+    std::memcpy(f.data() + 0x200, code.data(), code.size());
+    return f;
+}
+
+// A segment's zeros become bytes of the file, up to the end of its page.
+void check_bss() {
+    std::vector<unsigned char> img(0x1800, 0xee);
+    std::vector<dso::detail::Phdr> ph = {{1, 5, 0, 0, 0, 0x1000, 0x1000, 0x1000},
+                                         {1, 6, 0x1000, 0x1000, 0x1000, 0x500, 0x900, 0x1000}};
+    CHECK(dso::detail::bss_to_file(img, ph));
+    CHECK(ph[0].filesz == 0x1000 && ph[1].filesz == 0x900 && ph[1].memsz == 0x900);
+    CHECK(img.size() == dso::detail::up(0x1900, dso::kAlign));
+    CHECK(img[0x14ff] == 0xee);
+    for (std::size_t i = 0x1500; i < img.size(); ++i)
+        if (img[i] != 0) { CHECK(!"zero to the end of the page"); break; }
+    // no room: another segment's bytes stand right after
+    ph = {{1, 6, 0, 0, 0, 0x500, 0x900, 0x1000}, {1, 5, 0x600, 0x10600, 0x10600, 0x100, 0x100, 0x1000}};
+    CHECK(!dso::detail::bss_to_file(img, ph));
+}
+
+#if defined(__x86_64__)
 // `pre` (three bytes or more) then the five bytes and a syscall
 bool site(std::vector<unsigned char> pre, std::vector<unsigned char> five, std::uint32_t* nr = nullptr) {
     std::vector<unsigned char> b = std::move(pre);
@@ -30,34 +72,101 @@ bool site(std::vector<unsigned char> pre, std::vector<unsigned char> five, std::
     return ok;
 }
 bool wants(std::uint32_t nr) { return nr == 257 || nr == 39 || nr == 3; }
+#else
+bool wants(std::uint32_t nr) { return nr == 56 || nr == 172 || nr == 57; }
 
-template <class T>
-void put(std::vector<unsigned char>& v, std::size_t at, const T& x) { std::memcpy(v.data() + at, &x, sizeof x); }
-template <class T>
-T get(const std::vector<unsigned char>& v, std::size_t at) { T x; std::memcpy(&x, v.data() + at, sizeof x); return x; }
-
-// One executable segment (the whole file, from offset 0) holding `code` at
-// 0x200, as a shared object.
-std::vector<unsigned char> elf_with(const std::vector<unsigned char>& code) {
-    std::vector<unsigned char> f(0x1000, 0x90);
-    dso::detail::Ehdr eh{};
-    std::memcpy(eh.ident, "\177ELF\2\1\1", 7);
-    eh.type = 3;
-    eh.machine = 62;
-    eh.version = 1;
-    eh.phoff = 64;
-    eh.ehsize = 64;
-    eh.phentsize = 56;
-    eh.phnum = 2;
-    put(f, 0, eh);
-    put(f, 64, dso::detail::Phdr{6 /*PHDR*/, 4, 64, 64, 64, 112, 112, 8});
-    put(f, 64 + 56, dso::detail::Phdr{1 /*LOAD*/, 5, 0, 0, 0, 0x1000, 0x1000, 0x1000});
-    std::memcpy(f.data() + 0x200, code.data(), code.size());
-    return f;
+std::vector<unsigned char> words(std::initializer_list<std::uint32_t> w) {
+    std::vector<unsigned char> b(w.size() * 4);
+    std::memcpy(b.data(), w.begin(), b.size());
+    return b;
 }
+// where a branch (b, bl) at `at` goes
+std::uint64_t goes(std::uint64_t at, std::uint32_t w) {
+    return at + static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(w << 6) >> 6) * 4);
+}
+// what a load from near the pc (ldr, adr of an aligned address) at `at` names
+std::uint64_t names(std::uint64_t at, std::uint32_t w) {
+    return at + static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(w << 8) >> 13) * 4);
+}
+#endif
 }  // namespace
 
+#if defined(__aarch64__)
 int main() {
+    // -- what can move ------------------------------------------------------
+    CHECK(dso::movable(0xd2800708u));    // mov x8, #56
+    CHECK(dso::movable(0xaa0103e8u));    // mov x8, x1
+    CHECK(dso::movable(0x93407c00u));    // sxtw x0, w0
+    CHECK(dso::movable(0xf94007e8u));    // ldr x8, [sp, #8]
+    CHECK(dso::movable(0xa94117e4u));    // ldp x4, x5, [sp, #16]
+    CHECK(dso::movable(0x910043e1u));    // add x1, sp, #16
+    CHECK(!dso::movable(0x10000001u));   // adr x1, .
+    CHECK(!dso::movable(0x90000001u));   // adrp x1, .
+    CHECK(!dso::movable(0x58000041u));   // ldr x1, .+8
+    CHECK(!dso::movable(0x14000002u));   // b
+    CHECK(!dso::movable(0x54000040u));   // b.eq
+    CHECK(!dso::movable(0xb4000040u));   // cbz x0
+    CHECK(!dso::movable(0xd65f03c0u));   // ret
+    CHECK(!dso::movable(0x885ffc20u));   // ldaxr
+    CHECK(!dso::movable(dso::kSvc));
+    check_bss();
+
+    // -- a rewritten file -----------------------------------------------------
+    const std::vector<unsigned char> boot(64, 0);
+    const auto code = words({
+        0xd2800708u, 0xd4000001u, 0xd65f03c0u,                // 0x200: openat
+        0xd2800808u, 0xd4000001u, 0xd65f03c0u,                // 0x20c: write, not wanted
+        0xd2800728u, 0xaa0103e0u, 0xd4000001u, 0xd65f03c0u,   // 0x218: close; the mov before the svc is of an argument
+        0xaa0103e8u, 0xaa0203e0u, 0xd4000001u, 0xd65f03c0u,   // 0x228: whichever call x1 names
+        0xd2800708u, 0x10000001u, 0xd4000001u});              // 0x238: adr can't move
+    for (const bool loader : {false, true}) {
+        std::vector<unsigned char> img = elf_with(code);
+        const std::vector<unsigned char> before = img;
+        dso::Rewritten rw;
+        CHECK(dso::rewrite(img, boot, loader, wants, rw));
+        CHECK(rw.sites == 3 && rw.tail_off == dso::kAlign);
+        const std::uint64_t v = rw.tail_off;
+        const auto eh = get<dso::detail::Ehdr>(img, 0);
+        CHECK(eh.phoff == v && eh.phnum == 4);
+        const auto text = get<dso::detail::Phdr>(rw.tail, 2 * 56);
+        const auto data = get<dso::detail::Phdr>(rw.tail, 3 * 56);
+        CHECK(text.flags == 5 && text.vaddr == v && text.offset == v && data.flags == 6 && data.vaddr == v + text.memsz);
+        CHECK(text.align == dso::kAlign && data.vaddr % dso::kAlign == 0);
+        CHECK(get<std::uint32_t>(rw.tail, data.offset - v) == 0);
+        std::vector<unsigned char> undone = img;
+        for (const std::size_t at : {0x200u, 0x21cu, 0x22cu}) {
+            const std::uint64_t stub = goes(at, get<std::uint32_t>(img, at));
+            CHECK(stub > v && stub + dso::kStubLen <= v + text.memsz);
+            const auto w = [&](std::size_t i) { return get<std::uint32_t>(rw.tail, stub - v + i * 4); };
+            CHECK(w(0) == get<std::uint32_t>(before, at));               // the instruction it replaced
+            CHECK(names(stub + 8, w(2)) == data.vaddr && names(stub + 56, w(14)) == data.vaddr);
+            CHECK(names(stub + 48, w(12)) == data.vaddr);
+            CHECK(goes(stub + 36, w(9)) == at + 8);                      // answered: past the call
+            CHECK(goes(stub + 44, w(11)) == at + 4);                     // not: the call itself
+            const std::uint64_t entry = names(stub + 20, w(5));
+            CHECK(get<std::uint64_t>(rw.tail, entry - v) ==
+                  dso::fixed_base() + (loader ? LX_IG_ENTRY_LOADER_OFF : LX_IG_ENTRY_OFF));
+            const std::uint64_t start = goes(stub + 52, w(13));
+            CHECK(get<std::uint64_t>(rw.tail, start - v + 8) == dso::fixed_base());
+            std::memcpy(undone.data() + at, before.data() + at, 4);
+        }
+        // nothing else in the code moved
+        CHECK(std::memcmp(undone.data() + 0x200, before.data() + 0x200, 0xe00) == 0);
+    }
+    {
+        std::vector<unsigned char> img = elf_with(words({0xd2800808u, 0xd4000001u}));
+        const std::vector<unsigned char> before = img;
+        dso::Rewritten rw;
+        CHECK(dso::rewrite(img, boot, false, wants, rw) && rw.sites == 0 && img == before);
+        img[18] = 62;   // x86-64
+        CHECK(!dso::rewrite(img, boot, false, wants, rw));
+    }
+    if (fails == 0) std::printf("dso_patch: ok\n");
+    return fails ? 1 : 0;
+}
+#else
+int main() {
+    check_bss();
     // -- what is a site -----------------------------------------------------
     std::uint32_t nr = 0;
     CHECK(site({0x49, 0x89, 0xca}, {0xb8, 0x01, 0x01, 0x00, 0x00}, &nr) && nr == 257);   // mov %rcx,%r10; mov $257,%eax
@@ -168,10 +277,11 @@ int main() {
     if (fails == 0) std::printf("dso_patch: ok\n");
     return fails ? 1 : 0;
 }
+#endif
 
 #else
 int main() {
-    std::printf("dso_patch: ok (libraries are rewritten on x86-64 Linux only)\n");
+    std::printf("dso_patch: ok (libraries are rewritten on Linux only)\n");
     return 0;
 }
 #endif

@@ -43,6 +43,9 @@ struct Options {
 
     // display: give the guest a Wayland compositor (display_attach.hpp)
     bool wayland{true};
+    // ...and it is linuxity's own (not a desktop's): then X11 programs get a
+    // display from us too (the instance runs linuxity-x11, src/guest)
+    bool own_display{false};
 
     // compat / debug (become the LINUXITY_* variables the runtime reads)
     bool emulate_fifos{false}, emulate_sysv{false}, emulate_nl80211{false}, emulate_hardlinks{false};

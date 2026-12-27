@@ -39,6 +39,12 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -259,6 +265,93 @@ inline void host_entries(const std::string& p, std::vector<VirtualDirent>& e) {
     }
     ::closedir(d);
 }
+
+#if defined(__linux__)
+// An attribute of a network device under /sys that the host shows but won't
+// let us read (Android's SELinux), from where it does say: the interface
+// ioctls and /proc/net/dev. Empty: not one of those, or it says nowhere.
+inline std::string net_attr(std::string_view path) {
+    const std::size_t at = path.rfind("/net/");
+    if (at == std::string_view::npos) return {};
+    path.remove_prefix(at + 5);
+    const std::size_t cut = path.find('/');
+    if (cut == 0 || cut == std::string_view::npos || cut >= IFNAMSIZ) return {};
+    const std::string ifname{path.substr(0, cut)};
+    std::string_view attr = path.substr(cut + 1);
+    if (attr.starts_with("statistics/")) {
+        attr.remove_prefix(11);
+        // the columns of /proc/net/dev; each is a sum some counters go into,
+        // which are 0 here rather than counted twice
+        static constexpr std::string_view kCols[] = {
+            "rx_bytes", "rx_packets", "rx_errors", "rx_dropped", "rx_fifo_errors", "rx_frame_errors",
+            "rx_compressed", "multicast", "tx_bytes", "tx_packets", "tx_errors", "tx_dropped",
+            "tx_fifo_errors", "collisions", "tx_carrier_errors", "tx_compressed"};
+        const auto col = std::find(std::begin(kCols), std::end(kCols), attr);
+        if (col == std::end(kCols)) return "0\n";
+        const std::string all = read_text("/proc/net/dev");
+        for (std::size_t b = 0; b < all.size();) {
+            const std::size_t nl = std::min(all.find('\n', b), all.size());
+            const std::string line = all.substr(b, nl - b);
+            b = nl + 1;
+            const std::size_t colon = line.rfind(':');
+            const std::size_t name = line.find_first_not_of(' ');
+            if (colon == std::string::npos || name > colon || line.compare(name, colon - name, ifname) != 0) continue;
+            const char* p = line.c_str() + colon + 1;
+            for (auto n = col - std::begin(kCols);; --n) {
+                char* e = nullptr;
+                const unsigned long long v = std::strtoull(p, &e, 10);
+                if (e == p) return "0\n";
+                if (n == 0) return std::to_string(v) + "\n";
+                p = e;
+            }
+        }
+        return "0\n";
+    }
+    const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return {};
+    ::ifreq r{};
+    // (the request as its own constant: glibc and bionic disagree on its type)
+    const auto named = [&]() -> ::ifreq* {
+        r = {};
+        std::memcpy(r.ifr_name, ifname.data(), ifname.size());
+        return &r;
+    };
+#define LX_ASK(req) (::ioctl(s, req, named()) == 0)
+    std::string out;
+    if (attr == "mtu") { if (LX_ASK(SIOCGIFMTU)) out = std::to_string(r.ifr_mtu); }
+    else if (attr == "ifindex" || attr == "iflink") { if (LX_ASK(SIOCGIFINDEX)) out = std::to_string(r.ifr_ifindex); }
+    else if (attr == "tx_queue_len") { if (LX_ASK(SIOCGIFTXQLEN)) out = std::to_string(r.ifr_qlen); }
+    else if (attr == "type" || attr == "address" || attr == "addr_len" || attr == "broadcast") {
+        if (LX_ASK(SIOCGIFFLAGS) && (r.ifr_flags & IFF_LOOPBACK))
+            out = attr == "type" ? "772" : attr == "addr_len" ? "6" : "00:00:00:00:00:00";
+        else if (LX_ASK(SIOCGIFHWADDR)) {
+            const auto* m = reinterpret_cast<const unsigned char*>(r.ifr_hwaddr.sa_data);
+            char b[24];
+            std::snprintf(b, sizeof b, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+            const bool ether = r.ifr_hwaddr.sa_family == ARPHRD_ETHER;
+            if (attr == "type") out = std::to_string(r.ifr_hwaddr.sa_family);
+            else if (ether && attr == "address") out = b;
+            else if (ether) out = attr == "addr_len" ? "6" : "ff:ff:ff:ff:ff:ff";
+        }
+    } else if (attr == "flags" || attr == "operstate" || attr == "carrier" || attr == "dormant") {
+        if (LX_ASK(SIOCGIFFLAGS)) {
+            const auto f = static_cast<unsigned short>(r.ifr_flags);
+            if (attr == "flags") {
+                // (RUNNING is worked out for the ioctl; the file has the device's own bits)
+                char b[16];
+                std::snprintf(b, sizeof b, "0x%x", f & ~static_cast<unsigned>(IFF_RUNNING));
+                out = b;
+            } else if (attr == "operstate")
+                out = f & IFF_LOOPBACK ? "unknown" : f & IFF_RUNNING ? "up" : "down";
+            else if (attr == "dormant") out = "0";
+            else if (f & IFF_UP) out = f & IFF_RUNNING ? "1" : "0";
+        }
+    }
+#undef LX_ASK
+    ::close(s);
+    return out.empty() ? out : out + "\n";
+}
+#endif
 
 inline long read_long(const char* p) {
     std::FILE* f = host::fopen_cloexec(p, "r");
@@ -918,7 +1011,21 @@ make_sysfs(const kernel::MachineSpec& mach) {
                         vf.redirect_host = hp;
                         return ok(std::move(vf));
                     }
-                    return err<VirtualFile>(errno == EACCES ? Errno::eacces : Errno::enoent);
+                    if (errno != EACCES) return err<VirtualFile>(Errno::enoent);
+                    // Not even its stat is to be had, which no Linux refuses
+                    // for a file in a directory it lists, and programs aren't
+                    // ready for (btop ended on it).
+#if defined(__linux__)
+                    if (auto t = net_attr(abs); !t.empty()) return ok(text(std::move(t)));
+#endif
+                    std::vector<VirtualDirent> beside;
+                    host_entries(parent, beside);
+                    const std::string_view leaf = abs.substr(parent.size() + 1);
+                    if (std::none_of(beside.begin(), beside.end(), [&](const VirtualDirent& x) { return x.name == leaf; }))
+                        return err<VirtualFile>(Errno::enoent);
+                    VirtualFile vf;
+                    vf.refused = true;
+                    return ok(std::move(vf));
                 }
             }
         }

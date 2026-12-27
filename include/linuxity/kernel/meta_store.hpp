@@ -89,6 +89,7 @@ public:
         upper_ = std::move(upper_dir);
         if (upper_.empty()) return;
         journal_path_ = upper_ + "/.linuxity-meta";
+        if (compact) JournalTail::mend(journal_path_);
         const std::size_t lines = replay();
         // Root-only: drop records the host inode already satisfies (written
         // by older versions before set_mode checked the landed mode), and a
@@ -161,6 +162,21 @@ public:
     static constexpr std::string_view kScratch = "/.linuxity-fs";
     void set_key(std::function<std::string(const std::string&)> f) { key_ = std::move(f); }
     [[nodiscard]] bool has_key() const noexcept { return static_cast<bool>(key_); }
+
+    // Many changes at once: while one of these lives, the journal is read
+    // once and written to once, not for each.
+    class Batch {
+    public:
+        explicit Batch(MetaStore& m) : m_{m} { m_.catch_up(); m_.batch_ = this; }
+        ~Batch() { m_.batch_ = nullptr; if (fp) std::fclose(fp); }
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+    private:
+        friend class MetaStore;
+        [[nodiscard]] bool open() { return fp || (fp = std::fopen(m_.journal_path_.c_str(), "a")); }
+        MetaStore& m_;
+        std::FILE* fp{nullptr};
+    };
 
     // Record a guest chmod: the guest-intended permission bits (07777 mask;
     // file-type bits are ignored). Idempotent per path.
@@ -383,6 +399,7 @@ public:
     }
 
 private:
+    Batch* batch_{nullptr};
     [[nodiscard]] const std::string& named(const std::string& path, std::string& buf) const {
         if (!key_) return path;
         buf = key_(path);
@@ -405,6 +422,7 @@ private:
     void append(const std::string& path, const MetaRecord& r) {
         if (changed_) changed_->push_back(path);
         if (!journaled(path)) return;
+        if (batch_ && batch_->open()) { write_line(batch_->fp, path, r); return; }
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
         write_line(fp, path, r);
@@ -430,7 +448,9 @@ private:
     // record for the path. This keeps append-only journaling accurate across
     // unlink/rmdir/rename without ever rewriting the file.
     void append_tombstone(const std::string& path) {
+        if (changed_) changed_->push_back(path);
         if (!journaled(path)) return;
+        if (batch_ && batch_->open()) { std::fprintf(batch_->fp, "0 0 0 255 %s\n", path.c_str()); return; }
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
         std::fprintf(fp, "0 0 0 255 %s\n", path.c_str());
@@ -440,6 +460,7 @@ private:
     // Fold in what other processes appended (kernel/journal_tail.hpp: one
     // stat when nothing changed; a replaced journal is read whole).
     void catch_up() const {
+        if (batch_) return;   // done as it began
         (void)tail_.follow([this] { table_.clear(); },
                            [this](std::string_view l) { apply_line(l); });
     }
@@ -499,7 +520,7 @@ private:
         std::FILE* fp = std::fopen(tmp.c_str(), "w");
         if (!fp) return;
         for (const auto& [path, r] : table_) write_line(fp, path, r);
-        if (std::fclose(fp) == 0) host::rename(tmp.c_str(), journal_path_.c_str());
+        if (host::close_synced(fp)) host::rename(tmp.c_str(), journal_path_.c_str());
         else std::remove(tmp.c_str());
         // the table IS this file now: don't re-read it as someone else's
         tail_.adopt();

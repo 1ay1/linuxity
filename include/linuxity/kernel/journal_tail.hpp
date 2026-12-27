@@ -24,8 +24,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include "linuxity/kernel/call_clock.hpp"
 
@@ -72,6 +74,27 @@ public:
     std::size_t reload(Reset&& reset, Line&& line) {
         pos_ = 0; ino_ = 0; looked_ = 0;
         return follow(std::forward<Reset>(reset), std::forward<Line>(line));
+    }
+
+    // Cut off what a power cut or a full disk left after the last whole line:
+    // half a line, or zeroes. Left there, the next line written is glued to
+    // the half (another path altogether), and nothing after a zero is ever
+    // read: files deleted since would be back. Only before anybody appends.
+    static void mend(const std::string& path) {
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return;
+        char buf[4096];
+        long long size = 0, whole = 0, zero = -1;
+        for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0; size += static_cast<long long>(n))
+            for (std::size_t k = 0; k < n && zero < 0; ++k) {
+                const long long at = size + static_cast<long long>(k);
+                if (buf[k] == '\0') zero = at;
+                else if (buf[k] == '\n') whole = at + 1;
+            }
+        std::fclose(f);
+        if (whole == size) return;
+        std::error_code ec;
+        std::filesystem::resize_file(path, static_cast<std::uintmax_t>(whole), ec);
     }
 
     // We just rewrote the journal from our own table (compaction): it is

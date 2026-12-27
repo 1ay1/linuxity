@@ -116,6 +116,10 @@ public:
             trap_.set_flush_events([&] { locked([&] { apply_proc_events(); }); });
         if constexpr (requires { trap_.ig_setup(kernel_, sys); })
             locked([&] { trap_.ig_setup(kernel_, sys); });
+        if constexpr (requires { trap_.set_on_fork({}); })
+            trap_.set_on_fork([&](auto tid) { locked([&] { trap_.ig_forked(tid, kernel_); apply_proc_events(); }); });
+        if constexpr (requires { trap_.set_on_exec({}); })
+            trap_.set_on_exec([&](auto tid) { locked([&] { apply_proc_events(); trap_.ig_mail(tid, kernel_, sys); }); });
         // A backend that answers inotify itself (kernel/fsnotify.hpp) hears
         // every call's final result, so the dispatcher's planned events are
         // emitted exactly when the call succeeded.
@@ -140,6 +144,7 @@ public:
                 trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active());
             }
             if (!still_running) {
+                if constexpr (requires { trap_.ig_take_names(kernel_); }) locked([&] { trap_.ig_take_names(kernel_); });
                 cleanup_temps();
                 if constexpr (requires { trap_.ig_report(); }) if (prof_.on) trap_.ig_report();
                 prof_.report();
@@ -159,7 +164,17 @@ public:
 
             // The dispatcher classifies the trapped syscall: service it from
             // our subsystems, forward it to the host kernel, or exit.
+            // (an io_uring entry may ask to be served as an identity its ring
+            // has on record: the caller is that for the length of the call)
+            kernel::Creds* as_who = nullptr;
+            if constexpr (requires { trap_.uring_persona(); })
+                if ((as_who = trap_.uring_persona())) locked([&] { sys.swap_identity(*as_who); });
             abi::Outcome o = locked([&] { return sys.dispatch(f.regs); });
+            if (as_who) locked([&] { sys.swap_identity(*as_who); });
+            // io_uring is the host's, given out by the backend that has one
+            if constexpr (requires { trap_.uring_call(f.regs, kernel_, sys); })
+                if (const auto u = locked([&] { return trap_.uring_call(f.regs, kernel_, sys); }))
+                    o = u->forward ? abi::Outcome::forward() : abi::Outcome::value(u->ret);
             if constexpr (requires { trap_.set_strict(::pid_t{}); trap_.current_tid(); })
                 if (locked([&] { return sys.take_strict(); })) trap_.set_strict(trap_.current_tgid());
             // a socket filter attached by this very call has to see what the
@@ -208,10 +223,11 @@ public:
             // publish what the call changed to the in-guest handler
             if constexpr (runtime::AnswersInGuest<T, K, decltype(sys)>)
                 locked([&] { trap_.ig_after_dispatch(f.regs, kernel_, sys); });
-            // the host already refused this call, so it can't be forwarded or
-            // redirected; anything but a virtualized answer is ENOSYS
+            // the host refuses this call: what would run it, as it is or with
+            // other arguments, is ENOSYS
             if constexpr (requires { trap_.refused_call(); })
-                if (trap_.refused_call() && !o.template get_if<abi::Virtualize>())
+                if (trap_.refused_call() && (o.template get_if<abi::Forward>() || o.template get_if<abi::Redirect>() ||
+                                             o.template get_if<abi::SockRewrite>() || o.template get_if<abi::ArgRewrite>()))
                     o = abi::Outcome::error(Errno::enosys);
             if (const char* t = trace_env) trace_fate(t, f.regs, o);
             const int o_kind = prof_.on ? static_cast<int>(o.fate().index()) : 0;
@@ -387,15 +403,15 @@ public:
                             if (rc == 0 && rd.created)
                                 locked([&] { sys.note_created(*rd.created, rd.created_dir); });
                             if (rc == 0 && rd.moved)
-                                locked([&] {
-                                    sys.note_moved(rd.moved->first, rd.moved->second);
-                                    if constexpr (requires { trap_.ig_sync(kernel_, sys); })
-                                        trap_.ig_sync(kernel_, sys);
-                                });
+                                locked([&] { sys.note_moved(rd.moved->first, rd.moved->second); });
                             if (rc == 0 && rd.removed)
                                 locked([&] { sys.note_removed(*rd.removed); });
                             if (rc == 0 && rd.linked)
                                 locked([&] { sys.note_linked(rd.linked->first, rd.linked->second); });
+                            // the caller goes on with the names as they now are
+                            if constexpr (requires { trap_.ig_sync(kernel_, sys); })
+                                if (rc == 0 && (rd.created || rd.moved || rd.removed || rd.linked))
+                                    locked([&] { trap_.ig_sync(kernel_, sys); });
                             if constexpr (requires { trap_.set_ret_now(std::int64_t{0}); })
                                 if (rd.force_ret) trap_.set_ret_now(*rd.force_ret);
                             if (!rd.force_ret) note_new_fd(rc);
@@ -859,6 +875,7 @@ private:
     // instead of silently reporting no process events forever.
     bool tasks_ended_{false};   // or started, or anything else
     void apply_proc_events() {
+        if constexpr (requires { trap_.ig_take_names(kernel_); }) trap_.ig_take_names(kernel_);
         // the CLONE_NEW* a spawn carries, on backends that report them
         auto ns_flags_of = [](const auto& e) -> std::uint64_t {
             if constexpr (requires { e.ns_flags; }) return e.ns_flags;
@@ -1063,6 +1080,9 @@ private:
             off += static_cast<std::size_t>(n);
         }
         ::close(fd);
+        // (a full disk: no file, which the open reports, rather than half of one
+        // that reads as a shorter /proc file)
+        if (off < bytes.size()) { ::unlink(tmpl.c_str()); return {}; }
         return tmpl;
     }
 
@@ -1164,16 +1184,19 @@ private:
 
     // Can a child of ours reopen one of our memfds through /proc/<us>/fd/N?
     // Android's SELinux says no (the fd's label isn't the opener's). Asked
-    // once, by a forked child: it runs as the guest will.
+    // once, by a child: it runs as the guest will. (vfork: the child makes
+    // three calls, and a copy of the supervisor's page tables for that was
+    // a tenth of a millisecond of every start.)
     static bool memfd_reopen_ok() {
 #if defined(__linux__)
         static const bool ok = [] {
             const int m = memfd_of({std::byte{'x'}});
             if (m < 0) return false;
             const std::string via = "/proc/" + std::to_string(::getpid()) + "/fd/" + std::to_string(m);
-            const ::pid_t c = ::fork();
+            const char* const path = via.c_str();
+            const ::pid_t c = ::vfork();
             if (c == 0) {
-                const int f = ::open(via.c_str(), O_RDONLY | O_CLOEXEC);
+                const int f = ::open(path, O_RDONLY | O_CLOEXEC);
                 char b = 0;
                 ::_exit(f >= 0 && ::read(f, &b, 1) == 1 && b == 'x' ? 0 : 1);
             }

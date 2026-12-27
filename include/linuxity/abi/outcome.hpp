@@ -277,7 +277,8 @@ struct Raise {
 struct ExecInterp {
     int         path_arg;     // register holding the execve path
     std::string interp_host;  // real host path of the dynamic linker
-    std::string prog_guest;   // guest path of the program
+    std::string prog_guest;   // guest path of the program; empty: interp_host is
+                              // the program itself, run with the caller's argv
 
     // argv tokens spliced BETWEEN the interpreter and the program: a shebang's
     // optional argument, and for a `#!` script whose interpreter is itself

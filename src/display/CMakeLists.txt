@@ -12,6 +12,7 @@ add_library(linuxity_display_core STATIC
     core/seat.cpp
     core/scale.cpp
     core/extras.cpp
+    core/gestures.cpp
     core/compositor.cpp
     core/poll_loop.cpp
     core/soft_compose.cpp)

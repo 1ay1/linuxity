@@ -74,9 +74,11 @@
 #include <unistd.h>
 
 #include "linuxity/abi/wire/fcntl.hpp"
+#include "linuxity/host/real_netns.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/runtime/linux/seccomp_arch.hpp"
 #include "linuxity/runtime/linux/inguest_table.hpp"
+#include "linuxity/runtime/linux/dso_patch.hpp"
 
 namespace lx::runtime {
 
@@ -176,6 +178,7 @@ inline constexpr int kTrappedX86_64[] = {
     251, 252,                    // ioprio_set/get
     298,                         // perf_event_open (pid in arg1)
     103,                         // syslog (the guest's own kernel log)
+    169,                         // reboot (a pid namespace's answers)
     272, 308,                    // unshare/setns (the guest's own namespaces)
     170, 171,                    // sethostname/setdomainname (per UTS namespace)
     // SysV IPC: served by linuxity where the host has none (Android)
@@ -331,6 +334,9 @@ inline constexpr int kTrappedX86_64[] = {
     153,                         // vhangup
     179,                         // quotactl
     136,                         // ustat
+    // -- io_uring: the host's rings, with what names a path taken out of them
+    //    first (uring.inc). io_uring_enter is trapped by argument, below.
+    425, 427,                    // io_uring_setup/io_uring_register
 };
 
 // The upper half of the self-stop's signal argument; the kernel reads an int.
@@ -344,7 +350,7 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
 // The classic-BPF program:
 //   1. load arch; if not the expected AUDIT_ARCH, ENOSYS (an i386 int 0x80
 //      would otherwise bypass path translation entirely).
-//   2. load nr; x32 (bit 30) and io_uring -> ENOSYS.
+//   2. load nr; x32 (bit 30) -> ENOSYS.
 //   3. for each trapped nr, RET TRACE; otherwise RET ALLOW.
 //
 // A per-nr linear compare is O(n) in the filter but n is ~90 and the filter
@@ -374,8 +380,9 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // length alone can't tell an abstract unix name from an inet one, so all
     // of them are trapped. Connected sends pass no address and stay native,
     // which is nearly every send. Where the host refuses generic netlink
-    // (Android) the fds the emulated nl80211 sockets live in are trapped too.
-    bool emulate_genl = std::getenv("LINUXITY_EMULATE_NL80211") != nullptr;
+    // (Android) the fds the emulated nl80211 sockets live in are trapped too;
+    // and where it makes no network namespaces, the rtnetlink ones'.
+    bool emulate_genl = std::getenv("LINUXITY_EMULATE_NL80211") != nullptr || !host::host_can_netns();
     if (!emulate_genl) {
         const int s = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /*NETLINK_GENERIC*/);
         if (s >= 0) ::close(s);
@@ -385,7 +392,7 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
 
     // The program, in order:
     //
-    //   gates    a foreign arch, x32 and io_uring -> ENOSYS
+    //   gates    a foreign arch and x32 -> ENOSYS
     //   numbers  every trapped nr -> TRACE
     //   by args  the calls trapped only with some arguments -> TRACE or ALLOW
     //   leaves   ALLOW; TRACE (or ALLOW, for the in-guest handler); ENOSYS
@@ -393,11 +400,10 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // SECURITY: the gates close raw-path escapes. The audit arch for x32 is
     // AUDIT_ARCH_X86_64, so an x32 call (nr | 0x40000000) would otherwise miss
     // every compare and run open() etc. untranslated on the host; an i386
-    // `int 0x80` has a different arch and used to be ALLOWed outright;
-    // io_uring's IORING_OP_OPENAT/STATX/RENAMEAT/... take paths from a shared
-    // ring the kernel reads asynchronously, which no tracer can rewrite.
-    // liburing users and runtimes (Go, Node, Rust tokio-uring) all fall back
-    // to plain syscalls on ENOSYS.
+    // `int 0x80` has a different arch and used to be ALLOWed outright.
+    // (io_uring, whose IORING_OP_OPENAT/STATX/RENAMEAT/... take paths from a
+    // shared ring the kernel reads by itself, was a third gate here until
+    // uring.inc: every submission stops now, and those are made as calls.)
     //
     // SPEED: nothing up to a number's verdict may read an argument. The kernel
     // (5.11+) works out once which numbers a filter always allows and skips
@@ -425,13 +431,6 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JEQ, kArch, next, enosys);
     load(offsetof(seccomp_data, nr));
     if (has_x32_personality(kHostArch)) test(BPF_JGE, 0x40000000u, enosys, next);
-    // io_uring_setup/enter/register are contiguous on both arches; take the
-    // span from the numbering authority rather than hardcoding 425..427.
-    if (constexpr std::uint64_t lo = num(abi::Sysno::io_uring_setup), hi = num(abi::Sysno::io_uring_register);
-        lo != kNoSysno && hi != kNoSysno) {
-        test(BPF_JGE, lo, next, over(1));
-        test(BPF_JGT, hi, next, enosys);
-    }
 
     std::ranges::sort(trapped);
     trapped.erase(std::ranges::unique(trapped).begin(), trapped.end());
@@ -509,6 +508,15 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JEQ, num(abi::Sysno::pipe2), next, over(2));
     load(arg(1));
     test(BPF_JSET, 0x80u, trace, allow);
+    // UNTRAPPED(io_uring_enter,426): trapped here by argument, only when it
+    // submits (to_submit != 0): what it submits is looked through first
+    // (uring.inc); or wakes or waits for a ring's polling thread, which
+    // linuxity stands in for. A wait for completions is the kernel's alone.
+    test(BPF_JEQ, num(abi::Sysno::io_uring_enter), next, over(4));
+    load(arg(1));
+    test(BPF_JEQ, 0, next, trace);
+    load(arg(3));
+    test(BPF_JSET, 0x6u /*SQ_WAKEUP, SQ_WAIT*/, trace, allow);
     // UNTRAPPED(recvfrom,45): trapped here by argument, only with the DNS
     // forwarder running (Android) and only with a source address wanted:
     // a reply from it must read back as port 53 (see dns_proxy.hpp).
@@ -520,6 +528,17 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
         test(BPF_JEQ, 0, next, trace);
         ret(SECCOMP_RET_ALLOW);
     }
+    // UNTRAPPED(mmap,9): trapped here by argument, only memory both shared
+    // and writable, where a lock can outlive its owner: from then on the
+    // task stops as it exits (see exit_stop). Not the counters page every
+    // process maps for the in-guest handler.
+    test(BPF_JEQ, num(abi::Sysno::mmap), next, over(6));
+    load(arg(3));
+    test(BPF_JSET, 1 /*MAP_SHARED*/, next, allow);
+    load(arg(2));
+    test(BPF_JSET, 2 /*PROT_WRITE*/, next, allow);
+    load(arg(0));
+    test(BPF_JEQ, static_cast<std::uint32_t>(dso::fixed_base() + LX_IG_STATS_OFF), allow, trace);
     // UNTRAPPED(ioctl,16): trapped here by argument, all but the requests of
     // type 0x94: FICLONE, FICLONERANGE and FIDEDUPERANGE (and btrfs's own),
     // which act on files the guest already has open and name nothing of its

@@ -13,8 +13,9 @@
 //     target directory, so a hostile archive (`..`, absolute paths, a symlink
 //     followed by a file "through" it) can't write outside it.
 //
-// gzip is built in (zlib, present on every host including Android); xz and
-// zstd go through the host's `xz`/`zstd` when they exist.
+// gzip and xz are built in (zlib, present on every host including Android,
+// and the vendored XZ Embedded: a phone has no `xz`, and most distributions
+// publish .tar.xz); zstd goes through the host's `zstd` when it exists.
 #pragma once
 
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <xz.h>
 #include <zlib.h>
 
 #include "linuxity/host/pipe.hpp"
@@ -40,12 +42,7 @@ namespace lx::env::archive {
 
 enum class Compression { none, gzip, xz, zstd, unknown };
 
-[[nodiscard]] inline Compression sniff(const std::string& path) {
-    unsigned char m[262] = {};
-    std::FILE* f = std::fopen(path.c_str(), "rbe");
-    if (!f) return Compression::unknown;
-    const std::size_t n = std::fread(m, 1, sizeof m, f);
-    std::fclose(f);
+[[nodiscard]] inline Compression sniff(const unsigned char* m, std::size_t n) {
     if (n >= 2 && m[0] == 0x1f && m[1] == 0x8b) return Compression::gzip;
     if (n >= 6 && std::memcmp(m, "\xfd" "7zXZ\0", 6) == 0) return Compression::xz;
     if (n >= 4 && m[0] == 0x28 && m[1] == 0xb5 && m[2] == 0x2f && m[3] == 0xfd) return Compression::zstd;
@@ -53,8 +50,17 @@ enum class Compression { none, gzip, xz, zstd, unknown };
     return Compression::unknown;
 }
 
+[[nodiscard]] inline Compression sniff(const std::string& path) {
+    unsigned char m[262] = {};
+    std::FILE* f = std::fopen(path.c_str(), "rbe");
+    if (!f) return Compression::unknown;
+    const std::size_t n = std::fread(m, 1, sizeof m, f);
+    std::fclose(f);
+    return sniff(m, n);
+}
+
 [[nodiscard]] inline const char* tool_for(Compression c) {
-    return c == Compression::xz ? "xz" : c == Compression::zstd ? "zstd" : nullptr;
+    return c == Compression::zstd ? "zstd" : nullptr;
 }
 
 [[nodiscard]] inline bool have_tool(const char* name) {
@@ -70,34 +76,85 @@ enum class Compression { none, gzip, xz, zstd, unknown };
     return false;
 }
 
-// A byte source: gzip via zlib (which also passes plain tar through), or a
-// decompressor process's stdout.
+// A byte source: a tar, plain or gzip- or xz-compressed (decoded here,
+// member after member), from a file or from stdin as it arrives; or a
+// decompressor process's stdout for zstd.
 class Source {
 public:
+    Source() = default;
+    Source(const Source&) = delete;
+    Source& operator=(const Source&) = delete;
     ~Source() { close(); }
+    // Every byte of the archive itself, as it is read: a digest of the file
+    // without reading it a second time. Set before open(); see tapped().
+    void tap(std::function<void(const char*, std::size_t)> f) { tap_ = std::move(f); }
+    // The tap gets all of it (not so when zstd reads the file itself).
+    [[nodiscard]] bool tapped() const noexcept { return tap_ && pid_ < 0; }
+    // Bytes of the archive read so far, and its size (0: not a file, unknown).
+    [[nodiscard]] std::uint64_t offset() const noexcept { return read_; }
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
+
+    // `path` "-": stdin, plain, gzip or xz.
     bool open(const std::string& path, std::string& why) {
-        const Compression c = sniff(path);
-        if (c == Compression::unknown) { why = path + " is not a tar archive (or a compressed one)"; return false; }
+        const bool in = path == "-";
+        in_ = in ? ::dup(0) : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (in_ < 0) { why = in ? std::string{"cannot read stdin"} : "cannot open " + path + ": " + std::strerror(errno); return false; }
+        if (struct ::stat st{}; ::fstat(in_, &st) == 0 && S_ISREG(st.st_mode)) size_ = static_cast<std::uint64_t>(st.st_size);
+        buf_.resize(std::size_t{1} << 18);
+        // enough of it to tell what it is (a pipe hands over a little at a time)
+        while (have_ < 512) {
+            const ::ssize_t n = ::read(in_, buf_.data() + have_, buf_.size() - have_);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            have_ += static_cast<std::size_t>(n);
+        }
+        const Compression c = sniff(reinterpret_cast<const unsigned char*>(buf_.data()), have_);
+        const std::string what = in ? std::string{"what is piped in"} : path;
+        if (in && have_ == 0) { why = "nothing arrived to unpack"; return false; }
+        if (c == Compression::unknown) { why = what + " is not a tar archive (or a compressed one)"; return false; }
         if (c == Compression::none || c == Compression::gzip) {
-            gz_ = ::gzopen(path.c_str(), "rb");
-            if (!gz_) { why = std::string{"cannot open "} + path + ": " + std::strerror(errno); return false; }
-            ::gzbuffer(gz_, 1 << 17);
+            read_ = have_;
+            if (tap_ && have_) tap_(buf_.data(), have_);
+            raw_ = c == Compression::none;
+            if (!raw_) {
+                if (::inflateInit2(&z_, 15 + 16) != Z_OK) { why = "cannot unpack: out of memory"; return false; }
+                inflating_ = true;
+                z_.next_in = reinterpret_cast<Bytef*>(buf_.data());
+                z_.avail_in = static_cast<uInt>(have_);
+            }
+            return true;
+        }
+        if (c == Compression::xz) {
+            read_ = have_;
+            if (tap_ && have_) tap_(buf_.data(), have_);
+            static const bool tables = (::xz_crc32_init(), ::xz_crc64_init(), true);
+            (void)tables;
+            // (the dictionary is allocated as the stream asks, up to this:
+            // xz -9 asks for 64 MiB; more than 256 is nobody's image)
+            xz_ = ::xz_dec_init(XZ_DYNALLOC, 256u << 20);
+            if (!xz_) { why = "cannot unpack: out of memory"; return false; }
+            xzb_.in = reinterpret_cast<const std::uint8_t*>(buf_.data());
+            xzb_.in_pos = 0;
+            xzb_.in_size = have_;
             return true;
         }
         const char* tool = tool_for(c);
+        if (in) { why = std::string{"what is piped in is "} + tool + "-compressed: pipe a .tar, a .tar.gz or a .tar.xz, or name the file"; return false; }
         if (!have_tool(tool)) {
             why = path + " is " + tool + "-compressed and this system has no `" + tool +
-                  "`; use a .tar.gz image, or decompress it first";
+                  "`; use a .tar.gz or .tar.xz image, or decompress it first";
             return false;
         }
+        ::close(in_);
+        in_ = -1;
         int p[2];
         if (host::pipe_cloexec(p) != 0) { why = std::strerror(errno); return false; }
         pid_ = ::fork();
         if (pid_ == 0) {
             ::dup2(p[1], 1);
-            const int in = ::open(path.c_str(), O_RDONLY);
-            if (in < 0) ::_exit(127);
-            ::dup2(in, 0);
+            const int from = ::open(path.c_str(), O_RDONLY);
+            if (from < 0) ::_exit(127);
+            ::dup2(from, 0);
             ::execlp(tool, tool, "-dc", static_cast<char*>(nullptr));
             ::_exit(127);
         }
@@ -108,21 +165,96 @@ public:
     // Read exactly n bytes; false at end of data or on an error.
     bool read_exact(void* buf, std::size_t n) {
         auto* p = static_cast<char*>(buf);
+        if (fd_ >= 0) {
+            while (n > 0) {
+                const ::ssize_t got = ::read(fd_, p, n);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) return false;
+                p += got;
+                n -= static_cast<std::size_t>(got);
+            }
+            return true;
+        }
+        if (raw_) {
+            while (n > 0) {
+                if (at_ == have_ && !fill()) return false;
+                const std::size_t k = std::min(n, have_ - at_);
+                std::memcpy(p, buf_.data() + at_, k);
+                at_ += k; p += k; n -= k;
+            }
+            return true;
+        }
+        if (xz_) {
+            if (bad_ || ended_) return false;
+            xzb_.out = reinterpret_cast<std::uint8_t*>(p);
+            xzb_.out_pos = 0;
+            xzb_.out_size = n;
+            while (xzb_.out_pos < n) {
+                bool last = false;
+                if (xzb_.in_pos == xzb_.in_size) {
+                    last = !fill();
+                    xzb_.in = reinterpret_cast<const std::uint8_t*>(buf_.data());
+                    xzb_.in_pos = 0;
+                    xzb_.in_size = last ? 0 : have_;
+                }
+                const ::xz_ret rc = ::xz_dec_catrun(xz_, &xzb_, last ? 1 : 0);
+                if (rc == XZ_STREAM_END) { ended_ = true; return xzb_.out_pos == n; }
+                // (a check this build can't compute is no error: the image's
+                // own checksum, taken of the file, is what vouches for it)
+                if (rc != XZ_OK && rc != XZ_UNSUPPORTED_CHECK) { bad_ = true; xz_why_ = rc; return false; }
+                if (last) { bad_ = true; return false; }      // cut short
+            }
+            return true;
+        }
+        if (!inflating_ || bad_) return false;
         while (n > 0) {
-            long got;
-            if (gz_) got = ::gzread(gz_, p, static_cast<unsigned>(std::min<std::size_t>(n, 1u << 30)));
-            else got = ::read(fd_, p, n);
-            if (got < 0 && !gz_ && errno == EINTR) continue;
-            if (got <= 0) return false;
-            p += got;
-            n -= static_cast<std::size_t>(got);
+            // (avail_out is 32 bits)
+            const std::size_t want = std::min<std::size_t>(n, std::size_t{1} << 30);
+            z_.next_out = reinterpret_cast<Bytef*>(p);
+            z_.avail_out = static_cast<uInt>(want);
+            while (z_.avail_out > 0) {
+                if (z_.avail_in == 0) {
+                    if (!fill()) { if (!between_) bad_ = true; return false; }   // the end, or cut short inside a member
+                    z_.next_in = reinterpret_cast<Bytef*>(buf_.data());
+                    z_.avail_in = static_cast<uInt>(have_);
+                }
+                if (between_) {
+                    // gzip members follow one another (a backup is many); what
+                    // is no member is padding, as gzip itself takes it
+                    if (z_.next_in[0] != 0x1f) { z_.avail_in = 0; ended_ = true; return false; }
+                    (void)::inflateReset(&z_);
+                    between_ = false;
+                }
+                const int rc = ::inflate(&z_, Z_NO_FLUSH);
+                if (rc == Z_STREAM_END) between_ = true;
+                else if (rc != Z_OK && rc != Z_BUF_ERROR) { bad_ = true; return false; }
+            }
+            p += want;
+            n -= want;
         }
         return true;
     }
-    // Close; false if the decompressor failed or the gzip stream was bad.
+    // Read what is left: the last checksum comes after the last byte.
+    void drain() {
+        char buf[4096];
+        if (fd_ < 0) while (read_exact(buf, sizeof buf)) {}
+    }
+    // Why an .xz could not be decoded, or nullptr: it was (or it was none).
+    [[nodiscard]] const char* xz_error() const noexcept {
+        switch (xz_why_) {
+            case XZ_MEM_ERROR: return "out of memory";
+            case XZ_MEMLIMIT_ERROR: return "it was compressed with a dictionary larger than 256 MiB";
+            case XZ_OPTIONS_ERROR: return "it uses an .xz filter this build doesn't have";
+            case XZ_FORMAT_ERROR: case XZ_DATA_ERROR: case XZ_BUF_ERROR: return "it is damaged";
+            default: return nullptr;
+        }
+    }
+    // Close; false if the decompressor failed or the compressed stream was bad.
     bool close() {
-        bool ok = true;
-        if (gz_) { int err = 0; ::gzerror(gz_, &err); ok = err == Z_OK || err == Z_STREAM_END; ::gzclose(gz_); gz_ = nullptr; }
+        bool ok = !bad_;
+        if (inflating_) { (void)::inflateEnd(&z_); inflating_ = false; }
+        if (xz_) { ::xz_dec_end(xz_); xz_ = nullptr; }
+        if (in_ >= 0) { ::close(in_); in_ = -1; }
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
         if (pid_ > 0) {
             int st = 0;
@@ -134,8 +266,32 @@ public:
     }
 
 private:
-    ::gzFile gz_{nullptr};
-    int fd_{-1};
+    // The next piece of the archive into buf_; false at its end.
+    bool fill() {
+        if (in_ < 0 || ended_) return false;
+        for (;;) {
+            const ::ssize_t n = ::read(in_, buf_.data(), buf_.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ended_ = true; if (n < 0) bad_ = true; return false; }
+            have_ = static_cast<std::size_t>(n);
+            at_ = 0;
+            read_ += have_;
+            if (tap_) tap_(buf_.data(), have_);
+            return true;
+        }
+    }
+
+    std::function<void(const char*, std::size_t)> tap_;
+    std::vector<char> buf_;
+    std::size_t have_{0}, at_{0};
+    std::uint64_t read_{0}, size_{0};
+    ::z_stream z_{};
+    ::xz_dec* xz_{nullptr};
+    ::xz_buf xzb_{};
+    int xz_why_{0};
+    bool inflating_{false}, raw_{false}, between_{false}, ended_{false}, bad_{false};
+    int in_{-1};       // the archive itself
+    int fd_{-1};       // a decompressor's output
     ::pid_t pid_{-1};
 };
 
@@ -148,8 +304,20 @@ struct Meta {
 
 struct Result {
     std::uint64_t files{0}, dirs{0}, links{0}, copied_links{0}, skipped{0};
+    std::uint64_t bytes{0};    // of file contents written
     std::vector<Meta> meta;
+    bool ended{false};         // the archive's own end mark was there
     std::string error;
+};
+
+// What a caller may want of an unpacking as it goes.
+struct Watch {
+    // every byte of the archive as it is read: its digest, in the same pass
+    std::function<void(const char*, std::size_t)> tap;
+    bool tapped{false};        // ...and the tap did get all of it (not through xz or zstd)
+    // now and then: entries made, bytes of the archive read and its size (0:
+    // unknown), bytes written
+    std::function<void(std::uint64_t entries, std::uint64_t read, std::uint64_t size, std::uint64_t written)> progress;
 };
 
 namespace detail {
@@ -206,17 +374,23 @@ inline int open_parent(int root, const std::string& rel, std::string& leaf) {
     }
 }
 
+inline bool write_all(int fd, const char* p, std::size_t n) {
+    while (n > 0) {
+        const ::ssize_t w = ::write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        p += w;
+        n -= static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
 inline bool copy_fd(int in, int out) {
     char buf[1 << 16];
     for (;;) {
         const ::ssize_t n = ::read(in, buf, sizeof buf);
         if (n == 0) return true;
         if (n < 0) { if (errno == EINTR) continue; return false; }
-        for (::ssize_t d = 0; d < n;) {
-            const ::ssize_t w = ::write(out, buf + d, static_cast<std::size_t>(n - d));
-            if (w < 0) { if (errno == EINTR) continue; return false; }
-            d += w;
-        }
+        if (!write_all(out, buf, static_cast<std::size_t>(n))) return false;
     }
 }
 
@@ -224,13 +398,18 @@ inline bool copy_fd(int in, int out) {
 
 // Unpack `archive` into `dest` (created if missing). Entries under `strip`
 // (e.g. "root.x86_64") have it removed; others are skipped when it's set.
-// `progress` gets the entry count now and then.
+// `progress` gets the entry count now and then. `first`: what the first entry
+// has to be called, or this is not the archive it is taken for.
 [[nodiscard]] inline Result extract(const std::string& archive, const std::string& dest,
                                     const std::string& strip = {},
-                                    const std::function<void(std::uint64_t)>& progress = {}) {
+                                    const std::function<void(std::uint64_t)>& progress = {},
+                                    std::string_view first = {}, Watch* watch = nullptr) {
     Result r;
     Source src;
+    if (watch && watch->tap) src.tap(watch->tap);
     if (!src.open(archive, r.error)) return r;
+    if (watch) watch->tapped = src.tapped();
+    std::uint64_t told = 0;    // bytes written when the watch was last told
     (void)::mkdir(dest.c_str(), 0755);
     const int root = ::open(dest.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root < 0) { r.error = "cannot open " + dest + ": " + std::strerror(errno); return r; }
@@ -244,12 +423,14 @@ inline bool copy_fd(int in, int out) {
     char h[512];
     int zero_blocks = 0;
     std::vector<char> data;
+    int at_dir = -1;            // the directory the last entry went into
+    std::string at_name;
     const ::mode_t old_umask = ::umask(0);
 
     while (src.read_exact(h, 512)) {
         bool zero = true;
         for (const char c : h) if (c) { zero = false; break; }
-        if (zero) { if (++zero_blocks == 2) break; continue; }
+        if (zero) { if (++zero_blocks == 2) { r.ended = true; src.drain(); break; } continue; }
         zero_blocks = 0;
 
         const char type = h[156];
@@ -300,6 +481,7 @@ inline bool copy_fd(int in, int out) {
         pax_size = pax_uid = pax_gid = -1;
 
         std::string rel = detail::clean(name);
+        if (!first.empty() && r.files == 0 && rel != first) { r.error = "not the expected kind of archive"; goto done; }
         bool keep = !rel.empty();
         if (keep && !strip_clean.empty()) {
             if (rel == strip_clean) keep = false;   // the top dir itself
@@ -315,8 +497,22 @@ inline bool copy_fd(int in, int out) {
         };
         if (!keep) { if (!skip_data()) break; continue; }
 
-        std::string leaf;
-        const int dir = detail::open_parent(root, rel, leaf);
+        // Entries come directory by directory: keep the last one open. (It
+        // can't have been swapped for a symlink meanwhile: nothing here
+        // removes a directory.)
+        const auto cut = rel.rfind('/');
+        const std::string parent = cut == std::string::npos ? std::string{} : rel.substr(0, cut);
+        std::string leaf = cut == std::string::npos ? rel : rel.substr(cut + 1);
+        if (at_dir < 0 || parent != at_name) {
+            if (at_dir >= 0) ::close(at_dir);
+            at_dir = detail::open_parent(root, rel, leaf);
+            at_name = parent;
+        }
+        const int dir = at_dir;
+        // A name the host refuses is one file less; a disk that is full or
+        // failing is no unpacked image at all.
+        const auto hard = [](int e) { return e == ENOSPC || e == EDQUOT || e == EIO || e == EROFS || e == EMFILE || e == ENOMEM; };
+        errno = 0;
         if (dir < 0) { ++r.skipped; if (!skip_data()) break; continue; }
 
         bool ok = true;
@@ -329,22 +525,44 @@ inline bool copy_fd(int in, int out) {
             const int fd = ::openat(dir, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd < 0) ok = false;
             char buf[1 << 16];
+            bool holes = false;
             for (std::uint64_t left = size; left > 0;) {
                 const std::size_t k = static_cast<std::size_t>(std::min<std::uint64_t>(left, sizeof buf));
-                if (!src.read_exact(buf, k)) { ::close(fd); ::close(dir); r.error = "the archive ends early"; goto done; }
-                if (fd >= 0 && ::write(fd, buf, k) != static_cast<::ssize_t>(k)) ok = false;
+                if (!src.read_exact(buf, k)) { if (fd >= 0) ::close(fd); r.error = "the archive ends early"; goto done; }
+                if (fd < 0 || !ok) { left -= k; continue; }
+                // a hole stays a hole: a disk image of mostly nothing takes no space
+                if (k == sizeof buf && buf[0] == 0 && std::memcmp(buf, buf + 1, k - 1) == 0) {
+                    if (::lseek(fd, static_cast<::off_t>(k), SEEK_CUR) < 0) ok = false;
+                    holes = true;
+                } else if (!detail::write_all(fd, buf, k)) {
+                    ok = false;
+                }
                 left -= k;
+                r.bytes += k;
+                // (a file of gigabytes is not one silent step)
+                if (watch && watch->progress && r.bytes - told >= (std::uint64_t{8} << 20)) {
+                    told = r.bytes;
+                    watch->progress(r.files + r.dirs + r.links, src.offset(), src.size(), r.bytes);
+                }
             }
             if (padded > size) {
                 char pad[512];
-                if (!src.read_exact(pad, padded - size)) { if (fd >= 0) ::close(fd); ::close(dir); r.error = "the archive ends early"; goto done; }
+                if (!src.read_exact(pad, padded - size)) { if (fd >= 0) ::close(fd); r.error = "the archive ends early"; goto done; }
             }
+            const int bad = errno;
             if (fd >= 0) {
-                (void)::fchmod(fd, static_cast<mode_t>(mode));
+                if (holes && ::ftruncate(fd, static_cast<::off_t>(size)) != 0) ok = false;
+                // Readable by us whatever its mode says: Fedora's and the
+                // Enterprise Linuxes' /etc/shadow is 0000 and their sudo
+                // 4111, which root reads and runs all the same. Left as they
+                // were, root in the guest could do neither (we are no root
+                // here). The mode it is to have goes to the journal, below.
+                (void)::fchmod(fd, static_cast<mode_t>(mode | 0400));
                 const ::timespec ts[2] = {{mtime, 0}, {mtime, 0}};
                 (void)::futimens(fd, ts);
-                ::close(fd);
+                if (::close(fd) != 0) ok = false;
             }
+            if (!ok && bad) errno = bad;
             ++r.files;
         } else if (type == '2') {
             (void)::unlinkat(dir, leaf.c_str(), 0);
@@ -372,14 +590,20 @@ inline bool copy_fd(int in, int out) {
         } else {
             ++r.skipped;   // devices, FIFOs: linuxity serves /dev itself
         }
-        ::close(dir);
+        if (!ok && hard(errno)) { r.error = "cannot write " + rel + ": " + std::strerror(errno); goto done; }
         if (!ok) ++r.skipped;
         if ((type == '5' || is_file) &&
-            (uid != 0 || gid != 0 || (mode & 07000) || (type == '5' && (mode & 0700) != 0700)))
+            (uid != 0 || gid != 0 || (mode & 07000) || (type == '5' && (mode & 0700) != 0700) || (is_file && !(mode & 0400))))
             r.meta.push_back({"/" + rel, uid, gid, mode});
         if (progress && ((r.files + r.dirs + r.links) & 1023) == 0) progress(r.files + r.dirs + r.links);
+        if (watch && watch->progress && ((r.files + r.dirs + r.links) & 255) == 0) {
+            told = r.bytes;
+            watch->progress(r.files + r.dirs + r.links, src.offset(), src.size(), r.bytes);
+        }
     }
 done:
+    if (watch && watch->progress) watch->progress(r.files + r.dirs + r.links, src.offset(), src.size(), r.bytes);
+    if (at_dir >= 0) ::close(at_dir);
     // directory modes last, deepest first, so a 0555 dir didn't block its
     // own children
     for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
@@ -389,7 +613,8 @@ done:
     }
     ::umask(old_umask);
     ::close(root);
-    if (!src.close() && r.error.empty()) r.error = "the archive is corrupt or truncated";
+    if (!src.close() && r.error.empty())
+        r.error = src.xz_error() ? std::string{"the archive cannot be unpacked: "} + src.xz_error() : std::string{"the archive is corrupt or truncated"};
     if (r.error.empty() && r.files == 0 && r.dirs == 0) r.error = "the archive is empty";
     return r;
 }

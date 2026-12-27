@@ -272,6 +272,6 @@ every `syscall` into a VM exit.
 - Being a sandbox. Compatibility shims (accepting `setuid`, Landlock no-op)
   say yes on purpose. That said, holes that make the guest see the *host*
   filesystem instead of its rootfs are correctness bugs and get fixed (e.g.
-  the seccomp filter returns ENOSYS for i386/x32/io_uring, which would bypass
-  path translation).
+  the seccomp filter returns ENOSYS for i386/x32, which would bypass
+  path translation, and every io_uring submission is looked through).
 - Booting a real Linux kernel. That is a microVM; use one.

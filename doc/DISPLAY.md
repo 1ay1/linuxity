@@ -67,7 +67,7 @@ each saw the other's writes).
 | `src/display/protocol/` | **generated** tables for every interface (`tools/wayland-tables.py` from `third_party/wayland-protocols/*.xml`) |
 | `src/display/core/server.*` | objects, clients, dispatch, `wl_display`, `wl_registry`, globals |
 | `src/display/core/surface.cpp` | `wl_compositor`, `wl_surface`, `wl_region`, `wl_subsurface`, `wl_shm` |
-| `src/display/core/shell.cpp` | `xdg_wm_base`, toplevels, popups, positioners, `xdg-decoration` |
+| `src/display/core/shell.cpp` | `xdg_wm_base`, toplevels, popups, positioners, `xdg-decoration`, KDE's `server-decoration` |
 | `src/display/core/seat.cpp` | pointer, keyboard, `wl_data_device` (clipboard) |
 | `src/display/core/compositor.*` | globals, `wl_output`, frame pacing, host events |
 | `src/display/core/host.hpp` | **the platform seam** |
@@ -271,8 +271,11 @@ clipboard.
 | wp_single_pixel_buffer_v1 | 1 | solid colours with no memory |
 | xdg_wm_base, xdg_surface, xdg_toplevel, xdg_popup, xdg_positioner | 6 | full configure/ack protocol, wm_capabilities, configure_bounds, popup grabs, reposition, flip/slide/resize constraints |
 | zxdg_decoration_manager_v1 | 1 | native title bars unless the client draws its own |
+| org_kde_kwin_server_decoration_manager | 1 | the same for GTK 3 and 4, which ask this way: a window without a header bar draws no title bar of its own |
 | xdg_activation_v1 | 1 | focus with a fresh input serial, attention (Dock bounce) without |
 | xdg_system_bell_v1 | 1 | the platform alert; attention when unfocused |
+| zwp_idle_inhibit_manager_v1 | 1 | a player keeps the screen on while its window is looked at |
+| linuxity_x11_v1 | 1 | an Xwayland's window is called what is on its screen, and asked to be large enough for it (see *X11*) |
 | wl_seat, wl_pointer, wl_keyboard | 8 | XKB keymap by RMLVO, repeat info, axis_value120, axis_stop |
 | wp_cursor_shape_v1 | 1 | the platform's own cursors |
 | zwp_text_input_v3 | 1 | the host's input methods: IME composition, dead keys, press-and-hold |
@@ -331,13 +334,80 @@ is when `linux-dmabuf` joins the protocol list.
 - gtk4-demo still crashes intermittently at start-up (heap corruption,
   not display-related; reproduces with the earlier compositor too).
 
+## Android
+
+`hosts/android/` is the one host that is not part of `linuxity-display`: only
+an app's own process can own a Surface, so the app
+([linuxity-app](https://github.com/1ay1/linuxity-app)) compiles the core and
+this host into its library, and names the socket to environments with
+`LINUXITY_DISPLAY_SOCKET`. The compositor runs on a thread of its own; the
+app passes on what its views hear (`AndroidHost`) and is told what to show
+(`AndroidApp`).
+
+- **One Android task per toplevel**, with its card in Recents. Windows open
+  maximized (`Host::initial_state`); one that can't be as small as the screen
+  is shown smaller.
+- **Dialogs and popups** are drawn over their window on the same surface: a
+  dialog centred, with what is behind it dimmed. Back closes the menu, then
+  the dialog, then leaves the app. While a dialog is up the window is called
+  what the dialog is (it has no title bar to say it in).
+- **Pixels** go from `wl_shm` to a GLES texture, only where damaged, and are
+  composed by the GPU.
+- **Touch** goes to an app as `wl_touch` if it takes it. For one that doesn't,
+  or when the user prefers a trackpad with a cursor, `core/gestures.hpp`
+  makes a pointer of it: tap, hold for the right button, drag, two-finger
+  scroll, pinch to zoom.
+- **Typing** goes through `text-input-v3` where a text field has the focus,
+  and as key presses elsewhere; characters the layout has no key for borrow
+  a spare one (`Seat::type`).
+- **Out of sight**, a window gets no frame callbacks, so apps stop drawing.
+- **The bar** under a window is the window manager a phone has room for: the
+  keyboard, touch or trackpad, the window's name (a tap lists every Linux
+  window, to go to or to close, with the way back to the terminal and to the
+  apps; a swipe along it goes to the next), the size of things and the whole
+  screen, close.
+- **X11 programs** are windows like the others: see *X11*.
+
 ## X11
 
-X11 apps run under **Xwayland** in the guest, which is a Wayland client of
-linuxity-display. The plan: linuxity starts `Xwayland -rootless` on demand,
-and a small built-in X window manager (as in wlroots/KWin) maps X toplevels
-to xdg-like windows via `xwayland_shell_v1` — the protocol table is already
-generated. Nothing in the host backends changes.
+X11 programs run under the environment's own **Xwayland**, a Wayland client
+of the display like any other. Where the display is linuxity's (the app on a
+phone, `linuxity-display` on a Mac), an instance runs `linuxity-x11`
+(`src/guest/linuxity-x11.c`: one static binary, embedded in linuxity like the
+bridge, a service of the instance called `x11`):
+
+- It listens on the sockets of displays `:0` to `:7` and does nothing else.
+  Each session of the environment gets the next `DISPLAY` in turn, so each
+  program launched has an X screen, and so a host window, of its own.
+- When a program connects it starts `Xwayland :N -listenfd ... -wm ...`,
+  rootful: the X screen is one Wayland toplevel. No Xwayland in the
+  environment: the connection is closed, the program says it found no
+  display, and the app offers to install it (`LinuxApps.installX11Command`;
+  Alpine needs `xkeyboard-config` with it).
+- It is that screen's window manager, speaking X as it is on the wire (it
+  links nothing): a program's window fills the screen and has no frame, a
+  transient or fixed-size window keeps its size and is centred, the newest
+  window has the keyboard, `_NET_WM_STATE_FULLSCREEN` and
+  `_NET_ACTIVE_WINDOW` are honoured, and the screen turning or the keyboard
+  coming up resizes them all. Menus and tooltips are the server's own
+  business.
+- It tells the compositor what is on the screen with `linuxity_x11_v1`
+  (`third_party/wayland-protocols/linuxity-x11.xml`): the window's title, its
+  class (the Android task is named and gets its icon by it) and the least
+  size it can be drawn at. Asked for less than that (a desktop program on a
+  phone), the compositor asks the server for a screen of the same shape that
+  is large enough, and the host shows it smaller: the whole window is in
+  view, and a pinch zooms in.
+- Three seconds after its last window went, the server is stopped and the
+  display is listened on again.
+
+An abstract X socket name (`@/tmp/.X11-unix/X0`, which X clients try first)
+is the host's, and every other environment's: where an instance has displays
+of its own, that name means the socket in its own `/tmp`
+(`kernel::own_x11`, `do_sockaddr_un`).
+
+On a desktop whose own compositor is used, its Xwayland is what the guest
+sees and none of this runs.
 
 ## Running and debugging
 

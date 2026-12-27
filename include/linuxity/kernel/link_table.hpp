@@ -17,7 +17,10 @@
 //
 // All paths here are HOST paths, already translated. The table is journaled
 // beside the overlay upper so it survives restarts; entries whose files no
-// longer exist are dropped on replay.
+// longer exist are dropped on replay. In the journal a path in the upper is
+// written relative to it, so an environment can be moved: with absolute ones
+// (which older journals have, see relocated) every linked program came back as
+// an empty file, and the record of what it was got dropped.
 #pragma once
 
 #include <algorithm>
@@ -30,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "linuxity/host/stdio.hpp"       // rename over an existing file on Win32
 #include "linuxity/host/win_posix.hpp"   // lstat on Win32
 
 namespace lx::kernel {
@@ -42,6 +46,7 @@ public:
     }
 
     void attach(const std::string& upper) {
+        upper_ = upper;
         journal_ = upper + "/" + std::string{journal_leaf()};
         replay();
     }
@@ -161,8 +166,32 @@ public:
 private:
     std::unordered_map<std::string, std::string> alias_;                 // alias -> backing
     std::unordered_map<std::string, std::vector<std::string>> names_;    // backing -> aliases
-    std::string journal_;
+    std::string upper_, journal_;
     std::uint64_t version_{0};
+
+    // As the journal has it: "usr/bin/gcc" under the upper, else the path.
+    [[nodiscard]] std::string_view stored(const std::string& p) const {
+        const bool in = p.size() > upper_.size() + 1 && p.starts_with(upper_) && p[upper_.size()] == '/';
+        return in ? std::string_view{p}.substr(upper_.size() + 1) : std::string_view{p};
+    }
+    [[nodiscard]] std::string loaded(const std::string& s) const {
+        return s.empty() || s.front() == '/' ? s : upper_ + "/" + s;
+    }
+    [[nodiscard]] static bool there(const std::string& p) {
+        struct ::stat st{};
+        return ::lstat(p.c_str(), &st) == 0;
+    }
+    // Absolute names from an older journal whose environment has moved since:
+    // both are in the upper under one tail of what they were, past the same
+    // old prefix. False if there is no such prefix.
+    [[nodiscard]] bool relocated(std::string& a, std::string& b) const {
+        for (std::size_t cut = a.find('/', 1); cut != std::string::npos; cut = a.find('/', cut + 1)) {
+            if (b.size() <= cut || b.compare(0, cut + 1, a, 0, cut + 1) != 0) return false;
+            std::string na = upper_ + a.substr(cut), nb = upper_ + b.substr(cut);
+            if (there(na) && there(nb)) { a = std::move(na); b = std::move(nb); return true; }
+        }
+        return false;
+    }
 
     void erase_name(const std::string& backing, const std::string& alias) {
         const auto it = names_.find(backing);
@@ -178,9 +207,14 @@ private:
         if (journal_.empty()) return;
         std::FILE* f = std::fopen(journal_.c_str(), "a");
         if (f == nullptr) return;
-        if (op == '+') std::fprintf(f, "+\t%s\t%s\n", alias.c_str(), backing.c_str());
-        else           std::fprintf(f, "-\t%s\n", alias.c_str());
+        write(f, op, alias, backing);
         std::fclose(f);
+    }
+
+    void write(std::FILE* f, char op, const std::string& alias, const std::string& backing) const {
+        const std::string_view a = stored(alias), b = stored(backing);
+        if (op == '+') std::fprintf(f, "+\t%.*s\t%.*s\n", static_cast<int>(a.size()), a.data(), static_cast<int>(b.size()), b.data());
+        else           std::fprintf(f, "-\t%.*s\n", static_cast<int>(a.size()), a.data());
     }
 
     void replay() {
@@ -193,28 +227,34 @@ private:
             if (!s.empty() && s.back() == '\n') s.pop_back();
             if (s.size() < 3 || s[1] != '\t') continue;
             const std::string rest = s.substr(2);
-            if (s[0] == '-') { state.erase(rest); continue; }
+            if (s[0] == '-') { state.erase(loaded(rest)); continue; }
             const auto tab = rest.find('\t');
             if (s[0] != '+' || tab == std::string::npos) continue;
-            state[rest.substr(0, tab)] = rest.substr(tab + 1);
+            state[loaded(rest.substr(0, tab))] = loaded(rest.substr(tab + 1));
         }
         std::fclose(f);
         // Keep only entries whose files are both still there, then rewrite
         // the journal compactly so it does not grow without bound.
         ++version_;
-        struct ::stat st{};
         alias_.clear();
         names_.clear();
-        for (const auto& [a, b] : state)
-            if (::lstat(a.c_str(), &st) == 0 && ::lstat(b.c_str(), &st) == 0) {
-                alias_[a] = b;
+        for (const auto& [from, to] : state) {
+            std::string a = from, b = to;
+            // an environment's old absolute names: its own files first, or a
+            // copy would go on using (and writing) the original's
+            const bool old = a.find("/upper/") != std::string::npos && !a.starts_with(upper_ + "/");
+            if ((old && relocated(a, b)) || (there(a) && there(b)) || relocated(a, b)) {
                 names_[b].push_back(a);
+                alias_[a] = std::move(b);
             }
-        std::FILE* w = std::fopen(journal_.c_str(), "w");
+        }
+        // whole or not at all: a crash halfway must not lose the links
+        const std::string tmp = journal_ + ".tmp";
+        std::FILE* w = std::fopen(tmp.c_str(), "w");
         if (w == nullptr) return;
-        for (const auto& [a, b] : alias_)
-            std::fprintf(w, "+\t%s\t%s\n", a.c_str(), b.c_str());
-        std::fclose(w);
+        for (const auto& [a, b] : alias_) write(w, '+', a, b);
+        if (host::close_synced(w)) (void)host::rename(tmp.c_str(), journal_.c_str());
+        else (void)std::remove(tmp.c_str());
     }
 };
 

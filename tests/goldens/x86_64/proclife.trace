@@ -2,7 +2,7 @@
 # scenario: proclife
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 fork = 1 | a new process runs, exits 7, and is reaped
 vfork = 1 | a new process runs, exits 7, and is reaped
 clone = 1 | a new process runs, exits 7, and is reaped

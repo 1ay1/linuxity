@@ -17,8 +17,11 @@
             constexpr std::uint32_t kWaiters = 0x80000000u, kTid = 0x3fffffffu;
             const auto op = static_cast<std::uint32_t>(r.arg[1]);
             const std::uint32_t cmd = op & 0x7f, priv = op & kPrivate;
-            // the requeue pair: libcs that used it take ENOSYS for "do without"
-            if (cmd != kLockPi && cmd != kUnlockPi && cmd != kTrylockPi && cmd != kLockPi2) return eno(Errno::enosys);
+            // the requeue pair: libcs that used it take ENOSYS for "do without".
+            // The rest get here only where no filter lets them by.
+            constexpr std::uint32_t kWaitRequeuePi = 11, kCmpRequeuePi = 12;
+            if (cmd == kWaitRequeuePi || cmd == kCmpRequeuePi) return eno(Errno::enosys);
+            if (cmd != kLockPi && cmd != kUnlockPi && cmd != kTrylockPi && cmd != kLockPi2) return fwd();
             const std::uint64_t word = r.arg[0];
             if (word & 3) return eno(Errno::einval);
             std::array<std::uint32_t, 1> cur{};

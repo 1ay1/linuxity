@@ -17,17 +17,21 @@
 #include "session_bus.hpp"
 #include "verbs.hpp"
 
+#include "linuxity/host/refused.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/kernel/resources.hpp"
 
 #if !defined(_WIN32)
 #include "linuxity/env/config.hpp"
+#include "linuxity/env/control.hpp"
 #include "linuxity/env/passwd.hpp"
 #include "linuxity/env/status.hpp"
 #include "linuxity/env/store.hpp"
 #include "linuxity/host/tmpdir.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -118,6 +122,13 @@ bool load_env(const std::string& name, Options& o) {
     }
     if (bad) return false;
     lx::cli::apply_config(r.config, o);
+    // Its image has to be there: without it an instance came up all the
+    // same, with nothing in it, and every program was "not found".
+    if (struct stat st {}; o.root.empty() || ::stat(o.root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        std::fprintf(stderr, "linuxity: %s: its files are not there (%s). If it was being made, make it again; "
+                             "if there is a backup, `linuxity recover` it\n", name.c_str(), o.root.c_str());
+        return false;
+    }
     o.env_name = name;
     o.config_path = store.config_path(name);
     o.run_dir = store.run_dir(name);
@@ -261,54 +272,141 @@ int cmd_up(int argc, char** argv) {
     o.argv.clear();
 
     lx::env::Store store;
-    if (const ::pid_t p = store.running_pid(o.env_name); p > 0) {
-        std::fprintf(stderr, "linuxity: %s is already running (pid %d)\n", o.env_name.c_str(), p);
-        return 0;
-    }
+    // Is it there to talk to? (Its pid file alone says less: it is written
+    // before the instance listens.)
+    const auto listening = [&] {
+        const int fd = lx::env::control::connect_to(o.control_path);
+        if (fd >= 0) ::close(fd);
+        return fd >= 0;
+    };
     if (fg) {
+        if (const ::pid_t p = store.running_pid(o.env_name); p > 0) {
+            std::fprintf(stderr, "linuxity: %s is already running (pid %d)\n", o.env_name.c_str(), p);
+            return 0;
+        }
         setup_status(o);
         return lx::cli::host_run(o, argc, argv);
     }
 
+    // One launcher of an environment at a time. Two used to race (a terminal
+    // and a program started at the same moment, as an app does): one won the
+    // instance's lock, the other was told "already running" by the instance
+    // it had forked and reported that the environment had FAILED to start.
+    // The second now waits here, and finds the first one's instance.
+    (void)lx::env::mkdirs(o.run_dir);
+    const int gate = ::open((o.run_dir + "/start.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (gate >= 0)   // (bounded: a launcher that hangs must not hold every later one)
+        for (int k = 0; k < 6000 && ::flock(gate, LOCK_EX | LOCK_NB) != 0; ++k) ::usleep(10000);
+    // An instance holds run/lock for as long as it lives, from before it
+    // listens until after it stopped: while it is held and nobody listens,
+    // one is coming up or going down. True once one listens; false once the
+    // lock is free (or after `ms`): there is none, and one can be started.
+    const auto settled = [&](int ms) {
+        for (int waited = 0;; waited += 10) {
+            if (listening()) return true;
+            const int lk = ::open((o.run_dir + "/lock").c_str(), O_RDONLY | O_CLOEXEC);
+            if (lk < 0) return false;
+            const bool held = ::flock(lk, LOCK_SH | LOCK_NB) != 0;
+            ::close(lk);
+            if (!held || waited >= ms) return listening();
+            ::usleep(10000);
+        }
+    };
+    if (settled(15000)) {
+        if (!o.quiet) std::fprintf(stderr, "linuxity: %s is already running\n", o.env_name.c_str());
+        return 0;
+    }
+
+    (void)lx::env::mkdirs(o.logs_dir);
+    struct stat log_was {};
+    const ::off_t log_from = ::stat(o.cfg.log.c_str(), &log_was) == 0 ? log_was.st_size : 0;
+    // Why it didn't start, as the instance wrote it to its log: said here,
+    // where whoever asked can read it (a path to a log is no use on a phone).
+    const auto why = [&]() -> std::string {
+        std::string said, line;
+        if (std::FILE* f = std::fopen(o.cfg.log.c_str(), "re")) {
+            (void)std::fseek(f, static_cast<long>(log_from), SEEK_SET);
+            char buf[1024];
+            while (std::fgets(buf, sizeof buf, f)) {
+                line = buf;
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                if (line.empty() || line.find("the host refuses syscall") != std::string::npos) continue;
+                if (line.rfind("linuxity: ", 0) == 0) line.erase(0, 10);
+                if (said.size() < 1500) said += (said.empty() ? "" : "\n") + line;
+            }
+            std::fclose(f);
+        }
+        return said;
+    };
+
     // Background: fork, detach, log to the env's log. The child writes a
     // byte to `ready` once it listens (or closes it on failure), so the
     // parent waits for exactly that and no longer.
-    int ready[2];
-    if (::pipe(ready) != 0) { std::perror("linuxity: pipe"); return 1; }
-    for (const int fd : ready) (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-    const ::pid_t pid = ::fork();
-    if (pid < 0) { std::perror("linuxity: fork"); return 1; }
-    if (pid == 0) {
+    for (int attempt = 0;; ++attempt) {
+        int ready[2];
+        if (::pipe(ready) != 0) { std::perror("linuxity: pipe"); return 1; }
+        for (const int fd : ready) (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        const ::pid_t pid = ::fork();
+        if (pid < 0) { std::perror("linuxity: fork"); return 1; }
+        if (pid == 0) {
+            ::close(ready[0]);
+            if (gate >= 0) ::close(gate);      // the launcher's, not the instance's to hold
+            (void)::setsid();
+            const int log = ::open(o.cfg.log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            const int nul = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+            if (nul >= 0) ::dup2(nul, 0);
+            if (log >= 0) { ::dup2(log, 1); ::dup2(log, 2); }
+            // Whatever else the terminal that started us had open is not the
+            // guest's: every process in the environment would inherit it.
+            const long most = ::sysconf(_SC_OPEN_MAX);
+            for (int fd = 3; fd < (most > 0 && most < 65536 ? static_cast<int>(most) : 65536); ++fd)
+                if (fd != ready[1] && fd != o.status_fd)
+                    if (const int fl = ::fcntl(fd, F_GETFD); fl >= 0 && !(fl & FD_CLOEXEC)) (void)::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+            o.ready_fd = ready[1];
+            setup_status(o);
+            std::_Exit(lx::cli::host_run(o, argc, argv));
+        }
+        ::close(ready[1]);
+        char b = 0;
+        ::ssize_t n = -1;
+        // (two minutes: the slowest start there is, a first one on a phone
+        // with its loader to rewrite, takes seconds. Whoever asked is waiting.)
+        ::pollfd rp{ready[0], POLLIN, 0};
+        int pr;
+        do { pr = ::poll(&rp, 1, 120000); } while (pr < 0 && errno == EINTR);
+        if (pr == 0) {
+            ::close(ready[0]);
+            std::fprintf(stderr, "linuxity: %s has not come up in two minutes (pid %d is still at it); its log may say why: linuxity logs @%s\n",
+                         o.env_name.c_str(), pid, o.env_name.c_str());
+            return 1;
+        }
+        do { n = ::read(ready[0], &b, 1); } while (n < 0 && errno == EINTR);
         ::close(ready[0]);
-        (void)::setsid();
-        (void)lx::env::mkdirs(o.logs_dir);
-        const int log = ::open(o.cfg.log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        const int nul = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (nul >= 0) ::dup2(nul, 0);
-        if (log >= 0) { ::dup2(log, 1); ::dup2(log, 2); }
-        // Whatever else the terminal that started us had open is not the
-        // guest's: every process in the environment would inherit it.
-        const long most = ::sysconf(_SC_OPEN_MAX);
-        for (int fd = 3; fd < (most > 0 && most < 65536 ? static_cast<int>(most) : 65536); ++fd)
-            if (fd != ready[1] && fd != o.status_fd)
-                if (const int fl = ::fcntl(fd, F_GETFD); fl >= 0 && !(fl & FD_CLOEXEC)) (void)::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-        o.ready_fd = ready[1];
-        setup_status(o);
-        std::_Exit(lx::cli::host_run(o, argc, argv));
+        if (n == 1) {
+            if (!o.quiet) std::fprintf(stderr, "linuxity: %s is up (pid %d)\n", o.env_name.c_str(), pid);
+            return 0;
+        }
+        int stc = 0;
+        while (::waitpid(pid, &stc, 0) < 0 && errno == EINTR) {}
+        const int code = WIFEXITED(stc) ? WEXITSTATUS(stc) : 1;
+        // 3: another instance held the lock (one started without a launcher,
+        // or one still on its way down). Wait for it to listen or to be gone,
+        // and in the second case start again, once.
+        if (code == 3) {
+            if (settled(15000)) return 0;
+            if (attempt == 0) continue;
+            if (const ::pid_t p = store.running_pid(o.env_name); p > 0)
+                std::fprintf(stderr, "linuxity: %s is running (pid %d) but does not answer; `linuxity stop %s` or end that process, then start it again\n",
+                             o.env_name.c_str(), p, o.env_name.c_str());
+            else
+                std::fprintf(stderr, "linuxity: something holds %s/lock but no instance of %s answers\n", o.run_dir.c_str(), o.env_name.c_str());
+            return 1;
+        }
+        const std::string said = why();
+        if (said.empty()) std::fprintf(stderr, "linuxity: %s failed to start; see %s\n", o.env_name.c_str(), o.cfg.log.c_str());
+        else std::fprintf(stderr, "linuxity: %s failed to start:\n%s\n", o.env_name.c_str(), said.c_str());
+        return code ? code : 1;
     }
-    ::close(ready[1]);
-    char b = 0;
-    ::ssize_t n;
-    do { n = ::read(ready[0], &b, 1); } while (n < 0 && errno == EINTR);
-    ::close(ready[0]);
-    if (n == 1) {
-        if (!o.quiet) std::fprintf(stderr, "linuxity: %s is up (pid %d)\n", o.env_name.c_str(), pid);
-        return 0;
-    }
-    int stc = 0;
-    ::waitpid(pid, &stc, 0);
-    std::fprintf(stderr, "linuxity: %s failed to start; see %s\n", o.env_name.c_str(), o.cfg.log.c_str());
-    return WIFEXITED(stc) && WEXITSTATUS(stc) ? WEXITSTATUS(stc) : 1;
 }
 
 // `__run ENV [--fresh] [flags] [-- program...]`: one program as pid 1 with
@@ -422,6 +520,9 @@ bool called_as_lx(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__linux__)
+    lx::host::survive_refused_calls();
+#endif
 #if !defined(_WIN32)
     if (called_as_lx(argv[0])) return lx_main(argc, argv);
     if (argc < 2) return lx_cli_main(argc, argv);

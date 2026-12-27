@@ -6,9 +6,14 @@
 #pragma once
 
 #include "linuxity/abi/result.hpp"
+#include "linuxity/kernel/meta_store.hpp"
+#include "linuxity/kernel/mount_table.hpp"
 #include "linuxity/kernel/process_table.hpp"
 
+#include <sys/stat.h>
+
 #include <cstdint>
+#include <string>
 
 namespace lx::abi::creds {
 
@@ -188,7 +193,32 @@ inline void on_exec(ProcInfo& p, std::uint32_t set_uid, std::uint32_t set_gid) {
     return capable(c, kCapDacOverride);
 }
 
-// execve(2) of `pid` took effect: the set-ID bits path_exec recorded become
+// A set-user/group-ID program raises its caller's effective id, and the
+// guest's ids are ours to keep, so note the owner of the file `p` is about to
+// run (`abs`, on the host `host`) for exec_happened to apply once the image is
+// in. Without this a guest that dropped to a normal user could never get back:
+// `sudo` saw euid != 0 and blamed a nosuid mount.
+//
+// The mode the GUEST sees is what counts (the overlay records it, so a host
+// that cannot keep the s-bit still shows it), and the owner comes from the
+// same view -- a rootfs unpacked by an ordinary user still has a root-owned
+// sudo.
+template <class Files>
+void note_set_ids(ProcInfo& p, Files& files, const std::string& abs, const std::string& host) {
+    struct ::stat st{};
+    if (::stat(host.c_str(), &st) != 0) return;
+    std::uint32_t mode = static_cast<std::uint32_t>(st.st_mode), uid = 0, gid = 0;
+    if (auto rec = files.meta().lookup(files.resolve_links(abs))) {
+        mode = kernel::MetaStore::effective_mode(mode, *rec);
+        if (rec->have & kernel::MetaRecord::kUid) uid = rec->uid;
+        if (rec->have & kernel::MetaRecord::kGid) gid = rec->gid;
+    }
+    if (files.mount_attrs(files.canonical(abs)) & kernel::mnt_attr::kNosuid) mode &= ~06000u;
+    p.exec_setuid = (mode & 04000u) ? uid : kKeep;
+    p.exec_setgid = (mode & 02000u) ? gid : kKeep;
+}
+
+// execve(2) of `pid` took effect: the set-ID bits note_set_ids recorded become
 // its credentials, and its SysV attaches go. The ONE place, called by
 // whichever backend learns the exec happened -- an event from ptrace, the
 // in-process exec on HVF.

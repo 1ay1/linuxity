@@ -15,6 +15,7 @@
 #if defined(__ANDROID__)
 #include "linuxity/kernel/resolver.hpp"
 
+#include <android/api-level.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -39,12 +40,8 @@ public:
     // usual fallback) if netd's API or the socket isn't available.
     static bool start() {
         static const bool ok = [] {
-            void* h = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
-            if (!h) return false;
-            auto* ns = reinterpret_cast<NSend>(::dlsym(h, "android_res_nsend"));
-            auto* nr = reinterpret_cast<NResult>(::dlsym(h, "android_res_nresult"));
-            auto* nc = reinterpret_cast<NCancel>(::dlsym(h, "android_res_cancel"));
-            if (!ns || !nr || !nc) return false;
+            // (netd's API for it came with Android 10)
+            if (::android_get_device_api_level() < 29) return false;
             const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
             if (s < 0) return false;
             sockaddr_in a{};
@@ -74,6 +71,15 @@ public:
                 (void)::sigprocmask(SIG_SETMASK, &all, nullptr);
                 for (int fd = 3; fd < 1024; ++fd)
                     if (fd != s && fd != life[0]) (void)::close(fd);
+                // Here and not before the fork: libandroid.so brings 250
+                // libraries with it, a fifth of a second that every start of
+                // an environment waited for. Queries that come meanwhile
+                // wait in the socket.
+                void* h = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+                auto* ns = h ? reinterpret_cast<NSend>(::dlsym(h, "android_res_nsend")) : nullptr;
+                auto* nr = h ? reinterpret_cast<NResult>(::dlsym(h, "android_res_nresult")) : nullptr;
+                auto* nc = h ? reinterpret_cast<NCancel>(::dlsym(h, "android_res_cancel")) : nullptr;
+                if (!nr || !nc) ns = nullptr;
                 serve(s, life[0], ns, nr, nc);
             }
             int st = 0;
@@ -147,7 +153,7 @@ private:
                     const ::ssize_t n = ::recvfrom(s, buf.data(), buf.size(), MSG_DONTWAIT,
                                                    reinterpret_cast<sockaddr*>(&from), &fl);
                     if (n < 12) break;
-                    const int fd = nsend(0 /*default network*/, buf.data(), static_cast<std::size_t>(n), 0);
+                    const int fd = nsend ? nsend(0 /*default network*/, buf.data(), static_cast<std::size_t>(n), 0) : -1;
                     if (fd < 0) { servfail(s, buf.data(), static_cast<std::size_t>(n), from); continue; }
                     pend.push_back({fd, from, now, {buf[0], buf[1]}});
                 }

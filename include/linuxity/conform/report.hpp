@@ -471,6 +471,7 @@ inline std::string Scenario::key() const {
     // landlock_restrict_self is irreversible, so it runs in a forked child.
     v.push_back(Scenario{"syscalls2", "syscalls2"}
                     .exercising(abi::Sysno::syslog)
+                    .exercising(abi::Sysno::reboot)
                     .exercising(abi::Sysno::fchmodat2)
                     .exercising(abi::Sysno::openat2)
                     .exercising(abi::Sysno::utime)
@@ -523,6 +524,9 @@ inline std::string Scenario::key() const {
                     .exercising(abi::Sysno::userfaultfd)
                     .exercising(abi::Sysno::bpf)
                     .exercising(abi::Sysno::perf_event_open)
+                    .exercising(abi::Sysno::io_uring_setup)
+                    .exercising(abi::Sysno::io_uring_enter)
+                    .exercising(abi::Sysno::io_uring_register)
                     .exercising(abi::Sysno::fanotify_mark)
                     .exercising(abi::Sysno::landlock_create_ruleset)
                     .exercising(abi::Sysno::landlock_add_rule)

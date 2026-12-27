@@ -24,8 +24,11 @@
 namespace lx::env {
 
 inline constexpr std::string_view kPackageLib = R"SH(
+# Nothing was booted here: package hooks that tell systemd to restart or
+# reload something are told so, instead of failing on a bus that isn't there.
+export SYSTEMD_OFFLINE=1
 lx_say() { printf 'linuxity: %s\n' "$*" >&2; }
-lx_offline() { lx_say "no network for the package index yet; run \`$1\` when there is"; }
+lx_offline() { lx_say "its packages could not be brought up to date (no network, or what is above); run \`$1\` to try again"; }
 
 # The package manager can reach its repositories and trust what they sign.
 lx_pkg_ready() {
@@ -38,8 +41,12 @@ lx_pkg_ready() {
     # no keyring at all in a fresh image; --populate loads every keyring
     # package installed (archlinux, and archlinuxarm on ARM)
     if [ ! -s /etc/pacman.d/gnupg/pubring.gpg ] && [ ! -s /etc/pacman.d/gnupg/pubring.kbx ]; then
+      lx_say "making the keyring packages are checked against (once)"
       pacman-key --init >/dev/null 2>&1 && pacman-key --populate >/dev/null 2>&1
     fi
+    # several packages at a time, where the image still fetches one by one
+    grep -q '^ParallelDownloads' /etc/pacman.conf 2>/dev/null ||
+      sed -i 's/^#[[:space:]]*ParallelDownloads.*/ParallelDownloads = 8/' /etc/pacman.conf 2>/dev/null || true
   fi
   return 0
 }
@@ -55,10 +62,20 @@ lx_pkg_sync() {
     k=$(pacman -Qq archlinux-keyring archlinuxarm-keyring 2>/dev/null) || true
     # $k unquoted on purpose: zero, one or two package names
     pacman -Sy --noconfirm --needed $k && pacman -Su --noconfirm
-  elif command -v apk >/dev/null 2>&1; then apk update -q
-  elif command -v apt-get >/dev/null 2>&1; then apt-get update -qq
+  elif command -v apk >/dev/null 2>&1; then lx_say "fetching the package index (apk update)"; apk update
+  elif command -v apt-get >/dev/null 2>&1; then
+    lx_say "fetching the package index (apt update)"
+    # (descriptions in other languages are fetched when somebody asks apt to)
+    apt-get update -o Acquire::Languages=none
   elif command -v dnf >/dev/null 2>&1; then dnf makecache -q
+  elif command -v microdnf >/dev/null 2>&1; then microdnf makecache
   elif command -v zypper >/dev/null 2>&1; then zypper -n -q refresh
+  elif command -v xbps-install >/dev/null 2>&1; then
+    # Void rolls: the image is a snapshot of it, and its repositories only
+    # promise that what is installed together is what they hold today. xbps
+    # itself first (it installs nothing else while a newer one is out).
+    lx_say "bringing the image up to date with its repositories (xbps-install -Su)"
+    xbps-install -Suy xbps && xbps-install -Suy
   else lx_say "no package manager linuxity knows is in this image"; return 1
   fi
 }
@@ -74,7 +91,20 @@ lx_pkg_install() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ||
       { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; }
   elif command -v dnf >/dev/null 2>&1; then dnf install -y "$@"
+  elif command -v microdnf >/dev/null 2>&1; then microdnf install -y "$@"
   elif command -v zypper >/dev/null 2>&1; then zypper -n install "$@"
+  elif command -v xbps-install >/dev/null 2>&1; then
+    # (as on Arch: never against a database newer than what is installed)
+    need=
+    for p in "$@"; do xbps-query "$p" >/dev/null 2>&1 || need="$need $p"; done
+    [ -n "$need" ] || return 0
+    # $need unquoted on purpose: the names of what is missing
+    xbps-install -y $need 2>/dev/null || { lx_pkg_sync && xbps-install -y $need; }
+  elif command -v emerge >/dev/null 2>&1; then
+    # built from source, from a tree of recipes the image comes without
+    # (fetching it is 50 MB, and building anything minutes: asked for, not done unasked)
+    [ -d /var/db/repos/gentoo/profiles ] || { lx_say "Gentoo's recipes are not here yet: \`emerge-webrsync\`, then \`emerge $*\`"; return 1; }
+    emerge --quiet --noreplace "$@"
   else lx_say "no package manager linuxity knows is in this image"; return 1
   fi
 }

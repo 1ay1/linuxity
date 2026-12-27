@@ -2,7 +2,7 @@
 # scenario: rwio
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 openat = 1 | create the scratch file
 write = 16 | write 16 bytes
 lseek = 16 | offset after write

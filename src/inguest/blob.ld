@@ -16,3 +16,5 @@ SECTIONS {
     /DISCARD/ : { *(.data .data.* .bss .bss.* .comment .note.* .eh_frame* .dynamic .dynsym .dynstr .rela.* .hash .gnu.hash) }
 }
 ASSERT(SIZEOF(.got) <= 32, "the in-guest blob must not use a GOT: no globals through pointers")
+/* past this the supervisor would refuse the blob and every call would trap */
+ASSERT(. <= 0x10000, "the in-guest blob outgrew LX_IG_CODE_MAX (inguest_abi.h)")

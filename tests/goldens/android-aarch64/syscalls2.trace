@@ -2,7 +2,7 @@
 # scenario: syscalls2
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.162-android14-11-g9dd05ae3a1de-ab16261587
+# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
 fchmodat2 = 1 | fchmodat2 works, or is ENOSYS on a kernel without it
 fchmodat2 = 1 | fchmodat2 on a missing file is ENOENT (or ENOSYS)
 openat2 = 1 | openat2 opens a file
@@ -30,6 +30,7 @@ sendto = 2 | sendto reaches a socket by its path
 sendto = 2 | and is what it reads
 syslog = -EACCES | the log has a size
 syslog = -EACCES | READ_ALL returns records
+reboot = -EPERM | no magic numbers is refused
 connect = 1 | connect to a missing socket is refused
 inotify_add_watch = 1 | inotify_init1
 inotify_add_watch = 1 | watch a directory
@@ -40,12 +41,12 @@ fanotify_init = -ENOSYS | a group that reports ids
 fanotify_mark = -ENOSYS | watch a directory and what is in it
 fanotify_mark = -ENOSYS | permission events are not for such a group
 fanotify_mark = -ENOSYS | nothing yet is EAGAIN
-fanotify_mark = 0 | event 0 of create, write, close (record -1, named 0)
-fanotify_mark = 0 | event 1 of create, write, close (record -1, named 0)
-fanotify_mark = 0 | event 2 of create, write, close (record -1, named 0)
-fanotify_mark = 0 | event 3 of create, write, close (record -1, named 0)
-fanotify_mark = 0 | mkdir, rename, unlink and rmdir, together
-fanotify_mark = 0 | in so many events
+fanotify_mark = -ENOSYS | event 0 of create, write, close (record -1, named 0)
+fanotify_mark = -ENOSYS | event 1 of create, write, close (record -1, named 0)
+fanotify_mark = -ENOSYS | event 2 of create, write, close (record -1, named 0)
+fanotify_mark = -ENOSYS | event 3 of create, write, close (record -1, named 0)
+fanotify_mark = -ENOSYS | mkdir, rename, unlink and rmdir, together
+fanotify_mark = -ENOSYS | in so many events
 add_key = 1 | a key in our own session keyring; one with no name is refused
 request_key = 1 | found by its name, and ENOKEY for another
 keyctl = 1 | read it back
@@ -55,6 +56,9 @@ setsockopt = 1 | SO_SNDBUFFORCE works for root and is EPERM for others
 userfaultfd = 1 | a flag userfaultfd hasn't is refused
 bpf = 1 | a map of no type is refused
 perf_event_open = 1 | a counter with no attributes is refused
+io_uring_setup = 1 | a ring of no entries is refused
+io_uring_enter = 1 | nothing is submitted to no ring
+io_uring_register = 1 | nor registered with one
 landlock_create_ruleset = 1 | create a ruleset: works, or ENOSYS where the host has none
 landlock_add_rule = 1 | add_rule with a null attr is refused
 landlock_restrict_self = 1 | restrict_self in a child either works or is refused

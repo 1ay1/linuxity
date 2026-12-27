@@ -2,7 +2,7 @@
 # scenario: mountns
 # arch: x86_64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 7.2.14-zen1-1-zen
+# kernel: Linux 7.3.6-3-garuda
 unshare = 1 | unshare a user+mount namespace
 mount = 1 | mount a private tmpfs
 mount = 1 | the tmpfs is writable

@@ -145,6 +145,10 @@ public:
     [[nodiscard]] FractionalScale* fractional() const noexcept { return fractional_; }
     void set_fractional(FractionalScale* f) noexcept { fractional_ = f; }
     void set_viewport_obj(ViewportObj* v) noexcept { viewport_obj_ = v; }
+    // who it wants its frame drawn by, said through an
+    // org_kde_kwin_server_decoration (often before it is a window at all)
+    [[nodiscard]] std::optional<Decorations> wanted_decorations() const noexcept { return wanted_decorations_; }
+    void set_wanted_decorations(std::optional<Decorations> d) noexcept { wanted_decorations_ = d; }
 
     // roles
     [[nodiscard]] SurfaceRole* role() const noexcept { return role_; }
@@ -198,6 +202,7 @@ private:
     bool has_viewport_{false};
     FractionalScale* fractional_{nullptr};
     ViewportObj* viewport_obj_{nullptr};
+    std::optional<Decorations> wanted_decorations_;
     double output_scale_{0};
     Size size_;
     std::int32_t scale_{1};
@@ -281,6 +286,12 @@ public:
     void host_pointer_leave() override;
     void host_pointer_button(PointerButton b, bool pressed, std::uint32_t t) override;
     void host_scroll(const ScrollEvent& e, std::uint32_t t) override;
+    [[nodiscard]] bool host_takes_touch() const override;
+    void host_touch_down(std::int32_t id, double x, double y, std::uint32_t t) override;
+    void host_touch_motion(std::int32_t id, double x, double y, std::uint32_t t) override;
+    void host_touch_up(std::int32_t id, std::uint32_t t) override;
+    void host_touch_frame() override;
+    void host_touch_cancel() override;
     void host_output(std::size_t index) override;
 
 protected:
@@ -330,15 +341,31 @@ public:
     [[nodiscard]] Decoration* decoration_object() const noexcept { return decoration_; }
     void on_mapped();
     [[nodiscard]] const WindowStates& states() const noexcept { return states_; }
+    [[nodiscard]] Toplevel* parent() const noexcept { return parent_.lock().get(); }
+
+    // What somebody who knows better says of it (linuxity_x11_v1: the X
+    // window manager, of an Xwayland's window): its title and application
+    // ("": as they are), and the size below which what it shows can't be
+    // drawn. A client that is asked for less commits what it is asked for
+    // (an X server does), so it is asked for more, in the shape the host
+    // wanted, and the host shows that smaller.
+    void describe(std::string_view title, std::string_view app_id, Size needs);
+    // The X display it was last described as (0: never).
+    std::uint32_t x11_display{0};
+    std::uint64_t x11_owner{0};     // ...by this client (its serial number)
 
 protected:
     void request(std::uint16_t op, wire::Args& a) override;
     void on_destroy() override;
 
 private:
+    [[nodiscard]] Size asked(Size wanted) const noexcept;
     std::weak_ptr<ShellSurface> xdg_;
+    std::weak_ptr<Toplevel> parent_;
     std::string title_, app_id_;
     Size min_, max_;
+    Size needs_;                // describe()'s
+    Size wanted_;               // what the host wants it to be
     Size size_;                 // what we last asked for (0 = client picks)
     WindowStates states_;
     Decorations decorations_{Decorations::client};
@@ -389,6 +416,7 @@ private:
 
 class Pointer;
 class Keyboard;
+class Touch;
 class DataDevice;
 class DataSource;
 class CursorRole;
@@ -402,6 +430,7 @@ public:
     void bind(Client& c, std::uint32_t version, ObjectId id);
     void add_pointer(const std::shared_ptr<Pointer>& p);
     void add_keyboard(const std::shared_ptr<Keyboard>& k);
+    void add_touch(const std::shared_ptr<Touch>& t);
     void add_data_device(const std::shared_ptr<DataDevice>& d);
 
     // pointer, from a window
@@ -411,9 +440,21 @@ public:
     void pointer_scroll(ShellSurface& win, const ScrollEvent& e, std::uint32_t t);
     [[nodiscard]] std::uint32_t last_press_serial() const noexcept { return press_serial_; }
 
+    // touch, from a window
+    [[nodiscard]] bool takes_touch(Client& c);
+    void touch_down(ShellSurface& win, std::int32_t id, double vx, double vy, std::uint32_t t);
+    void touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t);
+    void touch_up(std::int32_t id, std::uint32_t t);
+    void touch_frame();
+    void touch_cancel();
+
     // keyboard
     void key(std::uint32_t code, bool pressed, std::uint32_t t);
     void modifiers(Modifiers m);
+    // Text as key presses, for an app with no text field of ours to put it
+    // in (a terminal, a game). Characters the layout has no key for borrow
+    // a spare one.
+    void type(std::string_view utf8);
     void release_all();                         // the host lost focus: nothing is held
     void focus_window(ShellSurface* win);         // the host focused this window (null: none)
     void refocus();                             // recompute after a popup grab change
@@ -461,11 +502,19 @@ private:
     [[nodiscard]] wire::Fd keymap_fd(std::size_t& size);
     template <class F> void each_pointer(Client& c, F&& f);
     template <class F> void each_keyboard(Client& c, F&& f);
+    template <class F> void each_touch(Client& c, F&& f);
+    void send_keymap();
 
     Compositor* comp_;
     std::vector<std::weak_ptr<Pointer>> pointers_;
     std::vector<std::weak_ptr<Keyboard>> keyboards_;
+    std::vector<std::weak_ptr<Touch>> touches_;
     std::vector<std::weak_ptr<DataDevice>> data_devices_;
+
+    // a finger that is down: its surface, and where that sits in its window
+    struct Finger { std::int32_t id; std::weak_ptr<Surface> on; std::weak_ptr<ShellSurface> win; };
+    std::vector<Finger> fingers_;
+    std::vector<Client*> touched_;   // whom the next touch frame goes to
 
     std::weak_ptr<Surface> ptr_focus_;
     std::weak_ptr<ShellSurface> ptr_window_;
@@ -490,6 +539,8 @@ private:
     bool selection_from_host_{false};
     std::uint64_t host_clip_gen_{0};
     std::string keymap_text_;
+    std::vector<char32_t> spare_;    // the characters the spare keys type now
+    std::size_t next_spare_{0};
     KeyboardInfo kbinfo_;
 };
 
@@ -514,7 +565,7 @@ public:
     [[nodiscard]] std::uint64_t next_uid() noexcept { return ++uid_; }
 
     // frame callbacks fire on the next refresh
-    void queue_frame(std::shared_ptr<Callback> cb);
+    void queue_frame(std::shared_ptr<Callback> cb, Surface& of);
     // ... or now: a client blocked on its frame callback may draw at once
     void fire_frames_now() { tick(); }
 
@@ -536,8 +587,9 @@ public:
         if (on_text_preedit) on_text_preedit(std::move(text), begin, end);
     }
     void host_text_commit(std::string text) override {
-        if (on_text_commit) on_text_commit(std::move(text));
+        if (!on_text_commit || !on_text_commit(text)) seat_.type(text);
     }
+    void host_windows_shown() override;
     void host_outputs_changed() override;
     void host_keyboard_changed() override;
     void host_app_active(bool active) override;
@@ -545,7 +597,7 @@ public:
 
     // set by the text-input extension (extras.cpp)
     std::function<void(std::string, std::int32_t, std::int32_t)> on_text_preedit;
-    std::function<void(std::string)> on_text_commit;
+    std::function<bool(const std::string&)> on_text_commit;   // false: no text field has the keyboard
     // which output a bound wl_output resource describes
     [[nodiscard]] std::optional<std::size_t> output_index_of(const Resource& r) const;
     // the mapped window whose tree `s` belongs to
@@ -567,7 +619,9 @@ private:
     std::vector<std::uint32_t> output_globals_;
     struct BoundOutput { std::weak_ptr<Resource> r; std::size_t index; };
     std::vector<BoundOutput> bound_outputs_;
-    std::vector<std::weak_ptr<Callback>> frames_;
+    struct Frame { std::weak_ptr<Callback> cb; std::weak_ptr<Surface> of; };
+    void start_ticker();
+    std::vector<Frame> frames_, hidden_frames_;   // the latter's windows are out of sight
     std::unique_ptr<EventLoop::Source> ticker_;
     std::vector<std::weak_ptr<ShellSurface>> windows_;
 
