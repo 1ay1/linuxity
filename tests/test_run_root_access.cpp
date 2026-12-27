@@ -48,6 +48,17 @@ static const char* kSrc =
     "  if (o < 0 || syscall(452, o, \"\", 0640, AT_EMPTY_PATH)) return 19;  /* fchmodat2 */\n"
     "  close(o);\n"
     "  if (mode_of(\"/c\") != 0640) return 20;\n"
+    "  /* O_TRUNC on a file of the image: the same file, emptied. It needs no\n"
+    "     O_CREAT (cp over one said 'File exists') and keeps its mode. */\n"
+    "  f = open(\"/lower_x\", O_WRONLY|O_TRUNC);\n"
+    "  if (f < 0 || write(f, \"n\", 1) != 1) return 21;\n"
+    "  close(f);\n"
+    "  struct stat xs;\n"
+    "  if (stat(\"/lower_x\", &xs) || xs.st_size != 1 || (xs.st_mode & 07777) != 0755) return 22;\n"
+    "  f = open(\"/lower_y\", O_WRONLY|O_CREAT|O_TRUNC, 0600);\n"
+    "  if (f < 0) return 23;\n"
+    "  close(f);\n"
+    "  if (stat(\"/lower_y\", &xs) || xs.st_size != 0 || (xs.st_mode & 07777) != 0755) return 24;\n"
     "  return 42;\n"
     "}\n";
 
@@ -57,7 +68,9 @@ int main() {
     return 0;
 #else
     const auto tree = lxtest::make_tree("root_access", /*overlay=*/true,
-        "printf ro > /tmp/lx_root_access_root/lower_ro && chmod 0444 /tmp/lx_root_access_root/lower_ro");
+        "printf ro > /tmp/lx_root_access_root/lower_ro && chmod 0444 /tmp/lx_root_access_root/lower_ro && "
+        "printf old > /tmp/lx_root_access_root/lower_x && printf old > /tmp/lx_root_access_root/lower_y && "
+        "chmod 0755 /tmp/lx_root_access_root/lower_x /tmp/lx_root_access_root/lower_y");
     if (!lxtest::compile_guest("run_root_access", tree, kSrc)) return 0;
     auto r = lxtest::run_guest(tree);
     lxtest::remove_tree(tree);
@@ -67,7 +80,7 @@ int main() {
                     "11 audit socket not EPROTONOSUPPORT, 13 root could not write a file "
                     "it chmod'ed 0444, 15 ... a file it created 0444, 17 ... a 0444 file "
                     "from the rootfs, 14/16/18 the 0444 mode did not survive, 19/20 "
-                    "fchmodat2 AT_EMPTY_PATH)\n", *r);
+                    "fchmodat2 AT_EMPTY_PATH, 21-24 O_TRUNC over a file of the rootfs)\n", *r);
         return 1;
     }
     std::puts("run_root_access: guest root writes 0444 files, /proc fstatfs's as proc, "

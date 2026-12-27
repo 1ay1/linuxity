@@ -6,6 +6,7 @@
 #pragma once
 
 #include "linuxity/abi/result.hpp"
+#include "linuxity/kernel/call_clock.hpp"
 #include "linuxity/kernel/meta_store.hpp"
 #include "linuxity/kernel/mount_table.hpp"
 #include "linuxity/kernel/process_table.hpp"
@@ -206,7 +207,7 @@ inline void on_exec(ProcInfo& p, std::uint32_t set_uid, std::uint32_t set_gid) {
 template <class Files>
 void note_set_ids(ProcInfo& p, Files& files, const std::string& abs, const std::string& host) {
     struct ::stat st{};
-    if (::stat(host.c_str(), &st) != 0) return;
+    if (kernel::StatOnce::stat(host, st) != 0) return;
     std::uint32_t mode = static_cast<std::uint32_t>(st.st_mode), uid = 0, gid = 0;
     if (auto rec = files.meta().lookup(files.resolve_links(abs))) {
         mode = kernel::MetaStore::effective_mode(mode, *rec);

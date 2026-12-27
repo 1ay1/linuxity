@@ -700,7 +700,12 @@ public:
     //   remove     — rmdir/unlink: DON'T materialize anything; resolve to the
     //                layer where the target actually lives (upper if already
     //                copied up, else the read-only lower).
-    enum class WriteIntent { copy_leaf, parents_only, remove };
+    //   truncate   — the file stays and its bytes go (open O_TRUNC): the upper
+    //                gets an empty one with the lower's mode. Left to the
+    //                syscall to make, the file took the mode the open asked
+    //                for, and without O_CREAT there was none: cp over a file
+    //                of the image said "File exists".
+    enum class WriteIntent { copy_leaf, parents_only, remove, truncate };
 
     // Classify an ABSOLUTE, normalized guest path into its realm. For
     // host-backed paths, returns the translated real host path. `for_write`
@@ -950,7 +955,7 @@ public:
                 if (wi == WriteIntent::parents_only || deleted)
                     mirror_parents_from_lower(up, lo, &widened);
                 else
-                    copy_up(up, lo, &widened);
+                    copy_up(up, lo, &widened, /*bytes=*/wi != WriteIntent::truncate);
                 // The walk above cached the parents as they were, absent from
                 // upper; they are there now. Kept, that said a name just made
                 // in one didn't exist: `mkdir -p /var/a/b` failed on its own a.
@@ -1238,6 +1243,26 @@ public:
         ds.pos = idx;
         ds.byte_off = cur;
     }
+    // What the image itself (the lower layer) has at `abs`, as far as the
+    // guest can still see it: 0 nothing (or a name it removed), 1 a file or
+    // a link, 2 a directory. Nothing for a mount without an upper layer.
+    [[nodiscard]] int lower_kind(std::string_view abs) const {
+#if defined(_WIN32)
+        (void)abs;
+        return 0;
+#else
+        const Mount* m = deepest(abs);
+        if (!m || m->producer || m->upper.empty() || is_whiteout(abs)) return 0;
+        std::string_view rel = abs;
+        rel.remove_prefix(m->prefix == "/" ? 0 : m->prefix.size());
+        while (!rel.empty() && rel.front() == '/') rel.remove_prefix(1);
+        struct ::stat st{};
+        if (::lstat(join_host(m->host_base, rel).c_str(), &st) != 0) return 0;
+        return S_ISDIR(st.st_mode) ? 2 : 1;
+#endif
+    }
+    // Is `abs`, a directory in some layer, empty as the guest sees it?
+    [[nodiscard]] bool merged_dir_empty(std::string_view abs) const { return overlay_dir_union(abs).size() <= 2; }
     // The upper-layer host path of `abs` (empty if its mount has no upper).
     [[nodiscard]] std::string upper_path_of(std::string_view abs) const {
         const Mount* m = deepest(abs);
@@ -1934,6 +1959,16 @@ private:
                     return PathClass{Realm2::host_backed, std::move(up),
                                      Errno::enoent, {}};
                 case Probe::absent:
+                    // (a name the guest removed, or under a directory it
+                    // removed: the image still has it, the guest does not.
+                    // A link to a removed file went on reading it.)
+                    if (!for_write && !whiteouts_.empty()) {
+                        bool gone = is_whiteout(guest_abs);
+                        for (std::size_t cut = guest_abs.rfind('/'); !gone && cut != std::string::npos && cut > 0;
+                             cut = guest_abs.rfind('/', cut - 1))
+                            gone = is_whiteout(std::string_view{guest_abs}.substr(0, cut));
+                        if (gone) return PathClass{Realm2::absent, {}, Errno::enoent, {}};
+                    }
                     host = std::move(lo);
                     break;
             }
@@ -2235,9 +2270,24 @@ private:
     // Anything the copy had to give MORE access than the lower has (see
     // below) is reported through `widened`, so the real mode can be recorded.
     static void copy_up(const std::string& up, const std::string& lo,
-                        Widened* widened = nullptr) {
+                        Widened* widened = nullptr, bool bytes = true) {
         mirror_parents_from_lower(up, lo, widened);
         if (exists(up.c_str())) return;                 // already copied up
+#if !defined(_WIN32)
+        // A link is copied as the link it is (a name asked for without
+        // following: rename, link). Read through, a renamed link of the
+        // image became a copy of the file it pointed to, or wasn't moved at
+        // all where its target is a path of the guest's.
+        if (struct ::stat lk{}; ::lstat(lo.c_str(), &lk) == 0 && S_ISLNK(lk.st_mode)) {
+            std::string target(4096, '\0');
+            const ::ssize_t n = ::readlink(lo.c_str(), target.data(), target.size());
+            if (n > 0) {
+                target.resize(static_cast<std::size_t>(n));
+                (void)::symlink(target.c_str(), up.c_str());
+            }
+            return;
+        }
+#endif
         // The lower file's own mode, so a copy-up does not silently
         // re-permission it: an executable copied up as 0644 stops being
         // runnable, which is exactly what a package manager's shipped
@@ -2270,7 +2320,7 @@ private:
                          host_mode);
         if (out < 0) { ::close(in); return; }
         char buf[65536];
-        for (;;) {
+        while (bytes) {
             ::ssize_t n = ::read(in, buf, sizeof buf);
             if (n <= 0) break;
             for (::ssize_t off = 0; off < n; ) {

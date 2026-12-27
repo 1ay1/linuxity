@@ -753,6 +753,11 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
   directories the guest mounted in the temporary directory (`$LINUXITY_TMPDIR`,
   `$TMPDIR`, `/tmp`). The next run to start there removes them, in the
   background.
+- **`rename` of a directory that came with the image** is `EXDEV`, as on the
+  kernel's overlayfs: `mv` copies it instead, and a program that calls
+  `rename` itself has to be ready for that. A directory made in the guest
+  renames as anywhere. Two names hard-linked in the image are two files once
+  one of them is written to.
 
 ### How this is measured
 
@@ -804,6 +809,17 @@ linuxity is worse on three, each a race against the clock that it loses on
 a busy machine (`starvation`, `thp04`, and `kallsyms`, whose 400 000 faults
 each stop in the supervisor). The cgroup, network and asynchronous I/O lists
 have been run in the guest but not yet compared with a reference.
+
+LTP makes every file it tests, so it says nothing of the files an image
+came with. Those are checked against the kernel's own overlayfs over the
+same image (`tests/lower_ops.sh`): copied over, truncated, renamed, removed,
+made again, linked to, listed, by the tools that do it (`cp`, `mv`, `rm -r`,
+`sed -i`, `install`, `tar`). The first run of it found six things wrong
+that no LTP run had: `cp` over a file of the image said "File exists", a
+renamed file stayed under its old name too, `rmdir` removed a directory
+with files in it, a renamed directory arrived empty, a renamed symbolic
+link turned into a copy of its target, and a link to a removed file went on
+reading it.
 
 None of these affect the common case: running a distro shell, building
 software, and using the package manager.

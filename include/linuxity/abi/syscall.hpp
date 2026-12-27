@@ -3335,21 +3335,20 @@ private:
         // WriteIntent for the overlay copy-up decision. copy_leaf (the
         // default) copies the read-only lower file UP into the writable upper
         // before returning, so an in-place edit (O_WRONLY without O_TRUNC)
-        // sees the existing bytes. But for a create that discards the old
-        // contents — O_CREAT|O_EXCL (must fail if it exists) or O_TRUNC
-        // (truncate to zero) — copying the leaf up is WRONG: it materializes
+        // sees the existing bytes. But for a create that must not find the
+        // file — O_CREAT|O_EXCL — copying the leaf up is WRONG: it materializes
         // the file in the upper, so the child's O_EXCL open then finds it and
         // fails EEXIST (libarchive/libalpm extraction hit exactly this on
         // EVERY overwrite, warning "Can't create <path>"). Use parents_only
         // there: mirror the parent chain, leave the leaf absent, let the
         // syscall create it fresh in the upper (which also clears any
-        // whiteout). A lower-only file thus reads as replaced, not duplicated.
+        // whiteout). O_TRUNC keeps the file and drops what is in it: the
+        // upper gets an empty one with the lower's mode (Wi::truncate).
         Wi open_wi = Wi::copy_leaf;
-        if (for_write &&
-            ((wire::has(flags, wire::OpenFlag::creat) &&
-              wire::has(flags, wire::OpenFlag::excl)) ||
-             wire::has(flags, wire::OpenFlag::trunc)))
+        if (for_write && wire::has(flags, wire::OpenFlag::creat) && wire::has(flags, wire::OpenFlag::excl))
             open_wi = Wi::parents_only;
+        else if (for_write && wire::has(flags, wire::OpenFlag::trunc))
+            open_wi = Wi::truncate;   // the same file, emptied: its mode stays, and it needs no O_CREAT
         // The name as the guest sees it now: a write classify below can clear
         // a whiteout (it re-creates the name), after which an unlinked image
         // file or symlink would look present again. O_EXCL and O_NOFOLLOW
@@ -3365,6 +3364,12 @@ private:
                              ::lstat(n.host_path.c_str(), &lst) == 0);
             before.is_link = before.exists && n.realm == kernel::Realm2::host_backed && S_ISLNK(lst.st_mode);
         }
+        // A program that is running can't be written to. The host says so
+        // for a file it runs itself; a program of the image is run from the
+        // lower layer and would be written to in the upper, so nobody did.
+        if (for_write && before.exists &&
+            ((flags & 3u) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && text_busy(k_.files().canonical(abs)))
+            return eno(Errno::etxtbsy);
         auto pc = k_.files().classify(abs, for_write, /*follow=*/true, open_wi);
 #if defined(__linux__)
         // the guest's kernel log, whatever node stat shows for it (a packet
@@ -3454,7 +3459,7 @@ private:
         // CREATING: a plain open of an unsearchable dir is refused by the
         // host call itself, while O_CREAT would otherwise see the normalized
         // name already exist and answer EEXIST.
-        if (open_wi == Wi::parents_only &&
+        if (open_wi != Wi::copy_leaf &&
             dot_traversal_denied(
                 read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)])),
                 pc.host_path))
@@ -4253,7 +4258,12 @@ private:
     // guest tree; the monitor asks about its own members).
     [[nodiscard]] std::string proc_symlink_target(const std::string& abs) {
         auto id = ids();
-        auto exe_of = [&](std::int32_t pid) -> std::string {
+        auto exe_of = [&](std::int32_t pid) -> std::string { return exe_of_proc(pid); };
+        return proc_symlink_target_with(abs, id, exe_of);
+    }
+    // The guest path of the program process `pid` runs, "" if unknown.
+    [[nodiscard]] std::string exe_of_proc(std::int32_t pid) {
+        {
             // The backend knows what every process in the tree is running
             // (each guest process is its own host process, so only the
             // backend's shared table can see across them). Prefer it: the
@@ -4283,7 +4293,10 @@ private:
                 if (!a0.empty() && a0[0] == '/' && a0 != "(spawning)") return k_.files().canonical(a0);
             }
             return {};
-        };
+        }
+    }
+    template <class Ids, class ExeOf>
+    [[nodiscard]] std::string proc_symlink_target_with(const std::string& abs, const Ids& id, ExeOf&& exe_of) {
         // /proc/self/exe  and  /proc/<pid>/exe
         if (abs == "/proc/self/exe") return exe_of(id.pid);
         constexpr std::string_view kProc = "/proc/";
@@ -4468,6 +4481,51 @@ private:
         return exec_image(k_.files().canonical(interp), depth + 1);
     }
 
+    // Where an exec's paths lead (the program, its loader, a script's
+    // interpreter) is asked at every exec of it: seven readlinks for a
+    // `true`. Kept while nothing the guest did can have changed a walk: no
+    // write that came through here, no mount, no link, and one tree for
+    // every process. Only names that lead to a file of the host's; one that
+    // leads into /proc is somebody else's for each caller (/proc/self/exe).
+    struct ExecMemo {
+        std::array<std::uint64_t, 3> stamp{~0ull, ~0ull, ~0ull};
+        std::unordered_map<std::string, kernel::PathClass> cls;
+        std::unordered_map<std::string, std::string> canon;
+    };
+    ExecMemo exec_memo_;
+    [[nodiscard]] ExecMemo* exec_memo() {
+        auto& fs = k_.files();
+        if (fs.any_chroot() || fs.has_private_mounts()) return nullptr;
+        const std::array<std::uint64_t, 3> now{fs.dirs_version(), fs.layout_version(), fs.links().version()};
+        if (exec_memo_.stamp != now || exec_memo_.cls.size() > 2048) {
+            exec_memo_.cls.clear();
+            exec_memo_.canon.clear();
+            exec_memo_.stamp = now;
+        }
+        return &exec_memo_;
+    }
+    [[nodiscard]] std::string exec_canonical(const std::string& abs) {
+        ExecMemo* const m = exec_memo();
+        if (!m) return k_.files().canonical(abs);
+        auto it = m->canon.find(abs);
+        if (it == m->canon.end()) it = m->canon.emplace(abs, k_.files().canonical(abs)).first;
+        return it->second;
+    }
+    [[nodiscard]] kernel::PathClass exec_classify(const std::string& abs) {
+        ExecMemo* const m = exec_memo();
+        if (m)
+            if (const auto it = m->cls.find(abs); it != m->cls.end()) return it->second;
+        kernel::PathClass pc = k_.files().classify(abs);
+        if (m && pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty()) {
+            const std::string real = exec_canonical(abs);
+            const bool anyones = !real.starts_with("/proc/") && !real.starts_with("/dev/") && !real.starts_with("/sys/");
+            // (and still there: a name not yet made is made without a word to us)
+            struct ::stat st{};
+            if (anyones && ::stat(pc.host_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) m->cls.emplace(abs, pc);
+        }
+        return pc;
+    }
+
     // What exec reads off a program file: its machine, the loader it names,
     // its #! line. The same few programs are started over and over (a shell
     // script runs `sed` a thousand times), and each start read the file
@@ -4487,7 +4545,7 @@ private:
         ExecFacts& f = exec_facts_[host];
         if (kernel::CallClock::current(f.checked)) return f;
         struct ::stat st{};
-        const bool have = ::stat(host.c_str(), &st) == 0;
+        const bool have = kernel::StatOnce::stat(host, st) == 0;
         const std::uint64_t now = have ? kernel::CallClock::now() : 0;
 #if defined(__linux__) || defined(__APPLE__)
 #if defined(__APPLE__)
@@ -4541,6 +4599,7 @@ private:
 
     [[nodiscard]] Outcome path_exec(const Regs& r, int path_arg) {
         const kernel::FileNamespace::ReadPin pin{k_.files()};
+        kernel::StatOnce::keep_for_this_call();   // nothing here changes a file it asks about
         std::string abs;
         if (path_arg == 1 && empty_cstr_arg(r, 1) && wire::has_at(r.arg[4], wire::AtFlag::empty_path)) {
             // execveat(fd, "", ..., AT_EMPTY_PATH), which is fexecve(3): the
@@ -4563,7 +4622,7 @@ private:
                 if (lc.realm == kernel::Realm2::host_backed && host_path_is_symlink(lc.host_path)) return eno(Errno::eloop);
             }
         }
-        auto pc = k_.files().classify(abs);
+        auto pc = exec_classify(abs);
         // Should this exec get `--overwrite "*"` appended? Only when the
         // program is pacman AND the transparent-overwrite mode is on
         // (LINUXITY_PACMAN_OVERWRITE, set by main.cpp's --pacman-overwrite,
@@ -4589,12 +4648,17 @@ private:
             // file, and a script or dynamic binary is handed to its
             // interpreter, which only needs read. CAP_DAC_OVERRIDE still needs
             // some x bit on a file (guest_may handles both).
-            const std::uint32_t mnt = k_.files().mount_attrs(k_.files().canonical(abs));
-            if ((mnt & kernel::mnt_attr::kNoexec) || !guest_may(k_.files().resolve_links(abs), 1))
+            const std::string real = exec_canonical(abs);
+            const std::uint32_t mnt = k_.files().mount_attrs(real);
+            const std::string linked = k_.files().resolve_links(abs);
+            const kernel::PathClass lpc = exec_classify(linked);
+            if ((mnt & kernel::mnt_attr::kNoexec) || !guest_may(linked, 1, &lpc))
                 return eno(Errno::eacces);
+            // (by value: the table it lives in may be refilled below)
+            const ExecFacts facts = exec_facts(pc.host_path);
             // /proc/<pid>/exe will be the file the kernel runs: symlinks
             // resolved, and a #! script's interpreter. Taken at the exec event.
-            me().exe_next = exec_image(k_.files().canonical(abs));
+            me().exe_next = facts.bang.empty() ? real : exec_image(real);
             creds::note_set_ids(me(), k_.files(), abs, pc.host_path);
             // termux-exec's inspectFileHeader lesson: a FOREIGN-arch ELF (an
             // aarch64 binary on an x86-64 host, say) cannot run natively —
@@ -4604,8 +4668,6 @@ private:
             // here and fail with a clean ENOEXEC, exactly what the kernel
             // returns for an unrunnable binary format. (termux routes this to
             // qemu; linuxity's scope is native-speed same-ISA execution.)
-            // (by value: the table it lives in may be refilled below)
-            const ExecFacts facts = exec_facts(pc.host_path);
             if (facts.machine == loader::ForeignArch::foreign)
                 return eno(Errno::enoexec);
             // A dynamically-linked program names its interpreter in PT_INTERP;
@@ -4616,7 +4678,7 @@ private:
             std::string interp = facts.interp;
             if (!interp.empty()) {
                 std::string interp_abs = k_.files().absolutize(interp);
-                auto ipc = k_.files().classify(interp_abs);
+                auto ipc = exec_classify(interp_abs);
                 // the interpreter is the same file on the host: the kernel can
                 // load both itself, with the auxv a debugger expects
                 if (ipc.realm == kernel::Realm2::host_backed && ipc.host_path == interp_abs &&
@@ -4646,7 +4708,7 @@ private:
             // its ld.so as well.
             if (loader::Shebang sh = facts.shebang; !sh.interp.empty()) {
                 std::string si_abs = k_.files().absolutize(sh.interp);
-                auto sic = k_.files().classify(si_abs);
+                auto sic = exec_classify(si_abs);
                 std::string si_host = sic.realm == kernel::Realm2::host_backed
                                           ? sic.host_path : sh.interp;
                 // Is the shebang interpreter ITSELF dynamic? Then exec its
@@ -4657,7 +4719,7 @@ private:
                 std::string interp_host;
                 if (!si_interp.empty()) {
                     std::string ld_abs = k_.files().absolutize(si_interp);
-                    auto ldc = k_.files().classify(ld_abs);
+                    auto ldc = exec_classify(ld_abs);
                     interp_host = ldc.realm == kernel::Realm2::host_backed
                                       ? std::move(ldc.host_path) : si_interp;
                     // ld.so opens its program argument through redirected
@@ -4714,7 +4776,7 @@ private:
     std::map<std::string, LoaderFacts> loaders_;
     [[nodiscard]] bool loader_takes_argv0(const std::string& host) {
         struct ::stat st{};
-        if (::stat(host.c_str(), &st) != 0) return false;
+        if (kernel::StatOnce::stat(host, st) != 0) return false;
         auto& f = loaders_[host];
         if (f.ino == st.st_ino && f.dev == st.st_dev && f.size == static_cast<std::uint64_t>(st.st_size) &&
             f.mtime == st.st_mtime)
@@ -5773,9 +5835,26 @@ private:
         // back -- but the upper copy is ours to delete, so fall through and
         // forward the unlink too.
         if (pc.whiteout_lower) {
-            k_.files().add_whiteout(abs);
-            k_.files().meta().forget(abs);
-            if (pc.host_path.empty()) return val(0);
+            // What the image holds is judged here, as the host judges a file
+            // of its own: a directory goes by rmdir alone, and only when the
+            // guest sees nothing in it; a file never goes by rmdir. (rmdir
+            // of a directory full of the image's files said yes and hid
+            // them all.)
+            const bool as_dir = removedir_flag(r, path_arg, at, rmdir_syscall);
+            const int lower = k_.files().lower_kind(abs);
+            if (pc.host_path.empty()) {
+                if (lower == 2 && !as_dir) return eno(Errno::eisdir);
+                if (lower == 1 && as_dir) return eno(Errno::enotdir);
+            }
+            if (as_dir && lower == 2 && !k_.files().merged_dir_empty(abs)) return eno(Errno::enotempty);
+            if (pc.host_path.empty()) {
+                k_.files().add_whiteout(abs);
+                k_.files().meta().forget(abs);
+                return val(0);
+            }
+            // (with a copy in the upper layer as well, the name is hidden
+            // once the host has removed that one: note_removed. Hidden up
+            // front, a removal the host refused still took the name away.)
         }
         if (pc.host_path.empty()) return eno(pc.error);
         if (create_taken && pc.realm == kernel::Realm2::host_backed) return eno(Errno::eexist);
@@ -6669,6 +6748,29 @@ private:
         // independent files that drifted apart on the first write. ps was
         // classified with alias resolution, so linking an alias joins the
         // same inode rather than aliasing a placeholder.
+        if (move_meta && !(rflags & 2u /*RENAME_EXCHANGE*/)) {
+            struct ::stat sst{};
+            if (::lstat(ps.host_path.c_str(), &sst) == 0) {
+                const bool src_dir = S_ISDIR(sst.st_mode);
+                // The destination as the guest sees it: where only the image
+                // has it, the host sees a free name. A file is never renamed
+                // onto a directory nor a directory onto a file, and that is
+                // said first, as the kernel says it.
+                const int dlow = k_.files().lower_kind(dst);
+                struct ::stat dst_st{};
+                const bool dst_up = ::lstat(pd.host_path.c_str(), &dst_st) == 0;
+                const int dkind = dst_up ? (S_ISDIR(dst_st.st_mode) ? 2 : 1) : dlow;
+                if (dkind == 2 && !src_dir) return eno(Errno::eisdir);
+                if (dkind == 1 && src_dir) return eno(Errno::enotdir);
+                // A directory the image has a part in can't be moved by
+                // renaming its upper half: what the lower holds would stay
+                // behind (it did, and the new name was an empty directory).
+                // The kernel's overlayfs says EXDEV for the same reason, and
+                // mv copies.
+                if (src_dir && k_.files().lower_kind(src) == 2) return eno(Errno::exdev);
+                if (src_dir && dlow == 2 && !k_.files().merged_dir_empty(dst)) return eno(Errno::enotempty);
+            }
+        }
         // the image holds the destination name (see dst_taken); the source
         // exists, or the host would have said so above
         if (dst_taken) {
@@ -8944,7 +9046,7 @@ public:
     // May the calling guest process access `guest` for `want` (4 r, 2 w,
     // 1 x), judged on the mode and owner the guest sees? Absent files pass;
     // the host call that follows reports ENOENT itself.
-    [[nodiscard]] bool guest_may(const std::string& guest, int want) {
+    [[nodiscard]] bool guest_may(const std::string& guest, int want, const kernel::PathClass* known = nullptr) {
         // CAP_DAC_OVERRIDE passes every check except exec of a file with no
         // x bit, so skip the lookup for plain read/write.
         const auto un = me().ns[kernel::NsKind::user];
@@ -8952,7 +9054,7 @@ public:
         // /dev/tty is 0666; whether there's a terminal behind it is the
         // ctty check's call, not the slave's mode.
         if (guest == "/dev/tty") return !(want & 1);
-        const auto pc = k_.files().classify(guest);
+        const auto pc = known ? *known : k_.files().classify(guest);
         if (pc.realm != kernel::Realm2::host_backed || pc.host_path.empty()) return true;
         // A redirect into the host's /proc (the caller's own fd, fdinfo, ns)
         // is checked by the host kernel in the guest's context, which is
@@ -8960,7 +9062,7 @@ public:
         // shown root-owned, so a user couldn't list its own /proc/self/fd.
         if (pc.host_path == "/proc" || pc.host_path.starts_with("/proc/")) return true;
         struct ::stat st{};
-        if (::stat(pc.host_path.c_str(), &st) != 0) return true;
+        if (kernel::StatOnce::stat(pc.host_path, st) != 0) return true;
         std::uint32_t mode = st.st_mode & 07777u;
         // the file's own record and owner: under its real name, not one that
         // goes through a link (a user couldn't write its own file by such)
@@ -9469,8 +9571,32 @@ public:
         if (rec->have & kernel::MetaRecord::kMode) m.set_mode(dst, rec->mode);
     }
 
+    // Is `real` a file of the image that some process is running? (Copied up
+    // since or not: the process still runs the image's.)
+    [[nodiscard]] bool text_busy(const std::string& real) {
+        if (k_.files().lower_kind(real) != 1) return false;
+        for (const std::int32_t pid : k_.procs().pids()) {
+            const auto* p = k_.procs().find(pid);
+            if (!p || p->state == 'Z') continue;
+            const std::string exe = exe_of_proc(pid);
+            if (!exe.empty() && (exe == real || k_.files().canonical(exe) == real)) return true;
+        }
+        return false;
+    }
+
     // A removal succeeded: the name's shadow owner/mode goes with it.
-    void note_removed(const std::string& guest) { k_.files().meta().forget(guest); }
+    void note_removed(const std::string& guest) {
+        k_.files().meta().forget(guest);
+        hide_lower(guest);
+    }
+    // A name the upper layer no longer has: what the image has under it must
+    // not show again.
+    void hide_lower(const std::string& guest) {
+        if (k_.files().lower_kind(guest) == 0) return;
+        const std::string up = k_.files().upper_path_of(guest);
+        struct ::stat st{};
+        if (up.empty() || ::lstat(up.c_str(), &st) != 0) k_.files().add_whiteout(guest);
+    }
 
     // A rename went through: guest path `from` is now `to`. The kernel ties a
     // landlock rule to the inode, so the rule moves with it; ours are keyed
@@ -9479,6 +9605,8 @@ public:
         namespace ll = kernel::landlock;
         k_.files().meta().rename(from, to);
         k_.files().moved(from, to);
+        // (a file of the image that was renamed stayed where it was as well)
+        hide_lower(from);
         if (ll_sets_.empty() && ll_layers_ == 0) return;
         auto fix = [&](std::string& p) {
             if (ll::under(p, from) && from != "/") p = to + p.substr(from.size());

@@ -255,6 +255,11 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME reap
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/reap.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(reap PROPERTIES SKIP_RETURN_CODE 77)
+    # files and directories of the image, after what programs do to them,
+    # against the kernel's overlayfs over the same image
+    add_test(NAME lower_ops
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/lower_ops.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(lower_ops PROPERTIES SKIP_RETURN_CODE 77)
     # mount propagation, every step against the kernel's own in a user namespace
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")

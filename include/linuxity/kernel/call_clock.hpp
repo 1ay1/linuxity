@@ -11,6 +11,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <array>
+#include <string>
+#include <sys/stat.h>
 
 namespace lx::kernel {
 
@@ -23,6 +26,37 @@ public:
 
 private:
     static inline std::atomic<std::uint64_t> t_{0};
+};
+
+// A stat of a file that holds for the rest of the call, for a call that says
+// so (keep_for_this_call): an exec asked three times for its program's and
+// twice for its loader's, and changes neither on the way. Everyone else, and
+// every call on a backend that doesn't tick, gets a stat each time.
+class StatOnce {
+public:
+    static void keep_for_this_call() noexcept {
+        State& s = state();
+        s.tick = CallClock::now();
+        for (Slot& e : s.slots) e.path.clear();
+    }
+    [[nodiscard]] static int stat(const std::string& path, struct ::stat& st) {
+        State& s = state();
+        if (!CallClock::current(s.tick)) return ::stat(path.c_str(), &st);
+        for (const Slot& e : s.slots)
+            if (e.path == path) { st = e.st; return 0; }
+        const int rc = ::stat(path.c_str(), &st);
+        if (rc == 0) {
+            Slot& e = s.slots[s.next++ % s.slots.size()];
+            e.path = path;
+            e.st = st;
+        }
+        return rc;
+    }
+
+private:
+    struct Slot { std::string path; struct ::stat st{}; };
+    struct State { std::uint64_t tick{0}; std::size_t next{0}; std::array<Slot, 4> slots; };
+    [[nodiscard]] static State& state() { static thread_local State s; return s; }
 };
 
 }  // namespace lx::kernel

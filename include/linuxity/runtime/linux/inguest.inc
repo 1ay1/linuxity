@@ -383,7 +383,7 @@ public:
         if (!ig_dso_ok()) return nullptr;
         if (for_current && ig_barred(host_tgid_of(cur_))) return nullptr;
         struct ::stat st{};
-        if (::stat(host.c_str(), &st) != 0) return nullptr;
+        if (kernel::StatOnce::stat(host, st) != 0) return nullptr;
         const auto boot = ig_boot_code();
         const dso::Copy* c = ig_dso_.get(host, st, boot);
         if (c && !c->path.empty()) {
