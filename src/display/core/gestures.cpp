@@ -11,6 +11,7 @@ constexpr double kSlop = 8;                    // dp a finger may wander and sti
 constexpr double kPinch = 20;                  // dp of spread that make two fingers a pinch
 constexpr std::uint32_t kTapMs = 250;          // the longest tap, and gap between two
 constexpr std::chrono::milliseconds kHold{420};
+constexpr std::chrono::milliseconds kHoldApp{600};
 }  // namespace
 
 void Gestures::set_bounds(double w, double h) {
@@ -165,6 +166,30 @@ void Gestures::cancel(std::uint32_t t) {
     end(t);
     fingers_.clear();
     state_ = State::idle;
+}
+
+void Hold::down(double x, double y, std::uint64_t opened, std::function<void()> held) {
+    x_ = x;
+    y_ = y;
+    opened_ = opened;
+    state_ = State::down;
+    // (after the app's own long press, which toolkits have at half a second)
+    timer_ = loop_->every(kHoldApp, [this, held = std::move(held)] {
+        const auto once = std::move(timer_);     // (this call's own: it goes when we return)
+        if (state_ != State::down) return;
+        state_ = State::held;
+        if (held) held();
+    });
+}
+
+void Hold::move(double x, double y) {
+    if (state_ != State::none && std::hypot(x - x_, y - y_) > kSlop) off();
+}
+
+bool Hold::up(std::uint64_t opened) {
+    const bool click = state_ == State::held && opened == opened_;
+    off();
+    return click;
 }
 
 }  // namespace lx::display

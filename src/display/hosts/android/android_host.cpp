@@ -44,6 +44,11 @@ struct Task {
     double zoom{1};             // the user's, on top
     double ox{0}, oy{0};        // where root 0,0 is, in pixels
     bool dirty{false}, text{false}, fullscreen{false};
+    Size asked{};               // the size its main window was last asked for
+    // Runs while the answer to that is due. Until it comes (or this ends) what
+    // no longer fits is cut off, not shown smaller: shrunk to fit the room
+    // over a keyboard, a window jumped small and back at every one.
+    std::unique_ptr<EventLoop::Source> answer_due{};
 };
 
 class Win final : public HostWindow {
@@ -373,6 +378,7 @@ public:
 
     void add(Win* w) { windows_.push_back(w); }
     void opened(Win* w) {
+        ++opened_;
         if (w->main()) app_.window_opened(w->task_->id, w->title_, w->app_id_);
         else if (!w->popup()) titled(*w->task_);
         if (!w->popup()) refocus();
@@ -416,6 +422,19 @@ public:
         refocus();
     }
 
+    // The main window of `k` is asked for a size. News to it: an answer is due.
+    void ask(Task& k, Size s) {
+        if (s.w == k.asked.w && s.h == k.asked.h) return;
+        k.asked = s;
+        k.answer_due = loop_->every(std::chrono::milliseconds{400}, [this, id = k.id] {
+            Win* m = main_of(id);
+            if (!m) return;
+            const std::shared_ptr<Task> t = m->task_;
+            const auto once = std::move(t->answer_due);     // (this call's own: it goes when we return)
+            layout(*t);
+        });
+    }
+
     // Where everything goes, after a size changed.
     void layout(Task& k) {
         Win* m = main_of(k);
@@ -423,7 +442,8 @@ public:
         double w = std::max(1, m->view_.w), h = std::max(1, m->view_.h);
         for (Win* d : windows_)
             if (d->task_.get() == &k && !d->popup()) { w = std::max<double>(w, d->view_.w); h = std::max<double>(h, d->view_.h); }
-        k.fit = std::min({1.0, k.width / (w * screen_.scale), area_h(k) / (h * screen_.scale)});
+        const double fit = std::min({1.0, k.width / (w * screen_.scale), area_h(k) / (h * screen_.scale)});
+        if (fit >= k.fit || !k.answer_due) k.fit = fit;
         // (a rounded logical size is not a reason to resample everything)
         if (k.fit > 0.985) k.fit = 1;
         (void)pan(k, 0, 0);
@@ -435,9 +455,12 @@ public:
         const Win* m = main_of(k);
         if (!m) return {dx, dy};
         const double s = scale_of(k);
-        const auto axis = [](double& o, double d, double content, double area) {
-            // smaller than the screen: centred; larger: no gap at either end
-            const double to = content <= area + 1 ? std::round((area - content) / 2) : std::clamp(std::round(o + d), std::floor(area - content), 0.0);
+        const auto axis = [due = k.answer_due != nullptr](double& o, double d, double content, double area) {
+            // smaller than the screen: centred (but where it was, if it is
+            // about to fill it); larger: no gap at either end
+            const double to = content > area + 1 ? std::clamp(std::round(o + d), std::floor(area - content), 0.0)
+                              : due              ? std::clamp(std::round(o), 0.0, std::max(0.0, std::floor(area - content)))
+                                                 : std::round((area - content) / 2);
             const double left = content <= area + 1 ? d : o + d - to;
             o = to;
             return std::abs(left) < 1 ? 0.0 : left;
@@ -571,6 +594,7 @@ private:
         Win* m = main_of(id);
         if (!m) return;
         if (what == Touch::cancel) {
+            hold_.off();
             for (const auto& f : std::exchange(app_fingers_, {})) f.on->sink_->host_touch_cancel();
             gestures_.cancel(t);
             return;
@@ -583,6 +607,10 @@ private:
                 if (!app_fingers_.empty() || (gestures_.mode() == TouchMode::direct && w->sink_->host_takes_touch())) {
                     if (app_fingers_.empty()) focus_on(w);
                     app_fingers_.push_back({f.id, w});
+                    // (in a menu a finger that stays is only a slow one)
+                    if (app_fingers_.size() == 1 && !w->popup())
+                        hold_.down(f.x / screen_.scale, f.y / screen_.scale, opened_, [this, id] { app_.haptic(id); });
+                    else hold_.off();
                     const auto [x, y] = in_view(*w, f.x, f.y);
                     w->sink_->host_touch_down(f.id, x, y, t);
                     w->sink_->host_touch_frame();
@@ -592,6 +620,16 @@ private:
             const auto a = std::ranges::find(app_fingers_, f.id, &AppFinger::id);
             if (a != app_fingers_.end()) {
                 Win* w = a->on;
+                if (what == Touch::move) hold_.move(f.x / screen_.scale, f.y / screen_.scale);
+                else if (what == Touch::up && app_fingers_.size() == 1 && hold_.up(opened_)) {
+                    // not a tap as well: for the app the touch never was
+                    app_fingers_.clear();
+                    w->sink_->host_touch_cancel();
+                    pointer_at(id, f.x, f.y, t);
+                    gesture_button(PointerButton::right, true, t);
+                    gesture_button(PointerButton::right, false, t);
+                    continue;
+                }
                 const auto [x, y] = in_view(*w, f.x, f.y);
                 if (what == Touch::move) w->sink_->host_touch_motion(f.id, x, y, t);
                 else if (what == Touch::up) { app_fingers_.erase(a); w->sink_->host_touch_up(f.id, t); }
@@ -654,6 +692,8 @@ private:
     Win *focus_{nullptr}, *over_{nullptr}, *grab_{nullptr};
     int held_buttons_{0};
     std::vector<AppFinger> app_fingers_;    // that go to an app as wl_touch
+    Hold hold_{*loop_};                     // ...and what one held still is
+    std::uint64_t opened_{0};               // windows and menus so far
     std::uint64_t clip_generation_{1};
 
     Texture cursor_;
@@ -699,6 +739,7 @@ void Win::present(const Scene& s) {
     });
     if (first) host_->opened(this);
     if (view_.w != was.w || view_.h != was.h) {
+        if (main()) task_->answer_due.reset();
         host_->layout(*task_);
         // a dialog that doesn't fit is asked to; one that can't is shown smaller
         if (first && !main() && !popup()) configure();
@@ -726,7 +767,9 @@ void Win::configure() {
     // An app that can't be this small gets the room it needs, in the shape
     // of the screen, and is shown smaller.
     const double f = std::max({1.0, double(min_.w) / w, double(min_.h) / h});
-    sink_->host_configure({static_cast<int>(std::ceil(w * f)), static_cast<int>(std::ceil(h * f))},
+    const Size want{static_cast<int>(std::ceil(w * f)), static_cast<int>(std::ceil(h * f))};
+    if (view_.w) host_->ask(*task_, want);
+    sink_->host_configure(want,
                           {.activated = host_->main_of(k) == this, .maximized = true, .fullscreen = k.fullscreen});
 }
 

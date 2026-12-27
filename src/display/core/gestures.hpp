@@ -17,6 +17,7 @@
 #include "loop.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -86,6 +87,34 @@ private:
     bool again_{false};                                 // this press came right after one
     double cx_{0}, cy_{0}, w_{0}, h_{0};
     Middle mid_{};
+    std::unique_ptr<EventLoop::Source> timer_;
+};
+
+// A right click for an app that takes touch. Most that do (all of GTK 3's:
+// file managers, editors, GIMP) have nothing for a long press, so with a
+// finger there was no way to their context menus. Some have (GTK 4, Firefox),
+// and that is theirs: the touch goes to the app as ever, and only when one
+// finger was held still, and the app opened nothing over it, is lifting it a
+// right click. Held and then moved it stays the app's own, a drag.
+class Hold {
+public:
+    explicit Hold(EventLoop& loop) : loop_(&loop) {}
+    // The first finger; `opened`: how many windows the app has opened so far.
+    // `held` is called when lifting it now would be a right click.
+    void down(double x, double y, std::uint64_t opened, std::function<void()> held);
+    void move(double x, double y);
+    void off() { timer_.reset(); state_ = State::none; }     // another finger, a cancel
+    // It lifts: is that a right click?
+    [[nodiscard]] bool up(std::uint64_t opened);
+    [[nodiscard]] double x() const noexcept { return x_; }
+    [[nodiscard]] double y() const noexcept { return y_; }
+
+private:
+    enum class State : std::uint8_t { none, down, held };
+    EventLoop* loop_;
+    State state_{State::none};
+    double x_{0}, y_{0};
+    std::uint64_t opened_{0};
     std::unique_ptr<EventLoop::Source> timer_;
 };
 

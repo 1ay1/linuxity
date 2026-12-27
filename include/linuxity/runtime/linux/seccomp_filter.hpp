@@ -616,4 +616,32 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     return true;
 }
 
+// For the tests: a host that refuses what Android refuses an app on x86-64,
+// the calls of the 1990s its own libc no longer makes. Refused the way its
+// filter does (SIGSYS, before ours is asked), so what ptrace_trap.hpp does
+// about that can be checked on a desktop. False where there is nothing to do.
+[[nodiscard]] inline bool install_refusing_filter() {
+#if defined(__x86_64__)
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return false;
+    static constexpr int kOld[] = {
+        SYS_open, SYS_stat, SYS_lstat, SYS_poll, SYS_access, SYS_pipe, SYS_select, SYS_dup2, SYS_pause, SYS_accept,
+        SYS_fork, SYS_vfork, SYS_rename, SYS_mkdir, SYS_rmdir, SYS_creat, SYS_link, SYS_unlink, SYS_symlink,
+        SYS_readlink, SYS_chmod, SYS_chown, SYS_lchown, SYS_getpgrp, SYS_mknod, SYS_epoll_create, SYS_epoll_wait,
+        SYS_inotify_init, SYS_signalfd, SYS_eventfd,
+    };
+    std::vector<sock_filter> f;
+    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, nr))));
+    const std::size_t n = std::size(kOld);
+    for (std::size_t i = 0; i < n; ++i)
+        f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(kOld[i]),
+                             static_cast<std::uint8_t>(n - i), 0));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+    sock_fprog prog{static_cast<unsigned short>(f.size()), f.data()};
+    return ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) == 0;
+#else
+    return false;
+#endif
+}
+
 }  // namespace lx::runtime

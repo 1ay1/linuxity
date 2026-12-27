@@ -466,6 +466,10 @@ private:
     // them (path rewriting may have changed them).
     void sys_done(::pid_t w, bool kernel_owes_exit = false) {
         tasks_[w].in_call = false;
+        // an old call made again as its replacement (rerun_as_allowed): at
+        // its exit the guest's own arguments go back. (Answered at the
+        // entry, or let run by itself, its exit stop is still to come.)
+        if (legacy_armed(w) && !kernel_owes_exit && syscall_stop_op(w) == 2) legacy_done(w, tasks_[w]);
         auto it = gtr_.find(w);
         if (it == gtr_.end() || !it->second.in_sys || it->second.exec_exit_pending ||
             it->second.defer_exec) return;

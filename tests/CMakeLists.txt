@@ -185,6 +185,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET linuxity)
     # what is open in a tree outlives its lazy unmount (bubblewrap's /proc)
     add_test(NAME lazy_umount COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/lazy_umount.sh $<TARGET_FILE:linuxity>)
     set_tests_properties(lazy_umount PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # a host that refuses x86-64's old calls (Android): the result and the registers are the kernel's
+    add_test(NAME legacy_calls COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/legacy_calls.sh $<TARGET_FILE:linuxity>)
+    set_tests_properties(legacy_calls PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 if(TARGET test_env_config)
     target_link_libraries(test_env_config PRIVATE z linuxity_xz)   # env/backup.hpp, env/archive.hpp
@@ -281,6 +284,12 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME session_basics
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/session_basics.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(session_basics PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # programs mapped by the exec stub, as on Android
+    if(TARGET linuxity_exec)
+        add_test(NAME exec_stub
+                 COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/exec_stub.sh $<TARGET_FILE:linuxity> $<TARGET_FILE:linuxity_exec> \"$LINUXITY_TEST_ROOT\"")
+        set_tests_properties(exec_stub PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     # mount propagation, every step against the kernel's own in a user namespace
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")

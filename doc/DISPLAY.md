@@ -383,7 +383,12 @@ app passes on what its views hear (`AndroidHost`) and is told what to show
 - **Touch** goes to an app as `wl_touch` if it takes it. For one that doesn't,
   or when the user prefers a trackpad with a cursor, `core/gestures.hpp`
   makes a pointer of it: tap, hold for the right button, drag, two-finger
-  scroll, pinch to zoom.
+  scroll, pinch to zoom. An app that does take touch gets a right click too
+  where a finger was held still and the app opened nothing for it (`Hold`):
+  GTK 3 has no long press, and its context menus could not be reached.
+- **A keyboard or a turn of the phone** asks the app for a new size once.
+  Until it answers (400 ms at most) its window keeps its scale and place;
+  only one that can't be that small is shown smaller.
 - **Typing** goes through `text-input-v3` where a text field has the focus,
   and as key presses elsewhere; characters the layout has no key for borrow
   a spare one (`Seat::type`).

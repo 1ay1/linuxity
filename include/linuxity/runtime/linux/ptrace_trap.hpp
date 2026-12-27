@@ -178,6 +178,16 @@ public:
         // call coming in is that wait going on (see rerun_if_ignored)
         std::chrono::steady_clock::time_point wait_end{};
         bool wait_on{false};
+        // A call of the 1990s the host refused and that runs again as the
+        // one that replaced it (rerun_as_allowed): the number and arguments
+        // the guest made it with, to give back when it is over, where it
+        // was made, and whether the replacement has started. (More than one
+        // only when a signal handler makes such a call in between.)
+        struct Legacy {
+            std::uint64_t nr; std::array<std::uint64_t, 6> args; std::uint64_t pc; bool entered;
+            std::optional<std::int64_t> says{};     // what the guest's call answers where the replacement succeeds
+        };
+        std::vector<Legacy> legacy{};
     };
 
     [[nodiscard]] Status start(UAddr, UAddr) {
@@ -321,6 +331,8 @@ public:
             // seccomp is unavailable the parent falls back to PTRACE_SYSCALL,
             // which is always correct (just slower). LINUXITY_TEST_NO_SECCOMP=1
             // forces that fallback (tests only).
+            // (LINUXITY_TEST_HOST_REFUSES: a host that refuses the old calls, as Android does)
+            if (std::getenv("LINUXITY_TEST_HOST_REFUSES")) (void)install_refusing_filter();
             char ok_byte = (!std::getenv("LINUXITY_TEST_NO_SECCOMP") &&
                             install_trap_filter()) ? 1 : 0;
             if (seccomp_pipe[1] >= 0) {
@@ -546,6 +558,7 @@ public:
                 // stop (a group kill racing its fork) was never in tasks_, and
                 // taking it off the count anyway ran the count down to nothing
                 // with the guest still running -- which ended the session.
+                legacy_forget(w);
                 const bool counted = tasks_.erase(w) != 0;
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -598,6 +611,11 @@ public:
                     announced_.insert(child);
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first
                     if (lean_.count(w)) lean_.insert(child);   // the kernel copies the options
+                    // (a fork made again as clone: the child starts with the registers the guest had)
+                    if (legacy_armed(w)) {
+                        legacy_kids_[child] = tasks_[w].legacy.back().args;
+                        legacy_child(child);
+                    }
                     release_newborn(child);
                 }
                 // A fork/vfork is a new PROCESS in the guest's world; a
@@ -687,6 +705,7 @@ public:
                     std::string comm = comm_from(w, cmd, prog);
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
+                legacy_forget(w);
                 tasks_[w] = Task{};        // fresh image, back at-entry
                 if (!rings_.empty()) uring_execed(w);
                 if (seccomp_ && !watching_ && !gtr_.count(w)) exit_stop(w, false);
@@ -800,6 +819,7 @@ public:
                     }
                     if (tasks_.try_emplace(w).second) ++live_;
                     settle_clone_tids(w);
+                    if (!legacy_kids_.empty()) legacy_child(w);
                     if (gt_on_new_task(w)) continue;
                     // A guest SIGSTOP sent before the attach stop was taken
                     // merged into it (one pending SIGSTOP max). Deliver it.
@@ -835,6 +855,7 @@ public:
                 if (!real_trap) {
                     if (tasks_.try_emplace(w).second) ++live_;
                     settle_clone_tids(w);
+                    if (!legacy_kids_.empty()) legacy_child(w);
                     if (gt_on_new_task(w)) continue;
                     resume_run(w, 0);
                     continue;
@@ -853,10 +874,12 @@ public:
                 Task& t = tasks_[w];
                 // a stop the guest tracer asked for (PTRACE_SYSCALL)
                 if (gt_on_sys_stop(w, t)) continue;
+                if (!t.legacy.empty() && legacy_stop(w, t)) continue;
                 // Under the filter, the exit of a call being served: nothing
                 // to tell apart, and finalize_exit reads what it needs.
                 if (seccomp_ && t.in_call && !watched_ && !is_strict(w)) {
                     finalize_exit(w, t);
+                    if (!t.legacy.empty() && !t.in_call) legacy_done(w, t);
                     resume_run(w, 0);
                     continue;
                 }
@@ -931,6 +954,7 @@ public:
                 // EXIT stop: finalize the action recorded at entry, then let
                 // the task run FREE again (CONT) until its next filtered call.
                 finalize_exit(w, t);
+                if (!t.legacy.empty() && !t.in_call) legacy_done(w, t);
                 resume_run(w, 0);
                 continue;
             }
@@ -1089,11 +1113,23 @@ public:
         const abi::Sysno sc = abi::decode(kTraceeArch, static_cast<std::uint64_t>(nr));
         Regs rr{};
         if (!Regs::fetch(w, rr)) return false;
+        // The call that runs is not the one the guest made, and the guest must
+        // not see that: a system call leaves every register but the result's
+        // (and rcx, r11) as it found them, and compiled code counts on it.
+        // musl keeps stat()'s buffer in r8 across its `stat`; made again as
+        // newfstatat with the arguments moved (and r8 zeroed for the flags),
+        // every `ls` of a directory died of SIGSEGV. So the guest's own are
+        // kept (Task::legacy) and put back at the replacement's exit:
+        // legacy_stop.
+        const Task::Legacy made{static_cast<std::uint64_t>(nr),
+                                {rr.arg(0), rr.arg(1), rr.arg(2), rr.arg(3), rr.arg(4), rr.arg(5)}, rr.pc(), false, {}};
         if (sc == abi::Sysno::accept) {
             rr.set_nr(encode(kTraceeArch, abi::Sysno::accept4));
             rr.set_arg(3, 0);   // accept4 flags: none, i.e. plain accept
             rr.rewind_to_syscall();
             if (!rr.store(w)) return false;
+            tasks_[w].legacy.push_back(made);
+            legacy_tids_.insert(w);
             resume_run(w, 0);
             return true;
         }
@@ -1115,6 +1151,7 @@ public:
             return ::process_vm_writev(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(n);
         };
         abi::Sysno to = abi::Sysno::unknown;
+        std::optional<std::int64_t> says;
         std::array<std::uint64_t, 6> v{a(0), a(1), a(2), a(3), a(4), a(5)};
         using S = abi::Sysno;
         switch (sc) {
@@ -1125,7 +1162,12 @@ public:
             case S::access: to = S::faccessat; v = {cwd, a(0), a(1)}; break;
             case S::pipe: to = S::pipe2; v = {a(0), 0}; break;
             case S::dup2:
-                if (a(0) == a(1)) return false;     // (dup3 refuses that; dup2 said "it is")
+                // (dup3 refuses a descriptor onto itself; dup2 says "it is", if it is one)
+                if (static_cast<std::int32_t>(a(0)) == static_cast<std::int32_t>(a(1))) {
+                    to = S::fcntl; v = {a(0), 1 /*F_GETFD*/};
+                    says = static_cast<std::int32_t>(a(0));
+                    break;
+                }
                 to = S::dup3; v = {a(0), a(1), 0}; break;
             case S::epoll_create: to = S::epoll_create1; v = {0}; break;
             case S::epoll_wait: to = S::epoll_pwait; v = {a(0), a(1), a(2), a(3), 0, 8}; break;
@@ -1142,6 +1184,13 @@ public:
             case S::chmod: to = S::fchmodat; v = {cwd, a(0), a(1)}; break;
             case S::chown: to = S::fchownat; v = {cwd, a(0), a(1), a(2), 0}; break;
             case S::lchown: to = S::fchownat; v = {cwd, a(0), a(1), a(2), AT_SYMLINK_NOFOLLOW}; break;
+            case S::mknod: to = S::mknodat; v = {cwd, a(0), a(1), a(2)}; break;
+            case S::getpgrp: to = S::getpgid; v = {0}; break;
+            // (the blob makes these itself; where it is off, or the program
+            // is none it rewrote, every fork was "Function not implemented")
+            case S::fork: to = S::clone; v = {SIGCHLD}; break;
+            case S::vfork: to = S::clone; v = {CLONE_VM | CLONE_VFORK | SIGCHLD}; break;
+            case S::pause: to = S::ppoll; v = {0, 0, 0, 0, 8}; break;
             case S::poll: {
                 // its timeout is a count of milliseconds; ppoll's a time, in memory
                 const auto ms = static_cast<std::int32_t>(a(2));
@@ -1174,11 +1223,74 @@ public:
         for (int i = 0; i < 6; ++i) rr.set_arg(i, v[static_cast<std::size_t>(i)]);
         rr.rewind_to_syscall();
         if (!rr.store(w)) return false;
-        resume_run(w, 0);
+        Task& t = tasks_[w];
+        t.legacy.push_back(made);
+        t.legacy.back().says = says;
+        legacy_tids_.insert(w);
+        resume_run(w, 0);       // (which asks for this task's syscall stops while that is set)
         return true;
 #else
         return false;
 #endif
+    }
+
+    // -- a call made again as its replacement: giving the guest's registers back --
+    std::unordered_set<::pid_t> legacy_tids_;     // tasks with Task::legacy set
+    // ...and the children such a call made (fork as clone), whose registers are still to be put right
+    std::unordered_map<::pid_t, std::array<std::uint64_t, 6>> legacy_kids_;
+    [[nodiscard]] bool legacy_armed(::pid_t w) const { return !legacy_tids_.empty() && legacy_tids_.count(w) != 0; }
+    void legacy_forget(::pid_t w) {
+        if (!legacy_tids_.empty()) legacy_tids_.erase(w);
+        if (!legacy_kids_.empty()) legacy_kids_.erase(w);
+    }
+    // (when it is stopped: at once if its stop came before its maker's event, else at that stop)
+    void legacy_child(::pid_t c) {
+        const auto it = legacy_kids_.find(c);
+        if (it == legacy_kids_.end()) return;
+        Regs rr{};
+        if (!Regs::fetch(c, rr)) return;
+        for (int i = kTraceeArch == abi::Arch::aarch64 ? 1 : 0; i < 6; ++i) rr.set_arg(i, it->second[static_cast<std::size_t>(i)]);
+        (void)rr.store(c);
+        legacy_kids_.erase(it);
+    }
+    // A syscall stop of such a task. True: dealt with, and the task runs on.
+    bool legacy_stop(::pid_t w, Task& t) {
+        Regs rr{};
+        if (!Regs::fetch(w, rr)) return false;
+        const int op = syscall_stop_op(w);
+        Task::Legacy& l = t.legacy.back();
+        const bool ours = rr.pc() == l.pc;
+        // (a kernel that can't say which: the first stop there is the entry)
+        const bool entry = op ? op == 1 : ours && !l.entered && !t.in_call;
+        if (entry) {
+            if (t.in_call) return false;
+            if (ours) l.entered = true;
+            ::ptrace(PTRACE_SYSCALL, w, 0, 0);      // on to our filter's stop, or the exit
+            return true;
+        }
+        if (t.in_call) return false;                // the exit of a call being served: finalize_exit's first
+        if (ours && l.entered) {
+            legacy_done(w, t);
+            resume_run(w, 0);
+            return true;
+        }
+        ::ptrace(PTRACE_SYSCALL, w, 0, 0);          // some other call's exit (a signal handler's)
+        return true;
+    }
+    // The replacement is over: the guest's arguments are in its registers
+    // again. One the kernel is about to start over (-ERESTART*) starts over
+    // as the guest made it, and comes back here the way it first did.
+    // (aarch64 has the result where the first argument was.)
+    void legacy_done(::pid_t w, Task& t) {
+        const Task::Legacy& l = t.legacy.back();
+        Regs rr{};
+        if (!Regs::fetch(w, rr) || rr.pc() != l.pc || !l.entered) return;   // (some other call's exit)
+        for (int i = kTraceeArch == abi::Arch::aarch64 ? 1 : 0; i < 6; ++i) rr.set_arg(i, l.args[static_cast<std::size_t>(i)]);
+        if (const auto rv = static_cast<long long>(rr.ret()); rv <= -512 && rv >= -514) rr.set_nr(l.nr);
+        else if (l.says && rv >= 0) rr.set_ret(*l.says);
+        (void)rr.store(w);
+        t.legacy.pop_back();
+        if (t.legacy.empty()) legacy_tids_.erase(w);
     }
 
     // A guest died on a signal. Under LINUXITY_TRACE say so, because the
@@ -1470,7 +1582,7 @@ public:
             gt_plain_resume(w, sig);
             return;
         }
-        ::ptrace(seccomp_ && !watching_ && !strict_tgids_.count(host_tgid_of(w)) ? PTRACE_CONT : PTRACE_SYSCALL, w, 0, sig);
+        ::ptrace(seccomp_ && !watching_ && !strict_tgids_.count(host_tgid_of(w)) && !legacy_armed(w) ? PTRACE_CONT : PTRACE_SYSCALL, w, 0, sig);
     }
     // Whether stopped task w stops once more as it exits. That stop puts
     // right the locks it dies holding (robust_on_exit) and tells whoever
@@ -2175,6 +2287,20 @@ public:
             if (t.regs.arg(k) != t.guest_regs.arg(k)) return true;
         return false;
     }
+    // ...which is this: `r`, the task's registers at the exit of a call we
+    // ran with other arguments (a path of the host's, a pid of the host's),
+    // gets the guest's again. The kernel leaves every register but the
+    // result's as it found it, and compiled code counts on that: a path still
+    // in rdi after open() was the host's, in the scratch under the stack.
+    // True if any moved. (aarch64 has the result where the first one was.
+    // And not after an exec that went through: those are the new program's.)
+    [[nodiscard]] static bool give_back(const Task& t, Regs& r) noexcept {
+        if (r.pc() != t.guest_regs.pc()) return false;
+        bool moved = false;
+        for (int k = kTraceeArch == abi::Arch::aarch64 ? 1 : 0; k < 6; ++k)
+            if (r.arg(k) != t.guest_regs.arg(k)) { r.set_arg(k, t.guest_regs.arg(k)); moved = true; }
+        return moved;
+    }
 
     // Like forward(), but SYNCHRONOUS: step the syscall to its EXIT stop and
     // return the kernel's real result (rax). Used for dup/dup2/dup3/fcntl,
@@ -2580,6 +2706,7 @@ public:
         Regs rr{};
         (void)Regs::fetch(cur_, rr);
         std::int64_t ret = static_cast<std::int64_t>(rr.ret());
+        if (give_back(t, rr)) (void)rr.store(cur_);
         sys_done(cur_);
         // Run the caller's post-exit patch WHILE the task is still stopped at
         // its syscall-exit (e.g. scrub a stat buffer the kernel just filled).
@@ -2613,18 +2740,16 @@ public:
         }
         t.action = Action::none;
         const std::uint64_t guest_ptr = t.regs.arg(path_arg);
-        t.on_exit = [w = cur_, path_arg, guest_ptr, blob,
+        t.on_exit = [w = cur_, path_arg, guest_ptr, blob, pc = t.regs.pc(),
                      fn = std::move(on_exit)](std::int64_t ret) {
-            // -ERESTART*: the kernel re-runs the call with these registers,
-            // and a signal handler may overwrite the scratch path on the
-            // stack, so point the arg back at the guest's own string.
-            if (ret <= -512 && ret >= -516) {
-                Regs now{};
-                if (Regs::fetch(w, now)) {
-                    set_arg(now, path_arg, guest_ptr);
-                    if (blob) set_arg(now, blob->first, blob->second);
-                    (void)now.store(w);
-                }
+            // The guest's own pointers again: for the guest, which had them
+            // there, and for the kernel if it runs the call again (-ERESTART*:
+            // a signal handler may overwrite the scratch path on the stack).
+            Regs now{};
+            if (Regs::fetch(w, now) && now.pc() == pc && (now.arg(path_arg) != guest_ptr || blob)) {
+                set_arg(now, path_arg, guest_ptr);
+                if (blob) set_arg(now, blob->first, blob->second);
+                (void)now.store(w);
             }
             fn(ret);
         };
@@ -2650,6 +2775,7 @@ public:
         Regs rr{};
         (void)Regs::fetch(cur_, rr);
         const std::int64_t ret = static_cast<std::int64_t>(rr.ret());
+        if (give_back(t, rr)) (void)rr.store(cur_);
         sys_done(cur_);
         if (post_exit) post_exit(ret);
         resume_task(cur_);
@@ -2767,10 +2893,11 @@ public:
                                  std::string(reinterpret_cast<const char*>(saved.data()), saved.size() - 1));
                 cur_ = keep;
             }
-            // a restarted call has to see the guest's socklen again
-            if (ret <= -512 && ret >= -516 && len_arg >= 0) {
+            // the guest's socklen again: its own to find there, and the
+            // kernel's to read if it runs the call again
+            if (len_arg >= 0) {
                 Regs now{};
-                if (Regs::fetch(w, now)) { now.set_arg(len_arg, old_len); (void)now.store(w); }
+                if (Regs::fetch(w, now) && now.arg(len_arg) != old_len) { now.set_arg(len_arg, old_len); (void)now.store(w); }
             }
             if (fn) fn(ret);
         };
@@ -4464,6 +4591,8 @@ private:
                     clone_returned(w, host, l > 0 ? l : g);
                 }
             }
+            // (the entry translation's pids and flags: the guest had its own there)
+            if (args_rewritten(t) && Regs::fetch(w, r) && give_back(t, r)) (void)r.store(w);
         }
         t.action = Action::none;
         sys_done(w);
@@ -4541,6 +4670,7 @@ private:
                 }
                 // Retained past exit — see the note in next(): the parent's
                 // wait4 still needs to translate this reaped pid.
+                legacy_forget(w);
                 const bool counted = tasks_.erase(w) != 0;   // see next()
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -4595,6 +4725,7 @@ private:
                     std::string comm = comm_from(w, cmd, prog);
                     proc_events_.push_back({ProcEvent::exec, gpid_of(w), 0, std::move(comm), std::move(cmd)});
                 }
+                legacy_forget(w);
                 tasks_[w] = Task{};
                 if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
                 ig_forget(host_tgid_of(w));

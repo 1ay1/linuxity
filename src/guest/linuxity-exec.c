@@ -150,8 +150,11 @@ __attribute__((used)) _Noreturn void lx_exec_main(uintptr_t* sp) {
             die(path, "cannot map it");
         const uintptr_t anon = ph[i].p_filesz ? UP(file_end) : DOWN(at);
         if (ph[i].p_filesz && mem_end > file_end && (prot & P_W)) {
+            /* to the end of the page, as the kernel does, not of .bss: glibc's
+               loader makes its first objects in what is left of it and takes
+               it for zeros (it found the file's section headers) */
             char* z = (char*)file_end;
-            char* const end = (char*)(mem_end < anon ? mem_end : anon);
+            char* const end = (char*)anon;
             while (z < end) { *z++ = 0; __asm__ volatile("" : : : "memory"); }
         }
         if (UP(mem_end) > anon &&

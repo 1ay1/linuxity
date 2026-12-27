@@ -1034,6 +1034,31 @@ void test_gestures() {
     check(s.take() == "s" && s.scrolled > 25, "two fingers along: scroll");
 }
 
+void test_hold() {
+    const auto loop = make_poll_loop();
+    Hold h{*loop};
+    int felt = 0;
+    const auto down = [&](std::uint64_t opened) { h.down(50, 60, opened, [&] { ++felt; }); };
+    const auto wait = [&](int ms) {
+        const auto t = loop->every(std::chrono::milliseconds(ms), [&] { loop->stop(); });
+        loop->run();
+    };
+    down(3);
+    check(!h.up(3) && felt == 0, "an app's touch: a tap is only a tap");
+    down(3); wait(700); h.move(53, 62);
+    check(felt == 1 && h.up(3), "an app's touch: held still, and lifted, is a right click");
+    check(!h.up(3), "... once");
+    down(3); wait(700);
+    check(!h.up(4), "... not when the app opened a menu of its own");
+    down(3); wait(700); h.move(80, 60);
+    check(!h.up(3), "... nor when it went on as a drag");
+    felt = 0;
+    down(3); h.move(80, 60); wait(700);
+    check(felt == 0 && !h.up(3), "... nor when it moved before");
+    down(3); h.off(); wait(700);
+    check(felt == 0 && !h.up(3), "... nor with a second finger");
+}
+
 }  // namespace
 
 int main() {
@@ -1042,6 +1067,7 @@ int main() {
     test_typing_into_a_terminal();
     test_dialog_and_hidden_frames();
     test_gestures();
+    test_hold();
     test_registry();
     test_toplevel_pixels();
     test_subsurface_and_frame();

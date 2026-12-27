@@ -200,6 +200,8 @@ public:
             return;
         }
         auto& r = table_[guest_path];
+        // (said again at every start for the runtime directory: nothing new to journal)
+        if ((r.have & MetaRecord::kMode) && r.mode == (mode & abi::wire::kPermMask)) return;
         r.mode = mode & abi::wire::kPermMask;
         r.have |= MetaRecord::kMode;
         append(guest_path, r);
@@ -223,6 +225,9 @@ public:
             (gid == 0 || gid == 0xffffffffu))
             return;
         auto& r = table_[guest_path];
+        const bool same = (uid == 0xffffffffu || ((r.have & MetaRecord::kUid) && r.uid == uid)) &&
+                          (gid == 0xffffffffu || ((r.have & MetaRecord::kGid) && r.gid == gid));
+        if (same) { if (is_redundant(r)) table_.erase(guest_path); return; }
         if (uid != 0xffffffffu) { r.uid = uid; r.have |= MetaRecord::kUid; }
         if (gid != 0xffffffffu) { r.gid = gid; r.have |= MetaRecord::kGid; }
         if (is_redundant(r)) { table_.erase(guest_path); append_tombstone(guest_path); return; }

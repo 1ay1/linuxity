@@ -128,6 +128,14 @@ std::shared_ptr<std::string> mount_guest_files(K& k, const Options& o, bool quie
             });
     }
 
+    // "/" is the image's root directory: 0755 in every distribution. The
+    // directory that holds it on the host is whatever the host made it --
+    // 0700 when an app made it (Android), or anyone under a tight umask --
+    // and shown as that, nobody but root could list "/" (`ls /`: Permission
+    // denied, for the user every environment on a phone is made with).
+    // Unless the guest has said otherwise (Arch's filesystem package: 0555).
+    if (!quiet_events && !k.files().meta().lookup("/")) k.files().meta().set_mode("/", 0755);
+
     // /etc/machine-id: what a machine writes at its first boot, and an image
     // comes without (the file is empty, or not there). Nothing boots here,
     // and without it nothing finds a session bus: "Cannot spawn a message
