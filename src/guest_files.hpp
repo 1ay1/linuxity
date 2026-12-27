@@ -2,7 +2,8 @@
 //
 // A pristine rootfs ships /etc/resolv.conf empty or absent, and /etc/hostname
 // and /etc/hosts that know nothing of the name the environment was given.
-// linuxity serves those three as virtual files (it never mutates the image).
+// linuxity serves those three as virtual files (it never mutates the image),
+// and /etc/machine-id where the image has none.
 // That was done only by the Linux runner, so on a Mac every fresh
 // environment had no DNS at all: `apk add git` said "DNS: transient error"
 // and every first command failed. It is policy over the rootfs and Options,
@@ -16,6 +17,8 @@
 #include "linuxity/env/store.hpp"
 #include "linuxity/kernel/resolver.hpp"
 
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -29,6 +32,45 @@ namespace detail {
     vf.bytes.assign(reinterpret_cast<const std::byte*>(body.data()),
                     reinterpret_cast<const std::byte*>(body.data() + body.size()));
     return vf;
+}
+
+// 32 lowercase hex digits, as machine-id(5) has them
+[[nodiscard]] inline bool machine_id_ok(std::string_view s) {
+    if (!s.empty() && s.back() == '\n') s.remove_suffix(1);
+    if (s.size() != 32) return false;
+    for (const char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return s.find_first_not_of('0') != std::string_view::npos;
+}
+
+// A machine id: random, as a first boot makes one (`from_image` false), or
+// one that follows from the image, the same in every process of a run.
+[[nodiscard]] inline std::string machine_id_new(const Options& o, bool from_image) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    unsigned char raw[16] = {};
+    bool random = false;
+    if (!from_image)
+        if (std::FILE* f = std::fopen("/dev/urandom", "rb")) {
+            random = std::fread(raw, 1, sizeof raw, f) == sizeof raw;
+            std::fclose(f);
+        }
+    if (!random) {
+        std::uint64_t a = 1469598103934665603ull, b = 0x9e3779b97f4a7c15ull;
+        for (const char c : o.root) {
+            a = (a ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+            b = (b + static_cast<unsigned char>(c)) * 0xff51afd7ed558ccdull;
+            b ^= b >> 33;
+        }
+        for (int i = 0; i < 8; ++i) {
+            raw[i] = static_cast<unsigned char>(a >> (8 * i));
+            raw[8 + i] = static_cast<unsigned char>(b >> (8 * i));
+        }
+    }
+    raw[6] = static_cast<unsigned char>((raw[6] & 0x0f) | 0x40);   // a v4 UUID, as systemd makes them
+    raw[8] = static_cast<unsigned char>((raw[8] & 0x3f) | 0x80);
+    std::string id;
+    for (const unsigned char c : raw) { id += kHex[c >> 4]; id += kHex[c & 15]; }
+    return id;
 }
 }  // namespace detail
 
@@ -84,6 +126,35 @@ std::shared_ptr<std::string> mount_guest_files(K& k, const Options& o, bool quie
             k.files().mount_virtual("/etc/hostname", [&k](std::string_view) -> Result<kernel::VirtualFile> {
                 return detail::text_file(k.machine().nodename + "\n");
             });
+    }
+
+    // /etc/machine-id: what a machine writes at its first boot, and an image
+    // comes without (the file is empty, or not there). Nothing boots here,
+    // and without it nothing finds a session bus: "Cannot spawn a message
+    // bus without a machine-id", from every program that keeps its settings
+    // behind one (Thunar, anything of GNOME's or Xfce's). So it is written
+    // here as a first boot writes it: a file among the environment's
+    // changes, the guest's to read, replace or remove from then on. Where
+    // there is nowhere to write but the image (which stays as it came), one
+    // is served instead. One the image or the user has put there stays.
+    {
+        const auto mpc = k.files().classify("/etc/machine-id");
+        const std::string own = mpc.realm == kernel::Realm2::host_backed ? env::slurp(mpc.host_path).value_or("") : std::string{};
+        if (!detail::machine_id_ok(own) && mpc.realm != kernel::Realm2::virtual_file) {
+            bool written = false;
+            if (!quiet_events) {
+                const auto wpc = k.files().classify("/etc/machine-id", /*for_write=*/true);
+                const std::string image = o.root + (o.root.ends_with('/') ? "" : "/");
+                if (wpc.realm == kernel::Realm2::host_backed && !wpc.host_path.empty() && !wpc.host_path.starts_with(image)) {
+                    written = env::write_file_atomic(wpc.host_path, detail::machine_id_new(o, false) + "\n");
+                    if (written) k.files().clear_whiteout_if_any("/etc/machine-id");
+                }
+            }
+            if (!written)
+                k.files().mount_virtual("/etc/machine-id", [id = detail::machine_id_new(o, true) + "\n"](std::string_view) -> Result<kernel::VirtualFile> {
+                    return detail::text_file(id);
+                });
+        }
     }
 
     // /etc/hosts: the image's own, plus the hostname when it lacks it, so

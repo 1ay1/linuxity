@@ -118,6 +118,7 @@ public:
 
         if (o_.cfg.bridge) start_bridge();
         add_x11();
+        add_bus(false);
 
         (void)env::write_file_atomic(o_.pid_path, std::to_string(::getpid()) + "\n");
         for (auto& sc : o_.cfg.services) {
@@ -125,8 +126,12 @@ public:
             sv.cfg = sc;
             services_[sc.name] = std::move(sv);
         }
-        for (auto& [name, sv] : services_)
-            if (sv.cfg.autostart) start_service(sv);
+        // Started from idle(), once the engine runs: one launched from here
+        // came before the in-guest handler was set up and ran the loader
+        // rewritten for it all the same -- every dynamically linked service
+        // died of SIGSEGV at the instance's start (and was started again a
+        // moment later, if it was one that is).
+        boot_services_ = true;
 
         env::status().event("ready", "instance " + o_.env_name + " is up (pid " +
                                          std::to_string(::getpid()) + ")",
@@ -156,7 +161,7 @@ public:
         const std::size_t first_job = p.size();
         for (const auto& j : jobs_) p.push_back({j.out_fd, POLLIN, 0});
 
-        int timeout = block ? next_timer_ms() : 0;
+        int timeout = block && !boot_services_ ? next_timer_ms() : 0;
         const int n = ::poll(p.data(), static_cast<nfds_t>(p.size()), timeout);
         if (n < 0 && errno != EINTR) return false;
         // paths from here on are the environment's, not those of whoever
@@ -167,6 +172,10 @@ public:
             explicit Own(Kern& kk) : k{kk} { const std::lock_guard g{k.mutex()}; view.emplace(k.files(), k.procs().init_pid()); }
             ~Own() { const std::lock_guard g{k.mutex()}; view.reset(); }
         } own{k_};
+
+        if (std::exchange(boot_services_, false))
+            for (auto& [name, sv] : services_)
+                if (sv.cfg.autostart && !sv.pid && sv.state == SvcState::stopped) start_service(sv);
 
         if (p[2].revents & POLLIN) on_signal();
         if (p[1].revents & POLLIN) accept_clients();
@@ -395,6 +404,7 @@ private:
         // listens on a few): a program launched has its own window on the
         // host, not a corner of a screen it shares with the others.
         if (x11_) set("DISPLAY", ":" + std::to_string(next_display_++ % 8));
+        if (!bus_.empty() && env_get(e, "DBUS_SESSION_BUS_ADDRESS").empty()) set("DBUS_SESSION_BUS_ADDRESS", bus_);
         for (const auto& [k, v] : extra) set(k, v);
         return e;
     }
@@ -473,6 +483,7 @@ private:
         std::vector<std::string> argv = spec.argv;
         if (argv.empty()) argv = o_.cfg.command;
         if (argv.empty()) argv = {shell, "-l"};
+        if (spec.service.empty()) add_bus(true);    // (one installed since the instance came up counts too)
         auto envp = session_env(*u, shell, spec.env);
         session_display(envp, spec);
         std::string guest = argv[0];
@@ -794,7 +805,7 @@ private:
             applied.push_back("service." + sc.name);
         }
         for (auto it = services_.begin(); it != services_.end();) {
-            const bool keep = it->first == kX11 ||      // ours, not the config's
+            const bool keep = it->first == kX11 || it->first == kBus ||      // ours, not the config's
                               std::any_of(next.services.begin(), next.services.end(),
                                           [&](const env::Service& s) { return s.name == it->first; });
             if (keep) { ++it; continue; }
@@ -910,6 +921,32 @@ private:
         services_[kX11] = std::move(sv);
         x11_ = true;
         kernel::own_x11().store(true);
+    }
+
+    // A D-Bus session bus. A desktop session always has one, at
+    // $XDG_RUNTIME_DIR/bus, and what runs in it counts on that: settings
+    // (xfconf, dconf's writer), a file manager's volumes and thumbnails,
+    // notifications, portals, accessibility. Without one each of those is an
+    // error at start ("Failed to initialize Xfconf", "Cannot autolaunch D-Bus
+    // without X11 $DISPLAY") and some programs give up. So the image's own
+    // dbus-daemon is a service of the instance's, as its login user, for as
+    // long as the instance is up; an image without one gets none. (On a Mac
+    // the same, started when first asked for: src/session_bus.hpp.)
+    static constexpr const char* kBus = "bus";
+    void add_bus(bool now) {
+        if (services_.count(kBus)) return;
+        const std::string rt = env_get(h_.base_env, "XDG_RUNTIME_DIR");
+        if (!rt.starts_with("/run/user/") || !env_get(h_.base_env, "DBUS_SESSION_BUS_ADDRESS").empty()) return;
+        const std::string daemon = h_.which("dbus-daemon", "/usr/bin:/bin:/usr/local/bin");
+        if (daemon.empty()) return;
+        Svc sv;
+        sv.cfg.name = kBus;
+        sv.cfg.command = {daemon, "--session", "--address=unix:path=" + rt + "/bus", "--nofork", "--nopidfile"};
+        sv.cfg.cwd = "/";
+        sv.cfg.restart = env::Restart::on_failure;
+        bus_ = "unix:path=" + rt + "/bus";
+        auto& ref = services_[kBus] = std::move(sv);
+        if (now) start_service(ref);     // (at the instance's start it is one of those started together)
     }
 
     void accept_bridge() {
@@ -1136,6 +1173,8 @@ private:
     std::string bridge_name_;
     std::string helpers_path_;
     bool x11_{false};                       // sessions get an X11 display (add_x11)
+    bool boot_services_{false};             // the services of the instance's start are still to be started
+    std::string bus_;                       // ...and this D-Bus session bus (add_bus)
     std::map<std::string, std::string> display_mounts_;   // a caller's display socket (host path) -> where sessions find it
     mutable unsigned next_display_{0};
     std::int64_t bridge_seq_{0};

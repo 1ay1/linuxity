@@ -289,7 +289,13 @@ private:
         if (!fs.is_mount_point(*tgt)) return eno(Errno::einval);
         if (fixed_mount(*tgt)) return val(0);
         if (!(f & kDetach) && mount_in_use(*tgt)) return eno(Errno::ebusy);
-        return eno_or_ok(fs.umount_guest(*tgt, f & kDetach));
+        std::vector<std::int32_t> pids;
+        if (f & kDetach) {
+            const auto mns = me().ns[kernel::NsKind::mnt];
+            for (const std::int32_t p : k_.procs().pids())
+                if (k_.procs().ns_of(p)[kernel::NsKind::mnt] == mns) pids.push_back(p);
+        }
+        return eno_or_ok(fs.umount_guest(*tgt, f & kDetach, pids));
     }
 
     // pivot_root(new_root, put_old), on our mount table. Only inside a mount

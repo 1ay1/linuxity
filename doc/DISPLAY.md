@@ -267,6 +267,21 @@ linuxity-display, `LIBGL_ALWAYS_SOFTWARE=1` as well: there is no GPU to
 share, so GL apps render with Mesa's llvmpipe (JIT, multithreaded) into
 `wl_shm` buffers.
 
+What a desktop program counts on besides a display is there too, as a
+booted machine would have made it:
+
+- a session bus. An instance runs the image's own `dbus-daemon` at
+  `$XDG_RUNTIME_DIR/bus` (the service `bus` in `linuxity svc`, as the login
+  user) and sessions get `DBUS_SESSION_BUS_ADDRESS`. An image without
+  dbus has none. On a Mac it is started when first asked for.
+- `/etc/machine-id`. An image comes with it empty or missing; it is written
+  at the first start, among the environment's changes, and is the guest's
+  from then on.
+- `/run/user/UID` is its user's, mode 0700 (dbus-daemon refuses any other).
+- `/dev/full`, also where the host keeps its own from an app (Android):
+  bubblewrap's `--dev` binds it, and GTK loads every image in such a
+  sandbox (glycin).
+
 All of it lives under one 0700 directory of the host user's: no other
 account on the machine can reach the compositor, the windows, or the
 clipboard.

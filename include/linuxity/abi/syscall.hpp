@@ -86,6 +86,7 @@
 #endif
 #include <ctime>
 #include "linuxity/host/fd_link.hpp"
+#include "linuxity/host/dev_full.hpp"
 #include "linuxity/host/long_path.hpp"
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/host/packet_socket.hpp"
@@ -357,6 +358,8 @@ public:
 #if defined(__linux__)
         if (bpf_filters_active())
             if (auto o = bpf_gate(sc, r)) return *std::move(o);
+        if (full_dev_active())
+            if (auto o = full_gate(sc, r)) return *std::move(o);
         const bool watched = fanotify_active();
         if (watched) {
             if (auto o = fan_gate(sc, r)) return *std::move(o);
@@ -3531,6 +3534,9 @@ private:
                                       : id == 0x103 ? "/dev/null" : id == 0x105 ? "/dev/zero" : id == 0x107 ? "/dev/full"
                                       : id == 0x108 ? "/dev/random" : id == 0x109 ? "/dev/urandom" : nullptr;
                     if (!dev) return eno(Errno::enxio);
+#if defined(__linux__)
+                    if (id == 0x107 && !host::has_dev_full()) return full_open(dev, flags, path_arg);
+#endif
                     pending_open_ = dev;
                     pending_flags_ = flags;
                     return Redirect{PathArg{path_arg, dev}};
@@ -3600,6 +3606,11 @@ private:
             // why writable() is the test rather than the access-mode bits.
             // O_CREAT alone doesn't: the file is there, nothing is created.
             const std::string& vpw = pc.virtual_path.empty() ? abs : pc.virtual_path;
+#if defined(__linux__)
+            // a device of ours: what an open of it gives is not a file's bytes
+            if (!host::has_dev_full() && vpw.ends_with("/full"))
+                if (const auto dev = k_.files().produce(vpw); dev && dev->chr == 0x107) return full_open(vpw, flags, path_arg);
+#endif
             if (((flags & 3) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && !virtual_is_writable(vpw))
                 return eno(Errno::eacces);
             if ((flags & 3) != 1 /*not O_WRONLY*/ && virtual_is_write_only(vpw))
@@ -3629,13 +3640,19 @@ private:
             pending_comm_ = for_write && vp.ends_with("/comm") ? comm_target(vp)
                                                                : std::pair<std::int32_t, std::int32_t>{0, 0};
             pending_map_ = {};
-            if (for_write)
+            if (for_write) {
+                // by what procfs calls it: one reached under another name (a
+                // /proc mounted elsewhere, or kept open across a lazy
+                // unmount) is the same file, and "self" there the caller.
+                // bubblewrap writes its user's map through such a one.
+                const std::string named = vp.starts_with("/proc/") ? vp : bind_proc_self(k_.files().produced_as(vp));
                 for (const char* leaf : {"/uid_map", "/gid_map", "/setgroups", "/oom_score_adj"})
-                    if (vp.ends_with(leaf)) {
+                    if (named.ends_with(leaf)) {
                         std::int32_t pid = 0;
-                        if (std::sscanf(vp.c_str(), "/proc/%d/", &pid) == 1 && pid > 0)
+                        if (std::sscanf(named.c_str(), "/proc/%d/", &pid) == 1 && pid > 0)
                             pending_map_ = {global_of_view(pid), leaf + 1};
                     }
+            }
             if (for_write && (vp == "/proc/sys/kernel/hostname" || vp == "/proc/sys/kernel/domainname")) {
                 // needs CAP_SYS_ADMIN, like sethostname
                 if (!creds::capable(me(), 21)) return eno(Errno::eacces);
@@ -7478,6 +7495,11 @@ private:
         if (vf.uid) h.uid = ns_id(*vf.uid, false);
         if (vf.gid) h.gid = ns_id(*vf.gid, true);
         if (vf.refused) h.mode = wire::bits(wire::FileType::regular) | 0400u;
+        if (vf.chr) {
+            h.mode = wire::bits(wire::FileType::chr) | 0666u;
+            h.rdev = vf.chr;
+            h.ino = 0x1000u + vf.chr;
+        }
         return h;
     }
 
@@ -8766,6 +8788,28 @@ private:
     // open lands
     std::map<std::pair<std::uint64_t, std::uint64_t>, EmuFifo> fifos_;
     std::vector<int> fifo_release_;
+#if defined(__linux__)
+    // /dev/full of our own making (full_open): the file a writer of it has
+    // instead, who it is to the host, and whether anyone may still have it.
+    struct FullDev {
+        struct Hold { int fd; std::chrono::steady_clock::time_point at; std::string as; };
+        std::string path;
+        int fd{-1};
+        std::uint64_t dev{0}, ino{0};
+        bool held{false};
+        std::vector<Hold> holds;     // ours, each until the open it stands for has landed
+        std::chrono::steady_clock::time_point swept{};
+        FullDev() = default;
+        FullDev(const FullDev&) = delete;
+        FullDev& operator=(const FullDev&) = delete;
+        ~FullDev() {
+            for (const Hold& h : holds) ::close(h.fd);
+            if (fd >= 0) ::close(fd);
+            if (!path.empty()) ::unlink(path.c_str());
+        }
+    };
+    FullDev full_;
+#endif
     // Per-filesystem answer to "does link(2) work here", keyed by st_dev.
     std::unordered_map<std::uint64_t, bool> links_work_;
     bool pending_dir_{false};    // the pending open is a virtual directory
@@ -9339,6 +9383,7 @@ public:
             ++it;   // EAGAIN: nothing yet
         }
     }
+#include "linuxity/abi/dev_full_handlers.inc"
     // Open /dev/kmsg: a reader gets a packet pipe holding the records, one
     // per read, then EOF; a writer gets a pipe linuxity drains into the log.
     // (O_DIRECT packet pipes and F_SETPIPE_SZ are Linux's; elsewhere the
@@ -9694,6 +9739,14 @@ public:
     void note_opened_fd(std::int64_t fd) {
         // holds an emulated-FIFO open replaced; the guest's end is in place now
         for (const int h : std::exchange(fifo_release_, {})) ::close(h);
+#if defined(__linux__)
+        // ...and ours on the stand-in for /dev/full (full_open)
+        if ((pending_flags_ & 3u) && !full_.holds.empty())
+            if (const auto it = std::ranges::find(full_.holds, pending_open_, &FullDev::Hold::as); it != full_.holds.end()) {
+                ::close(it->fd);
+                full_.holds.erase(it);
+            }
+#endif
         if (fd >= 0) {
             // A newly opened fd REPLACES whatever that number meant before.
             //

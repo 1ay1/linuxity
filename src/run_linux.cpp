@@ -533,6 +533,28 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     if (o.manage_dns && o.dns.empty() && !std::getenv("LINUXITY_DNS")) (void)runtime::DnsProxy::start();
 #endif
     auto resolv = cli::mount_guest_files(k, o);
+    // /dev is made anew at every boot (devtmpfs), so what an earlier one
+    // recorded about its nodes went with it. A package's install script that
+    // changes the mode of a link to /dev/null changes /dev/null's (root's to
+    // do, and one did while Arch's packages for Thunar went in: 0755), and
+    // kept for good that left
+    // every other user of the environment without a /dev/null. At an
+    // instance's start, or a run that no instance stands behind: a run next
+    // to a live instance leaves the instance's alone (its terminals' owners).
+    if (o.instance || o.env_name.empty()) {
+        k.files().meta().forget_under("/dev");
+        k.files().meta().forget("/dev");
+    }
+    // /run/user/<uid> belongs to its user, mode 0700, as pam_systemd makes it
+    // (dbus-daemon and others look: "XDG_RUNTIME_DIR can be written by
+    // others"). Only the session's own fresh one (display::setup), never an
+    // XDG_RUNTIME_DIR the user named.
+    for (const auto& kv : genvp)
+        if (kv.starts_with("XDG_RUNTIME_DIR=/run/user/")) {
+            const std::string rt = kv.substr(16);
+            if (login.uid != 0) k.files().meta().set_owner(rt, login.uid, login.gid);
+            k.files().meta().set_mode(rt, 0700);
+        }
 
     // Which AF_UNIX namespace this host actually permits. Probed, not
     // assumed: Android's SELinux denies a filesystem bind in every directory

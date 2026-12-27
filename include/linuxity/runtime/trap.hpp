@@ -140,8 +140,9 @@ public:
                 if (std::exchange(tasks_ended_, false)) {
                     sys.bpf_closed();
                     if (sys.fanotify_active()) locked([&] { sys.fan_sweep(); });
+                    if (sys.full_dev_active()) locked([&] { sys.full_sweep(); });
                 }
-                trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active());
+                trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active() || sys.full_dev_active());
             }
             if (!still_running) {
                 if constexpr (requires { trap_.ig_take_names(kernel_); }) locked([&] { trap_.ig_take_names(kernel_); });
@@ -178,9 +179,9 @@ public:
             if constexpr (requires { trap_.set_strict(::pid_t{}); trap_.current_tid(); })
                 if (locked([&] { return sys.take_strict(); })) trap_.set_strict(trap_.current_tgid());
             // a socket filter attached by this very call has to see what the
-            // task sends next
+            // task sends next (and a /dev/full of ours what is written to it)
             if constexpr (requires { trap_.set_watching(false); })
-                if (sys.bpf_filters_active()) trap_.set_watching(true);
+                if (sys.bpf_filters_active() || sys.full_dev_active()) trap_.set_watching(true);
             // An open's pending state, taken with the dispatch: the open runs
             // unlocked and a sibling thread's dispatch would clobber it. Only
             // the outcomes that open something carry it.
@@ -261,7 +262,7 @@ public:
                             if (gc.finish)
                                 trap_.set_finish([&](const std::vector<std::int64_t>& rets) {
                                     const std::int64_t v = locked([&] { return gc.finish(rets); });
-                                    trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active());
+                                    trap_.set_watching(sys.fanotify_active() || sys.bpf_filters_active() || sys.full_dev_active());
                                     return v;
                                 });
                         auto rr = trap_.run_in_guest(calls, gc.strings, gc.result_of, gc.retry_if_zero_ns,

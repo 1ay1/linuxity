@@ -182,6 +182,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET linuxity)
     # asked to start by several at once, after a kill, while stopping (tests/env_start.sh)
     add_test(NAME env_start COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/env_start.sh $<TARGET_FILE:linuxity>)
     set_tests_properties(env_start PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # what is open in a tree outlives its lazy unmount (bubblewrap's /proc)
+    add_test(NAME lazy_umount COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/lazy_umount.sh $<TARGET_FILE:linuxity>)
+    set_tests_properties(lazy_umount PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 if(TARGET test_env_config)
     target_link_libraries(test_env_config PRIVATE z linuxity_xz)   # env/backup.hpp, env/archive.hpp
@@ -270,6 +273,14 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME proc_host
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/proc_host.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(proc_host PROPERTIES SKIP_RETURN_CODE 77)
+    # /dev/full, the host's or (where it gives none) our own
+    add_test(NAME full_dev
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/full_dev.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(full_dev PROPERTIES SKIP_RETURN_CODE 77)
+    # a machine id, a runtime dir of the user's own, a session bus, services at the instance's start
+    add_test(NAME session_basics
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/session_basics.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(session_basics PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     # mount propagation, every step against the kernel's own in a user namespace
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")

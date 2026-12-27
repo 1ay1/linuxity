@@ -134,6 +134,11 @@ struct VirtualFile {
     // Listed, but its contents can't be had: mode 0400, and an open or a
     // read-access check says EACCES.
     bool refused{false};
+
+    // A character device with no host node behind it (major << 8 | minor):
+    // stat shows the device, 0666, and what an open gives is the
+    // dispatcher's to say. (/dev/full where the host keeps its own from us.)
+    std::uint32_t chr{0};
 };
 
 // The filesystem namespace. Backends register two kinds of mounts:
@@ -299,6 +304,12 @@ public:
     [[nodiscard]] bool under_virtual_mount(std::string_view abs) const {
         const Mount* m = deepest(abs);
         return m && m->producer;
+    }
+    // What its producer calls `abs`: a virtual mount reached under another
+    // name (bound elsewhere, or kept detached) still serves its own paths.
+    [[nodiscard]] std::string produced_as(std::string_view abs) const {
+        const Mount* m = deepest(abs);
+        return m && m->producer && !m->origin.empty() ? producer_path(*m, abs) : std::string{abs};
     }
 
     [[nodiscard]] std::string_view cwd() const noexcept { return cwd_of(cur_pid_); }
@@ -1630,8 +1641,50 @@ public:
         return e;
     }
     // `detach` takes the mounts stacked on it too; without it they are EBUSY.
-    Errno umount_guest(std::string_view at, bool detach = true) {
-        return changed(mt_.unmount(normalize(at), detach));
+    //
+    // A lazy unmount takes the name away, not the tree: what a task has open
+    // in it stays what it was. bubblewrap counts on that -- it opens /proc,
+    // pivots, drops the old root with MNT_DETACH and then maps its user
+    // through the /proc it kept (`--dev` as anyone but root; without this,
+    // "open /proc/self failed", and with it every sandboxed image loader
+    // GTK starts). So the tree is kept detached, for as long as the fds and
+    // directories of `pids` (the tasks of this mount namespace) that were in
+    // it, which are renamed into it.
+    Errno umount_guest(std::string_view at, bool detach = true, const std::vector<std::int32_t>& pids = {}) {
+        const std::string where = normalize(at);
+        const auto inside = [&](const std::string& p) {
+            return !p.empty() && p.front() == '/' && !Table::detached_path(p) && under(p, where);
+        };
+        std::string kept;
+        if (detach && where != "/" && !Table::detached_path(where)) {
+            bool held = false;
+            for (const std::int32_t pid : pids) {
+                if (const auto it = cwds_.find(pid); it != cwds_.end() && inside(it->second)) held = true;
+                if (const auto it = fd_tables_.find(pid); it != fd_tables_.end())
+                    for (const auto& [fd, p] : it->second.paths)
+                        if (inside(p)) { held = true; break; }
+                if (held) break;
+            }
+            if (held && mt_.at(where))
+                if (Tree t = copy_tree(where, true); !t.empty()) kept = mt_.keep_detached(std::move(t));
+        }
+        const Errno e = changed(mt_.unmount(where, detach));
+        if (kept.empty()) return e;
+        if (e == Errno::ok) {
+            const auto renamed = [&](std::string& p) { p = kept + p.substr(where.size()); };
+            for (const std::int32_t pid : pids) {
+                if (const auto it = cwds_.find(pid); it != cwds_.end() && inside(it->second)) renamed(it->second);
+                if (const auto it = fd_tables_.find(pid); it != fd_tables_.end()) {
+                    for (auto& [fd, p] : it->second.paths)
+                        if (inside(p)) renamed(p);
+                    for (auto& [fd, d] : it->second.dirs)
+                        if (inside(d.lazy)) renamed(d.lazy);
+                }
+            }
+            last_cwd_ = std::string{cwd()};
+        }
+        sweep_detached();     // (the copy, if the unmount was refused)
+        return e;
     }
     Errno set_mount_attrs(std::string_view at, std::uint32_t set, std::uint32_t clear, bool rec) {
         return changed(mt_.change(normalize(at), rec, [&](Mount& m) { m.attrs = (m.attrs & ~clear) | set; }));

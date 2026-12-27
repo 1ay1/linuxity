@@ -23,6 +23,7 @@
 // `ls /dev` and getdents see a populated devtmpfs.
 #pragma once
 
+#include "linuxity/host/dev_full.hpp"
 #include "linuxity/host/dirent_type.hpp"
 #include "linuxity/host/win_posix.hpp"   // realpath on Win32
 #include "linuxity/kernel/file_namespace.hpp"
@@ -218,6 +219,12 @@ namespace lx::vfs {
         for (auto n : kChar) {
             if (leaf == n) {
                 kernel::VirtualFile vf;
+                // ...except /dev/full where the host has none for us
+                // (host/dev_full.hpp): the node is ours then, char 1:7
+                if (n == "full" && !host::has_dev_full()) {
+                    vf.chr = 0x107;
+                    return ok(std::move(vf));
+                }
                 vf.redirect_host = std::string{"/dev/"} + std::string{n};
                 return ok(std::move(vf));
             }
