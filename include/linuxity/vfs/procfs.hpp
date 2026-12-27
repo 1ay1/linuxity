@@ -208,6 +208,37 @@ inline std::optional<kernel::VirtualFile> host_redirect(const char* path) {
 #endif
 }
 
+#if defined(__linux__)
+// Files of /proc that say what the machine is, the same to every process on
+// it: read from the host's.
+inline constexpr const char* kHostFacts[] = {"cgroups", "crypto", "consoles", "execdomains", "schedstat",
+                                             "iomem", "ioports", "dma", "fb"};
+inline constexpr const char* kTaskFacts[] = {"numa_maps", "arch_status", "ksm_stat", "ksm_merging_pages",
+                                             "timers", "clear_refs"};
+// Knobs of the host that would tell the guest something false: the formats
+// the host's kernel runs by itself (a guest's programs aren't started by it),
+// and the build of a kernel that isn't the one uname names.
+[[nodiscard]] inline bool host_sysctl_hidden(std::string_view abs) {
+    constexpr std::string_view kNot = "/proc/sys/fs/binfmt_misc";
+    if (abs == "/proc/sys/kernel/version") return true;
+    return abs == kNot || (abs.starts_with(kNot) && abs[kNot.size()] == '/');
+}
+// The names the host has in a /proc/sys directory, added to the ones `e`
+// has already.
+inline void host_sysctl_names(const std::string& dir, std::vector<kernel::VirtualDirent>& e) {
+    ::DIR* d = ::opendir(dir.c_str());
+    if (!d) return;
+    while (const ::dirent* de = ::readdir(d)) {
+        const std::string_view n{de->d_name};
+        if (n == "." || n == ".." || host_sysctl_hidden(dir + "/" + std::string{n})) continue;
+        bool have = false;
+        for (const auto& x : e) have = have || x.name == n;
+        if (!have) e.push_back({std::string{n}, de->d_type == DT_DIR});
+    }
+    ::closedir(d);
+}
+#endif
+
 // A path in a mount table: blanks and backslashes as \\ooo.
 [[nodiscard]] inline std::string mount_escape(std::string_view s) {
     std::string o;
@@ -712,8 +743,29 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     ::access((std::string{"/proc/"} + d).c_str(), F_OK) == 0)
                     e.push_back({d, true});
             if (::access("/proc/config.gz", R_OK) == 0) e.push_back({"config.gz", false});
+            for (const char* f : {"zoneinfo", "buddyinfo", "thread-self", "locks"}) e.push_back({f, false});
+#if defined(__linux__)
+            for (const char* f : kHostFacts)
+                if (::access((std::string{"/proc/"} + f).c_str(), R_OK) == 0) e.push_back({f, false});
+            if (::access("/proc/tty/drivers", R_OK) == 0) e.push_back({"tty", true});
+#endif
             return ok(dir_file(std::move(e)));
         }
+        // Nobody's locks but the guest's own would belong here, and the host's
+        // list names the host's processes: none, as in a new pid namespace.
+        if (abs == "/proc/locks") return ok(text_file(""));
+#if defined(__linux__)
+        // What the machine is, as its kernel tells anyone: the ciphers it
+        // has, its consoles, its tty drivers (ps names terminals by them).
+        for (const char* f : kHostFacts)
+            if (abs.size() == 6 + std::strlen(f) && abs.ends_with(f)) {
+                std::string h = host_file(std::string{abs}.c_str());
+                if (h.empty() && ::access(std::string{abs}.c_str(), R_OK) != 0) return err<kernel::VirtualFile>(Errno::enoent);
+                return ok(text_file(std::move(h)));
+            }
+        if (abs == "/proc/tty") return ok(dir_file({{"drivers", false}, {"ldiscs", false}}));
+        if (abs == "/proc/tty/drivers" || abs == "/proc/tty/ldiscs") return ok(text_file(host_file(std::string{abs}.c_str())));
+#endif
         // The configuration of the kernel that runs the guest's code, where
         // that kernel shows it: what a program asking "is CONFIG_X on" means.
         if (abs == "/proc/config.gz") {
@@ -1344,6 +1396,9 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     for (const char* n : {"osrelease", "hostname", "pid_max", "ns_last_pid"})
                         e.push_back({n, false});
                 if (abs == "/proc/sys/kernel") e.push_back({"random", true});
+#if defined(__linux__)
+                host_sysctl_names(d, e);   // (and what the host has besides)
+#endif
                 return ok(dir_file(std::move(e)));
             }
         }
@@ -1373,6 +1428,32 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
         }
         if (abs == "/proc/sys/kernel/random/entropy_avail") return ok(text_file("256\n"));
         if (abs == "/proc/sys/kernel/random/poolsize")      return ok(text_file("256\n"));
+#if defined(__linux__)
+        // Every other knob is the host kernel's own, to read: the machine's
+        // network and memory settings are what they are for the guest's
+        // programs too (is IPv6 off? how large may a socket buffer be? who
+        // may ping?), and a program that finds no file takes a default that
+        // is nobody's. Not to write: they are the host's.
+        if (abs.starts_with("/proc/sys/") && !host_sysctl_hidden(abs)) {
+            const std::string hp{abs};
+            struct ::stat st{};
+            if (::stat(hp.c_str(), &st) != 0) return err<kernel::VirtualFile>(Errno::enoent);
+            if (S_ISDIR(st.st_mode)) {
+                std::vector<kernel::VirtualDirent> e;
+                host_sysctl_names(hp, e);
+                return ok(dir_file(std::move(e)));
+            }
+            std::string v;
+            if (std::FILE* f = host::fopen_cloexec(hp.c_str(), "r")) {
+                char buf[4096];
+                while (v.size() < (1u << 20))
+                    if (const std::size_t n = std::fread(buf, 1, sizeof buf, f); n > 0) v.append(buf, n); else break;
+                std::fclose(f);
+                return ok(text_file(std::move(v)));
+            }
+            return err<kernel::VirtualFile>(errno == EACCES || errno == EPERM ? Errno::eacces : Errno::enoent);
+        }
+#endif
 
         // ---- per-process /proc/<pid>/* ----------------------------------
         auto [pid, tail] = detail::split_pid(p);
@@ -1413,6 +1494,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     {"loginuid",false},{"sessionid",false},{"syscall",false},{"stack",false},
                     {"uid_map",false},{"gid_map",false},{"setgroups",false},{"timens_offsets",false},
                     {"mem",false},{"auxv",false},{"attr",true},
+#if defined(__linux__)
+                    {"numa_maps",false},{"arch_status",false},{"ksm_stat",false},{"ksm_merging_pages",false},
+                    {"timers",false},{"clear_refs",false},
+#endif
                 }));
             // attr/: the task's security labels, which are the host kernel's
             // to keep (its LSM reads and checks them): the host task's own
@@ -1441,6 +1526,20 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 vf.redirect_host = std::move(hp);
                 return ok(std::move(vf));
             }
+            // What only the kernel knows of the task (where its memory sits,
+            // its timers, what it merged), and what is said to the kernel
+            // about it (clear_refs): the host task's own files.
+            for (const char* f : kTaskFacts)
+                if (tail == f) {
+                    const int host = procs.host_of(self_tid);
+                    std::string hp = "/proc/" + std::to_string(host) + "/" + f;
+                    struct ::stat st{};
+                    if (host <= 0 || ::stat(hp.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+                        return err<kernel::VirtualFile>(Errno::enoent);
+                    kernel::VirtualFile vf;
+                    vf.redirect_host = std::move(hp);
+                    return ok(std::move(vf));
+                }
 #endif
             // the process's network namespace
             if (tail == "net" || tail.starts_with("net/"))
@@ -1713,6 +1812,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             if (tail == "status") {
                 std::string s;
                 s += "Name:\t" + comm + "\n";
+                {
+                    const std::string u = host_status("Umask");   // the task's own: the kernel keeps it
+                    s += "Umask:" + (u.empty() ? std::string{"\t0022"} : u) + "\n";
+                }
                 s += "State:\t"; s += state;
                 switch (state) {
                     case 'R': s += " (running)\n"; break;
@@ -1723,6 +1826,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     default:  s += " (sleeping)\n"; break;
                 }
                 s += "Tgid:\t" + std::to_string(procs.view_pid(I.pid)) + "\n";
+                s += "Ngid:\t0\n";
                 s += "Pid:\t" + std::to_string(procs.view_pid(self_tid)) + "\n";
                 s += "PPid:\t" + std::to_string(procs.view_pid(I.ppid)) + "\n";
                 s += "TracerPid:\t" + std::to_string(procs.view_pid(procs.tracer_of(self_tid).first)) + "\n";
@@ -1752,6 +1856,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 s += "NSpid:\t" + ns_chain(self_tid) + "\n";
                 s += "NSpgid:\t" + std::to_string(procs.pgid_of(I.pid)) + "\n";
                 s += "NSsid:\t" + std::to_string(procs.sid_of(I.pid)) + "\n";
+                s += "Kthread:\t0\n";
                 // memory, as the task really uses it
                 for (const char* k : {"VmPeak", "VmSize", "VmLck", "VmPin", "VmHWM", "VmRSS",
                                       "RssAnon", "RssFile", "RssShmem", "VmData", "VmStk",
@@ -1763,6 +1868,13 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                         else continue;
                     }
                     s += std::string{k} + ":" + v + "\n";
+                }
+                // (the host kernel's word on the task's memory, where it has one)
+                for (const auto& [k, dflt] : {std::pair{"HugetlbPages", "\t       0 kB"}, std::pair{"CoreDumping", "\t0"},
+                                              std::pair{"THP_enabled", "\t1"}, std::pair{"untag_mask", ""}}) {
+                    std::string v = host_status(k);
+                    if (v.empty()) v = dflt;
+                    if (!v.empty()) s += std::string{k} + ":" + v + "\n";
                 }
                 {
                     const std::string t = host_status("Threads");
@@ -1785,6 +1897,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 s += caps;
                 s += std::string{"NoNewPrivs:\t"} + (I.no_new_privs ? "1" : "0") + "\n";
                 s += "Seccomp:\t0\nSeccomp_filters:\t0\n";
+                for (const char* k : {"Speculation_Store_Bypass", "SpeculationIndirectBranch"})
+                    if (const std::string v = host_status(k); !v.empty()) s += std::string{k} + ":" + v + "\n";
                 // (a task linuxity keeps on its own CPU for a while has the
                 // mask it had before: host/affinity.hpp)
                 std::string wide;
@@ -1809,6 +1923,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                         if (std::string w = wide_line(k); !w.empty()) v = std::move(w);
                     if (!v.empty()) s += std::string{k} + ":" + v + "\n";
                 }
+                for (const char* k : {"x86_Thread_features", "x86_Thread_features_locked"})
+                    if (const std::string v = host_status(k); !v.empty()) s += std::string{k} + ":" + v + "\n";
                 return ok(text_file(std::move(s)));
             }
             if (tail == "io") {

@@ -260,6 +260,10 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME lower_ops
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/lower_ops.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(lower_ops PROPERTIES SKIP_RETURN_CODE 77)
+    # the host kernel's part of /proc: other settings, the machine, a task
+    add_test(NAME proc_host
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/proc_host.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
+    set_tests_properties(proc_host PROPERTIES SKIP_RETURN_CODE 77)
     # mount propagation, every step against the kernel's own in a user namespace
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")

@@ -646,16 +646,20 @@ LINUXITY_TEST_NO_SECCOMP=1 linuxity --root ./fs /bin/sh
   as for the root of a pid namespace.
 - Some `/proc` counters are static snapshots rather than live-advancing.
 - **Sysctls** under `/proc/sys` show the host's limits and linuxity's own
-  facts, and are read-only but for the few that are the guest's to set
+  facts. Every knob linuxity keeps nothing for is the host kernel's own
+  value (`sysctl -a` lists them all: the network's, the memory's), which is
+  what the guest's programs run under; the formats the host's kernel starts
+  by itself (`fs/binfmt_misc`) are left out, they don't apply. All are
+  read-only but for the few that are the guest's to set
   (`kernel/hostname`, `kernel/domainname`, `vm/drop_caches`, `kernel/msgmni`
   and the `user/max_*_namespaces` limits; `msgmni` and `max_user_namespaces`
   are enforced): the guest's root is refused the rest (`EACCES`, by `access`
   as by `open`), as root in a user namespace is. A write is taken as it
   comes: one the kernel would refuse as malformed (`EINVAL`) is not.
   `kernel/ns_last_pid` reads the last pid given out and can't be set (guest
-  pids are never reused), and there is no `msg_next_id`, `sem_next_id` or
-  `shm_next_id`: in the first IPC namespace the objects, and so their ids,
-  are the host kernel's.
+  pids are never reused), and `msg_next_id`, `sem_next_id` and
+  `shm_next_id` can't either: in the first IPC namespace the objects, and
+  so their ids, are the host kernel's.
 - **`io_uring`** rings are the host kernel's own, and run at its speed:
   reads, writes, accepts, polls, timeouts and waits for completions never
   stop in linuxity. What a ring is asked to do that names something of the
