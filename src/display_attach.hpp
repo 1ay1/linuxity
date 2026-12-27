@@ -37,6 +37,7 @@
 #include "linuxity/host/self_exe.hpp"
 #include "linuxity/host/tmpdir.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -252,6 +253,23 @@ namespace detail {
 
 }  // namespace detail
 
+// The display of the process that asks (its desktop's, by its environment):
+// the compositor's socket, the X display and the file with its key, as host
+// paths. Empty where there is none.
+struct ClientDisplay { std::string wayland, x11, xauth; };
+[[nodiscard]] inline ClientDisplay client_display() {
+    ClientDisplay c;
+    if (const auto h = detail::host_compositor()) c.wayland = h->host_dir + "/" + h->socket_name;
+    if (const char* d = std::getenv("DISPLAY"); d && d[0] == ':' && d[1] >= '0' && d[1] <= '9') {
+        std::string n;
+        for (const char* p = d + 1; *p >= '0' && *p <= '9'; ++p) n += *p;
+        if (::access(("/tmp/.X11-unix/X" + n).c_str(), F_OK) == 0) c.x11 = ":" + n;
+    }
+    if (!c.x11.empty())
+        if (const char* xa = std::getenv("XAUTHORITY"); xa && *xa == '/' && ::access(xa, R_OK) == 0) c.xauth = xa;
+    return c;
+}
+
 // Find or start the compositor for this guest. nullopt (with `why` when it
 // matters) means: run without a display, as before.
 [[nodiscard]] inline std::optional<Attachment> attach(const Options& o, std::string& why) {
@@ -343,10 +361,47 @@ inline void setup(Options& o, std::vector<std::string>& env, std::uint32_t guest
     }
 
     // 2. the display
-    if (has("WAYLAND_DISPLAY")) return;   // the user chose a compositor
+    // A compositor the user named for the guest (-e WAYLAND_DISPLAY=...,
+    // env.vibe's [env]) is theirs. One that came in with the host's
+    // environment (login.pass-env carries it) names a socket in the HOST's
+    // runtime directory, which the guest's is not: taken for the user's
+    // choice, every program on a Linux desktop said "cannot open display".
+    if (std::any_of(o.env.begin(), o.env.end(), [](const auto& kv) { return kv.first == "WAYLAND_DISPLAY"; })) return;
+    std::erase_if(env, [](const std::string& kv) { return kv.starts_with("WAYLAND_DISPLAY="); });
     const auto a = attach(o, why);
     if (!a) return;
     const std::string socket = a->host_dir + "/" + a->socket_name;
+    if (a->source == "host") {
+        // The desktop's own compositor: its socket under the standard name,
+        // by path (a hard link doesn't cross from the host's runtime dir to
+        // ours, and would go stale when the compositor restarts).
+        const std::string uid = std::to_string(guest_uid);
+        if (!user_dir.empty()) {
+            bind(socket, "/run/user/" + uid + "/wayland-0");
+            set("WAYLAND_DISPLAY", "wayland-0");
+        } else {
+            bind(socket, std::string{kGuestDisplay} + "/wayland-0");
+            set("WAYLAND_DISPLAY", std::string{kGuestDisplay} + "/wayland-0");
+        }
+        o.display_socket = socket;
+        // ...and its Xwayland for X11 programs: the socket by its file name
+        // (the abstract one, which not every server has, is the host's
+        // anyway) and the key to it.
+        const ClientDisplay x = client_display();
+        if (!x.x11.empty()) {
+            const std::string sock = "/tmp/.X11-unix/X" + x.x11.substr(1);
+            bind(sock, sock);
+            set("DISPLAY", x.x11);
+        } else {
+            std::erase_if(env, [](const std::string& kv) { return kv.starts_with("DISPLAY="); });
+        }
+        if (!x.xauth.empty() && !user_dir.empty()) {
+            bind(x.xauth, "/run/user/" + uid + "/Xauthority");
+            set("XAUTHORITY", "/run/user/" + uid + "/Xauthority");
+        }
+        apply_hints(*a, env);
+        return;
+    }
     bool linked = false;
     if (!user_dir.empty() && !std::getenv("LINUXITY_DISPLAY_SOCKET")) {
         const std::string link = user_dir + "/" + a->socket_name;

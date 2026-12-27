@@ -173,6 +173,12 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET linuxity)
     add_test(NAME env_robust COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/env_robust.sh $<TARGET_FILE:linuxity>)
     set_tests_properties(env_robust PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # a guest's windows open on the compositor of whoever started the program
+    if(TARGET linuxity-display)
+        add_test(NAME display_host COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/display_host.sh
+                 $<TARGET_FILE:linuxity> $<TARGET_FILE:linuxity-display>)
+        set_tests_properties(display_host PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # asked to start by several at once, after a kill, while stopping (tests/env_start.sh)
     add_test(NAME env_start COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/env_start.sh $<TARGET_FILE:linuxity>)
     set_tests_properties(env_start PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

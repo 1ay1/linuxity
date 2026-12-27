@@ -411,7 +411,52 @@ private:
         std::string user, cwd;
         std::vector<int> fds;             // 0..3; owned, closed after the fork
         std::string service;
+        std::vector<std::pair<std::string, std::string>> display;   // the caller's (display::ClientDisplay)
     };
+
+    // The display of whoever asks for the session, where it isn't the one
+    // the instance was started on: a terminal on another desktop, or the
+    // instance came up with none (at boot, over ssh). Its compositor's
+    // socket and its X server's are mounted for it, by path, once each.
+    void session_display(std::vector<std::string>& e, const SpawnSpec& spec) {
+        if (o_.own_display || spec.display.empty()) return;     // ours is one for everybody
+        for (const auto& [k, v] : spec.env) if (k == "WAYLAND_DISPLAY" || k == "DISPLAY") return;   // the caller's own choice
+        std::string wl, x11, xauth;
+        for (const auto& [k, v] : spec.display) (k == "wayland" ? wl : k == "x11" ? x11 : xauth) = v;
+        auto set = [&e](std::string_view k, std::string_view v) {
+            const std::string pre = std::string{k} + "=";
+            for (auto& kv : e) if (kv.starts_with(pre)) { kv = pre + std::string{v}; return; }
+            e.push_back(pre + std::string{v});
+        };
+        auto mount = [this](const std::string& host) {
+            auto it = display_mounts_.find(host);
+            if (it == display_mounts_.end()) {
+                it = display_mounts_.emplace(host, "/run/linuxity/seat/" + std::to_string(display_mounts_.size())).first;
+                std::lock_guard g{k_.mutex()};
+                k_.files().mount_host(it->second, host);
+            }
+            return it->second;
+        };
+        if (!wl.empty() && wl.front() == '/' && wl != o_.display_socket) {
+            set("WAYLAND_DISPLAY", mount(wl));
+            for (const auto& [k, v] : {std::pair{"GDK_BACKEND", "wayland,x11"}, std::pair{"QT_QPA_PLATFORM", "wayland;xcb"},
+                                       std::pair{"SDL_VIDEODRIVER", "wayland,x11"}, std::pair{"MOZ_ENABLE_WAYLAND", "1"},
+                                       std::pair{"ELECTRON_OZONE_PLATFORM_HINT", "auto"}, std::pair{"XDG_SESSION_TYPE", "wayland"}})
+                if (env_get(e, k).empty()) set(k, v);
+        }
+        if (x11.size() > 1 && x11.front() == ':') {
+            const std::string sock = "/tmp/.X11-unix/X" + x11.substr(1);
+            const bool have = display_mounts_.count(sock) != 0 ||
+                              std::any_of(o_.binds.begin(), o_.binds.end(), [&](const auto& b) { return b.second == sock; });
+            if (!have) {
+                display_mounts_.emplace(sock, sock);
+                std::lock_guard g{k_.mutex()};
+                k_.files().mount_host(sock, sock);
+            }
+            set("DISPLAY", x11);
+            if (!xauth.empty() && xauth.front() == '/') set("XAUTHORITY", mount(xauth));
+        }
+    }
 
     // Start a session. Returns its guest pid, or 0 with `why`.
     std::int32_t start_session(SpawnSpec spec, std::string& why) {
@@ -429,6 +474,7 @@ private:
         if (argv.empty()) argv = o_.cfg.command;
         if (argv.empty()) argv = {shell, "-l"};
         auto envp = session_env(*u, shell, spec.env);
+        session_display(envp, spec);
         std::string guest = argv[0];
         if (guest.find('/') == std::string::npos) {
             guest = h_.which(guest, env_get(envp, "PATH"));
@@ -514,6 +560,7 @@ private:
         SpawnSpec spec;
         spec.argv = req.strs("argv");
         spec.env = req.str_map("env");
+        spec.display = req.str_map("display");
         spec.user = req.str("user");
         spec.cwd = req.str("cwd");
         spec.fds = c.in.take_fds(static_cast<std::size_t>(std::max<std::int64_t>(0, req.num("fds"))));
@@ -1089,6 +1136,7 @@ private:
     std::string bridge_name_;
     std::string helpers_path_;
     bool x11_{false};                       // sessions get an X11 display (add_x11)
+    std::map<std::string, std::string> display_mounts_;   // a caller's display socket (host path) -> where sessions find it
     mutable unsigned next_display_{0};
     std::int64_t bridge_seq_{0};
     std::map<std::int64_t, int> pending_;   // bridge request id -> guest conn

@@ -239,11 +239,23 @@ objects as handles; the rest of the compositor is unchanged.
 
 On every run (`lx`, `linuxity run`, `__run`, instances):
 
-1. `display.wayland = off`, or the user set `WAYLAND_DISPLAY` → nothing.
-2. The host has a compositor (a Linux desktop) → use it.
+1. `display.wayland = off`, or the user named a compositor for the guest
+   (`-e WAYLAND_DISPLAY=...`, `[env]` in env.vibe) → nothing.
+2. The host has a compositor (a Linux desktop: Hyprland, sway, GNOME, i4,
+   whatever `$WAYLAND_DISPLAY` of the caller names) → use it. Its socket is
+   mounted in the guest as `$XDG_RUNTIME_DIR/wayland-0`, by path, so it is
+   still right after the compositor restarts; its Xwayland's socket
+   (`$DISPLAY`) and `$XAUTHORITY` go in the same way. The host's own
+   `WAYLAND_DISPLAY` is not handed on: it names a socket in the host's
+   runtime directory, which the guest's is not.
 3. Otherwise start `linuxity-display` once per user (detached, its own
    session), at `$TMPDIR/linuxity-display-UID/wayland/wayland-0`, and reuse
    it for every environment.
+
+A session of a running instance gets the display of whoever asked for it
+(`lx` says where it sits): an instance that came up with none, at boot or
+over ssh, shows windows for a terminal on the desktop, and one started on
+one desktop serves a caller on another (`/run/linuxity/seat/N`).
 
 The guest gets the standard layout: `XDG_RUNTIME_DIR=/run/user/UID`, private
 per environment and guest user and writable (dconf, dbus, pipewire put

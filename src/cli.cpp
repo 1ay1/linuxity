@@ -26,6 +26,7 @@
 #include "linuxity/kernel/meta_store.hpp"
 
 #include "host_run.hpp"
+#include "display_attach.hpp"
 #include "verbs.hpp"
 
 #include <fcntl.h>
@@ -329,6 +330,14 @@ int run_session(Conn& c, std::vector<std::string> argv, const std::string& user,
     if (const char* t = std::getenv("TERM")) j.kv("TERM", t);
     if (const char* t = std::getenv("COLORTERM")) j.kv("COLORTERM", t);
     j.end();
+#if !defined(_WIN32)
+    // where we are sitting: the instance may have been started somewhere
+    // else (another desktop, a login without one, at boot)
+    if (!std::getenv("LINUXITY_DISPLAY_SOCKET")) {
+        const lx::cli::display::ClientDisplay d = lx::cli::display::client_display();
+        j.key("display").obj().kv("wayland", d.wayland).kv("x11", d.x11).kv("xauth", d.xauth).end();
+    }
+#endif
 
     int master = -1;
     std::vector<int> fds;
