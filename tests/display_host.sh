@@ -11,8 +11,8 @@ L=$(readlink -f "$1"); D=$(readlink -f "$2")
 d=$(mktemp -d "${TMPDIR:-/tmp}/lx-disp.XXXXXX")
 export LINUXITY_HOME=$d/home
 x=
-trap '"$L" stop box >/dev/null 2>&1; kill $comp $xsrv 2>/dev/null; [ -n "$x" ] && rm -f /tmp/.X11-unix/X$x; chmod -R u+rwx "$d" 2>/dev/null; rm -rf "$d"' EXIT
-comp= xsrv=
+trap '"$L" stop box >/dev/null 2>&1; kill $(pgrep -f -- "--socket $d/rt/wayland-7") $xsrv 2>/dev/null; [ -n "$x" ] && rm -f /tmp/.X11-unix/X$x; chmod -R u+rwx "$d" 2>/dev/null; rm -rf "$d"' EXIT
+xsrv=
 fail() { echo "FAIL $*"; exit 1; }
 until_ok() { local n=$1; shift; while [ $n -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; n=$((n-1)); timeout 0.05 tail -f /dev/null; done; return 1; }
 
@@ -66,8 +66,8 @@ cc -static -O1 -o "$d/root/bin/wl" "$d/wl.c" 2>/dev/null || { echo "no static li
 "$L" new "$d/root" box >/dev/null 2>&1 || fail "cannot make the environment"
 
 # the desktop: a compositor in a runtime directory of its own, and an X socket
-(cd "$d" && XDG_RUNTIME_DIR="$d/rt" setsid "$D" --socket "$d/rt/wayland-7" </dev/null >"$d/comp.log" 2>&1 & echo $! > "$d/comp.pid")
-comp=$(cat "$d/comp.pid")
+# (stopped by its socket's name: setsid may fork, and then $! is not it)
+(cd "$d" && XDG_RUNTIME_DIR="$d/rt" setsid "$D" --socket "$d/rt/wayland-7" </dev/null >"$d/comp.log" 2>&1 &)
 until_ok 100 test -S "$d/rt/wayland-7" || fail "no compositor to test with: $(tail -n 2 "$d/comp.log")"
 if [ -d /tmp/.X11-unix ] && [ -w /tmp/.X11-unix ]; then
     for n in 91 92 93 94; do [ -e /tmp/.X11-unix/X$n ] || { x=$n; break; }; done
