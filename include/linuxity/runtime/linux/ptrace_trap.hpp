@@ -164,6 +164,7 @@ public:
         std::optional<std::uint64_t> stand_in{};
         // this open is a rewritten loader's, left to us by the blob (dso_patch.hpp)
         bool loader_open{false};
+        std::optional<bool> clone_vm{};   // of the clone it is in, if it is in one: CLONE_VM
         // the call is being forwarded as the guest issued it (so the normal
         // exit translations apply even with an on_exit hook)
         bool forwarded{false};
@@ -559,6 +560,7 @@ public:
                 // taking it off the count anyway ran the count down to nothing
                 // with the guest still running -- which ended the session.
                 legacy_forget(w);
+                ig_late_.erase(w);
                 const bool counted = tasks_.erase(w) != 0;
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -659,7 +661,7 @@ public:
                         (void)host::write_identity_maps(static_cast<int>(child));
                     proc_events_.push_back({ProcEvent::spawn, gpid, gppid, {}, {}, nsf});
                     cur_ = w;   // (a fork the blob made isn't a call we were handling)
-                    ig_inherit(host_tgid_of(w), child, nsf != 0);
+                    ig_inherit(host_tgid_of(w), child, clone_shared_vm(w, event), nsf != 0);
                     if (!rings_.empty()) uring_forked(host_tgid_of(w), child);
                     // The parent forked by itself (do_fork in the blob): what
                     // it did to its fds before that is the child's as well,
@@ -710,7 +712,7 @@ public:
                 if (!rings_.empty()) uring_execed(w);
                 if (seccomp_ && !watching_ && !gtr_.count(w)) exit_stop(w, false);
                 if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
-                ig_forget(host_tgid_of(w));
+                ig_execed(host_tgid_of(w));
                 gt_on_exec(w);
                 // (the exec stub's image is not the program yet: see stub_call)
                 if (!stub_started(w) && on_exec_ && !gtr_.count(w)) on_exec_(w);
@@ -776,6 +778,10 @@ public:
                 translate_entry_args(w, rr, t);
                 fill_frame(f, rr);
                 return ok(true);
+            }
+            if (event == 0 && sig != (SIGTRAP | 0x80)) {
+                if (!ig_late_.empty()) ig_late_signal(w, sig);
+                if (ig_hold_signal(w, sig)) { resume_run(w, 0); continue; }
             }
             // The initial SIGSTOP/ SIGTRAP of a freshly-attached child. This
             // may arrive BEFORE the parent's PTRACE_EVENT_FORK stop (the kernel
@@ -1365,6 +1371,13 @@ public:
         f.pc          = rr.pc();
     }
 
+    // Is the child of w's fork event in w's memory? The flags of the clone it
+    // is in say. Without: a vfork, or the blob's own fork.
+    [[nodiscard]] bool clone_shared_vm(::pid_t w, int event) {
+        const Task& t = tasks_[w];
+        return t.in_call && t.clone_vm ? *t.clone_vm : event != PTRACE_EVENT_FORK;
+    }
+
     // At a syscall-ENTRY stop, translate any GUEST pid arguments to host tids
     // before the kernel runs the (forwarded) call. Currently: wait4(pid,...).
     // A forwarded wait4 carries a GUEST pid in arg0 (we hand the guest small
@@ -1374,6 +1387,7 @@ public:
     // (returns_pid). pid<=0 (any child / process group) passes through.
     void translate_entry_args(::pid_t w, Regs& rr, Task& t) {
         const abi::Sysno sc = abi::decode(kTraceeArch, rr.nr());
+        t.clone_vm.reset();
         // CLONE_NEW*: linuxity keeps the guest's namespaces itself, so the
         // host never sees them (Android refuses them). The flags are noted
         // for the child; the clone itself is an ordinary one. Except a
@@ -1390,6 +1404,7 @@ public:
                 flags = static_cast<std::uint64_t>(f);
             }
             note_clone_tids(w, rr, sc, flags);
+            t.clone_vm = (flags & 0x00000100 /*CLONE_VM*/) != 0;
             // (a vfork child holds no locks: it has no robust list)
             if ((flags & 0x00000100 /*CLONE_VM*/) && !(flags & 0x00004000 /*CLONE_VFORK*/)) exit_stop(w, true);
             // CLONE_UNTRACED keeps a debugger from following the child. On the
@@ -4671,6 +4686,8 @@ private:
                 // Retained past exit — see the note in next(): the parent's
                 // wait4 still needs to translate this reaped pid.
                 legacy_forget(w);
+                ig_late_.erase(w);
+                if (tgid_cache_.count(w) && tgid_cache_[w] == w) ig_reaped(w);
                 const bool counted = tasks_.erase(w) != 0;   // see next()
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -4704,7 +4721,7 @@ private:
                     tgid_cache_[child] = child;
                     proc_events_.push_back({ProcEvent::spawn, gpid_of(child),
                                             gppid, {}, {}});
-                    ig_inherit(host_tgid_of(w), child);
+                    ig_inherit(host_tgid_of(w), child, clone_shared_vm(w, event));
                 } else if (np) {
                     note_thread(w, child);
                 }
@@ -4728,7 +4745,7 @@ private:
                 legacy_forget(w);
                 tasks_[w] = Task{};
                 if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
-                ig_forget(host_tgid_of(w));
+                ig_execed(host_tgid_of(w));
                 gt_on_exec(w);
                 return true;
             }

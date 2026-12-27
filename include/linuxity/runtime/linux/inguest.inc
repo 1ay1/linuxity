@@ -294,8 +294,7 @@ public:
         return r.store(w);
     }
 
-    // exec replaced the image: its region and patches are gone. A vfork
-    // parent that shared its memory owns it alone again.
+    // tg's region and patches are gone.
     void ig_forget(::pid_t tg) {
         ig_no_wait_.erase(tg);
         auto it = ig_regions_.find(tg);
@@ -304,34 +303,163 @@ public:
         if (gone.mail) --ig_mailed_n_;
         ig_regions_.erase(it);
         std::erase(ig_slot_tgs_[ig_slot(tg)], tg);
-        if (gone.shared && gone.parent_tg) ig_unshare(gone.parent_tg);
+    }
+    // exec replaced tg's image
+    void ig_execed(::pid_t tg) {
+        ig_forget(tg);
+        ig_left(tg);
     }
     // the process is gone (its pid may be reused)
     void ig_reaped(::pid_t tg) {
-        ig_forget(tg);
+        ig_execed(tg);
         ig_filtered_.erase(tg);
         if (ig_table_) ig_table_->drop_cwd(tg);
     }
+
+    // -- processes in one memory (vfork, CLONE_VM without CLONE_THREAD) -------
+    // Kept whether or not there is a region in it: the blob takes the process
+    // page's word for who it runs as.
+    [[nodiscard]] bool ig_vm_shared(::pid_t tg) const { return ig_vm_of_.count(tg) || ig_vm_in_.count(tg); }
+    void ig_vm_lent(::pid_t parent_tg, ::pid_t child_tg) {
+        const auto p = ig_vm_of_.find(parent_tg);
+        const ::pid_t whose = p == ig_vm_of_.end() ? parent_tg : p->second;
+        ig_vm_of_[child_tg] = whose;
+        if (whose) ++ig_vm_in_[whose];
+    }
+    // tg is out of the memory it was in. The last one to leave another's
+    // hands it back; one that leaves its own to others leaves it to nobody.
+    void ig_left(::pid_t tg) {
+        if (const auto it = ig_vm_of_.find(tg); it != ig_vm_of_.end()) {
+            const ::pid_t whose = it->second;
+            ig_vm_of_.erase(it);
+            if (const auto n = ig_vm_in_.find(whose); n != ig_vm_in_.end() && --n->second == 0) {
+                ig_vm_in_.erase(n);
+                ig_unshare(whose);
+            }
+        }
+        if (ig_vm_in_.erase(tg))
+            for (auto& [who, whose] : ig_vm_of_)
+                if (whose == tg) whose = 0;
+    }
+    std::unordered_map<::pid_t, ::pid_t> ig_vm_of_;        // who is in whose (0: its owner has left)
+    std::unordered_map<::pid_t, std::uint32_t> ig_vm_in_;  // whose has how many others in it
+
+    // -- signals that hit the blob in the middle of a call --------------------
+    // w stopped with `sig` on its way in. If it has one of the blob's stacks
+    // (struct lx_ig_crit), block everything there, queue the signal
+    // again and let it finish: true, and w is to run on without it.
+    [[nodiscard]] bool ig_hold_signal(::pid_t w, int sig) {
+        if (ig_regions_.empty()) return false;
+        switch (sig) {   // not blocked there: a fault, or nothing a handler sees
+            case SIGKILL: case SIGSTOP: case SIGSEGV: case SIGBUS: case SIGILL:
+            case SIGFPE: case SIGTRAP: case SIGSYS: return false;
+            default: break;
+        }
+        const ::pid_t tg = host_tgid_of(w);
+        const auto it = ig_regions_.find(tg);
+        Regs r{};
+        if (it == ig_regions_.end() || !it->second.base || !Regs::fetch(w, r)) return false;
+        const std::uint64_t base = it->second.base;
+        // (an empty stack's pointer is its end)
+        const std::uint64_t in = r.sp() - 1 - (base + LX_IG_STACKS_OFF);
+        const bool on = in < LX_IG_STACKS * LX_IG_STACK_SIZE;
+        if (!on && r.pc() - base >= LX_IG_CODE_MAX) return false;
+        std::array<lx_ig_crit, LX_IG_STACKS> all_of{};
+        const std::uint64_t at = ig_proc_field(base, offsetof(lx_ig_proc, crit));
+        siginfo_t si{};
+        if (!ig_get(w, at, all_of)) return false;
+        // on it, or about to be or just off it: its frame is a little up the
+        // thread's own stack
+        std::size_t n = on ? in / LX_IG_STACK_SIZE : 0;
+        if (!on) while (n < all_of.size() && (!all_of[n].frame || all_of[n].frame - r.sp() >= 0x1000)) ++n;
+        if (n == all_of.size() || ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return false;
+        lx_ig_crit& c = all_of[n];
+        // A stop that a SIGCONT has caught up with is void, and queueing it
+        // again would undo the SIGCONT.
+        if ((sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) && cont_pending(w)) return true;
+        constexpr auto bit = [](int s) { return std::uint64_t{1} << (s - 1); };
+        const std::uint64_t all = ~(bit(SIGKILL) | bit(SIGSTOP) | bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) |
+                                    bit(SIGFPE) | bit(SIGTRAP));
+        std::uint64_t mask = 0;
+        const auto size = reinterpret_cast<void*>(sizeof mask);
+        if (::ptrace(PTRACE_GETSIGMASK, w, size, &mask) != 0) return false;
+        if (!(c.frame & LX_IG_HELD)) {
+            c.frame |= LX_IG_HELD;
+            c.mask = mask;
+            if (!ig_put(w, at + n * sizeof c, c)) return false;
+        }
+        if (::ptrace(PTRACE_SETSIGMASK, w, size, &all) != 0) return false;
+        // Only a code of ours is ours to queue; what the signal said goes
+        // back in when it is delivered.
+        siginfo_t again{};
+        again.si_signo = sig;
+        again.si_code = SI_QUEUE;
+        again.si_value.sival_int = kLateMark;
+        if (::syscall(SYS_rt_tgsigqueueinfo, tg, w, sig, &again) != 0) {
+            (void)::ptrace(PTRACE_SETSIGMASK, w, size, &mask);
+            return false;
+        }
+        ig_late_[w].push_back(si);
+        if (ig_debug()) std::fprintf(stderr, "[fp] %d signal %d held back\n", w, sig);
+        return true;
+    }
+    // w stopped with `sig`, and some it was to get wait their turn: the first
+    // of that number is the one it gets now, with what it said.
+    void ig_late_signal(::pid_t w, int sig) {
+        const auto it = ig_late_.find(w);
+        if (it == ig_late_.end()) return;
+        auto& q = it->second;
+        siginfo_t si{};
+        const auto first = std::find_if(q.begin(), q.end(), [&](const siginfo_t& s) { return s.si_signo == sig; });
+        if (first == q.end() || ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) != 0) return;
+        const siginfo_t was = *first;
+        q.erase(first);
+        // Not ours: it was queued meanwhile. A realtime one goes behind; any
+        // other took the place of ours, of which the kernel keeps one.
+        const bool ours = si.si_code == SI_QUEUE && si.si_value.sival_int == kLateMark;
+        if (!ours && sig >= 32) q.push_back(si);
+        if (q.empty()) ig_late_.erase(it);
+        (void)::ptrace(PTRACE_SETSIGINFO, w, 0, &was);
+    }
+    [[nodiscard]] static bool cont_pending(::pid_t w) {
+        char path[40], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(w));
+        std::FILE* f = host::fopen_cloexec(path, "r");
+        if (!f) return false;
+        unsigned long long own = 0, shared = 0;
+        while (std::fgets(line, sizeof line, f))
+            if (std::sscanf(line, "SigPnd: %llx", &own) != 1 && std::sscanf(line, "ShdPnd: %llx", &shared) == 1) break;
+        std::fclose(f);
+        return ((own | shared) >> (SIGCONT - 1)) & 1;
+    }
+    static constexpr int kLateMark = 0x4c58eb20;
+    std::unordered_map<::pid_t, std::vector<siginfo_t>> ig_late_;   // held back, by host tid, in order
+
     // fork copies the region, the patched code and the fd map: the child's
     // copy describes the child's fds, which are a copy too. A vfork (or any
     // CLONE_VM) child shares the parent's memory instead, so the map is the
     // parent's and neither may change fds in the guest until the child
     // execs or exits.
-    void ig_inherit(::pid_t parent_tg, ::pid_t child_tg, bool new_ns = false) {
+    void ig_inherit(::pid_t parent_tg, ::pid_t child_tg, bool shared, bool new_ns = false) {
         if (new_ns) ig_note_ns();
         // a seccomp filter is the child's too (and stays through exec)
         if (child_tg != parent_tg && ig_filtered_.count(parent_tg)) ig_filtered_.insert(child_tg);
+        if (shared && child_tg != parent_tg) ig_vm_lent(parent_tg, child_tg);
         auto it = ig_regions_.find(parent_tg);
         if (it == ig_regions_.end() || child_tg == parent_tg) return;
         inguest::Region r = it->second;
+        if (r.mail) ++ig_mailed_n_;
         r.hits.clear();
         r.verified = false;
-        r.parent_tg = parent_tg;
         r.ev_seen = 0;
         r.privileged = -1;
-        const bool shared = it->second.base && ig_shares_memory(child_tg, it->second.base);
-        r.shared = shared;
+        r.shared = shared && it->second.base;
         r.owner = !shared && it->second.base;
+        if (shared) {
+            // the page stays the parent's: nothing of the child goes there
+            r.ident = {};
+            r.held_ok = false;
+        }
         ig_region(child_tg) = std::move(r);
         if (it->second.base) {
             if (shared) {
@@ -339,10 +467,12 @@ public:
                 ig_set_owner(child_tg, it->second.base, 0);
             } else {
                 // The child's own copy of the process page is about the child,
-                // all of it told in one go.
-                const std::int32_t owner = child_tg;
-                // (a tracer of the parent's is not the child's)
-                const std::uint32_t disabled = ig_barred(child_tg) ? 1u : 0u;
+                // all of it told in one go. (Barred: a tracer of the parent's
+                // is not the child's. The stacks are free: whoever was on one
+                // is a thread the child hasn't got.)
+                const struct { std::uint32_t disabled, pad; std::int32_t owner; } top{ig_barred(child_tg) ? 1u : 0u, 0, child_tg};
+                const std::array<lx_ig_crit, LX_IG_STACKS> stacks{};
+                static_assert(offsetof(lx_ig_proc, owner) == offsetof(lx_ig_proc, disabled) + 8);
                 // It is who its parent was, by a pid of its own. With pid
                 // namespaces about, its first trapped call says instead.
                 auto who = it->second.ident;
@@ -356,17 +486,19 @@ public:
                 // the child's ring is a copy of the parent's: anything the
                 // parent logged but we hadn't applied was applied to the
                 // parent's table, which the child's table copies at its
-                // first call (set_current_pid); start the child's ring empty
-                const std::uint32_t ev_rd = ig_child_ring_;
+                // first call (set_current_pid); start the child's ring empty,
+                // from where its copy ends
+                std::uint32_t ev_rd = 0;
+                (void)ig_get(child_tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, ev_wr)), ev_rd);
                 const std::uint64_t pb = ig_proc_field(it->second.base, 0);
                 const auto src = [](const auto& v) { return ::iovec{const_cast<void*>(static_cast<const void*>(&v)), sizeof v}; };
                 const auto dst = [pb](std::size_t off, std::size_t n) { return ::iovec{reinterpret_cast<void*>(pb + off), n}; };
-                const ::iovec from[] = {src(owner), src(disabled), src(who), src(held_ok), src(ev_rd)};
-                const ::iovec to[] = {dst(offsetof(lx_ig_proc, owner), sizeof owner), dst(offsetof(lx_ig_proc, disabled), sizeof disabled),
+                const ::iovec from[] = {src(top), src(who), src(held_ok), src(ev_rd), src(stacks)};
+                const ::iovec to[] = {dst(offsetof(lx_ig_proc, disabled), sizeof top),
                                       dst(offsetof(lx_ig_proc, ids_ok), sizeof who), dst(offsetof(lx_ig_proc, held_ok), sizeof held_ok),
-                                      dst(offsetof(lx_ig_proc, ev_rd), sizeof ev_rd)};
+                                      dst(offsetof(lx_ig_proc, ev_rd), sizeof ev_rd), dst(offsetof(lx_ig_proc, crit), sizeof stacks)};
                 const bool told = ::process_vm_writev(child_tg, from, std::size(from), to, std::size(to), 0) ==
-                                  static_cast<::ssize_t>(sizeof owner + sizeof disabled + sizeof who + sizeof held_ok + sizeof ev_rd);
+                                  static_cast<::ssize_t>(sizeof top + sizeof who + sizeof held_ok + sizeof ev_rd + sizeof stacks);
                 ig_region(child_tg).ident = told ? who : decltype(who){};
                 ig_region(child_tg).held_ok = false;
             }
@@ -668,7 +800,6 @@ public:
         return false;
     }
     std::unordered_set<::pid_t> ig_no_wait_;
-    std::uint32_t ig_child_ring_{0};   // set by ig_shares_memory
     void ig_note_ns() {
         if (ig_ns_used_) return;
         ig_ns_used_ = true;
@@ -774,20 +905,6 @@ private:
     void ig_set_owner(::pid_t w, std::uint64_t base, ::pid_t owner) {
         (void)ig_put(w, ig_proc_field(base, offsetof(lx_ig_proc, owner)), static_cast<std::int32_t>(owner));
     }
-    // The child shares the parent's memory if a write through one shows in
-    // the other.
-    bool ig_shares_memory(::pid_t child, std::uint64_t base) {
-        const std::uint64_t at = ig_proc_field(base, offsetof(lx_ig_proc, probe));
-        const std::uint64_t token = (static_cast<std::uint64_t>(child) << 32) ^ ++ig_probe_seq_;
-        if (!ig_put(cur_, at, token)) return true;   // can't tell: assume shared
-        // (and where the child's copy of the event ring ends)
-        struct { std::uint32_t ev_wr, loader_open; std::uint64_t probe; } seen{};
-        static_assert(offsetof(lx_ig_proc, probe) == offsetof(lx_ig_proc, ev_wr) + 8);
-        if (!ig_get(child, ig_proc_field(base, offsetof(lx_ig_proc, ev_wr)), seen)) return true;
-        ig_child_ring_ = seen.ev_wr;
-        return seen.probe == token;
-    }
-    std::uint64_t ig_probe_seq_{0};
     std::vector<lx_ig_ev> ig_evs_;               // ig_drain's copy of the ring
     const inguest::Region* ig_draining_{nullptr};
     // A vfork child that shared `tg`'s memory has gone: `tg` owns its map again.
@@ -796,10 +913,19 @@ private:
         if (it == ig_regions_.end() || !it->second.base) return;
         it->second.owner = true;
         ig_set_owner(tg, it->second.base, tg);
+        // (see ig_note_privileged)
+        if (int& priv = it->second.privileged; ig_lowered_ && priv == 1 &&
+            !ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, privileged)), std::uint32_t{1}))
+            priv = -1;
         ig_look_again(tg);   // what it logged before it shared
     }
+    bool ig_lowered_{false};   // some process has, on a page it shared
     void ig_note_privileged(inguest::Region& reg, bool priv) {
         if (!reg.base || reg.privileged == (priv ? 1 : 0)) return;
+        // one page for two processes: privileged only if both are
+        const bool both = ig_vm_shared(host_tgid_of(cur_));
+        if (priv && both) return;
+        if (both) ig_lowered_ = true;
         if (ig_put(cur_, ig_proc_field(reg.base, offsetof(lx_ig_proc, privileged)),
                    static_cast<std::uint32_t>(priv ? 1 : 0)))
             reg.privileged = priv ? 1 : 0;
@@ -1407,7 +1533,7 @@ private:
         reg.verified = true;
         reg.owner = true;
         reg.ev_seen = ig_own_.ev_count(tg);
-        ig_set_owner(cur_, base, tg);
+        ig_set_owner(cur_, base, ig_vm_shared(tg) ? 0 : tg);
         ig_note_privileged(reg, sys.caller_privileged());
         reg.limits = 0;
         ig_note_limits(tg, sys);

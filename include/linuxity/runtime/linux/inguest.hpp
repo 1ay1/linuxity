@@ -85,7 +85,7 @@ struct Region {
     bool failed{false};              // tried and gave up: never again
     bool verified{false};            // base checked to be mapped in this mm
     bool owner{false};               // its fd map describes this process's fds
-    bool shared{false};              // shares memory with parent_tg (vfork)
+    bool shared{false};              // it was made in another process's memory (vfork)
     std::uint64_t mail{0};           // where its process page was left for it (lx_ig_mail), until read
     bool self{false};                // mapped by a rewritten library's start-up code
     // what the proc page says of the owner: ids_ok, pid, uid, euid, gid, egid
@@ -94,7 +94,6 @@ struct Region {
     std::array<std::uint64_t, LX_IG_FDS / 64> held{};
     bool held_ok{false};
     std::uint32_t limits{0};         // the proc page's own_limits
-    ::pid_t parent_tg{0};            // the process it was copied from at fork
     int privileged{-1};              // last value written to the proc page
     std::uint32_t ev_seen{0};        // stats.ev[slot] when last drained
     std::uint32_t calls{0};          // handled calls trapped before a region exists

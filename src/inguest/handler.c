@@ -445,24 +445,15 @@ static int fd_plain(const struct env* e, long fd, const struct lx_ig_fd* ent) {
 
 /* -- the event ring --------------------------------------------------------
    Reserve before acting, so a full ring means "fall back" with nothing
-   done; commit after (a NOOP when the action didn't happen). Signals are
-   blocked in between, so a handler that never returns can't leave a slot
-   unfinished and stall every later event. */
-struct evh { long idx; uint64_t old; };
+   done; commit after (a NOOP when the action didn't happen). No signal
+   handler runs in between (struct lx_ig_crit), so none that never returns
+   can leave a slot unfinished and stall every later event. */
+struct evh { long idx; };
 static int ev_reserve(const struct env* e, struct evh* h) {
-    uint64_t block = ~0ULL;
-    block &= ~((1ULL << (9 - 1)) | (1ULL << (19 - 1)) |   /* KILL, STOP */
-               (1ULL << (11 - 1)) | (1ULL << (7 - 1)) |   /* SEGV, BUS */
-               (1ULL << (4 - 1)) | (1ULL << (8 - 1)) |    /* ILL, FPE */
-               (1ULL << (5 - 1)));                        /* TRAP */
-    if (sys(e, NR_rt_sigprocmask, 2 /*SETMASK*/, (long)&block, (long)&h->old, 8) != 0) return -1;
     for (;;) {
         uint32_t w = load_acq(&e->p->ev_wr);
         const uint32_t r = load_acq(&e->p->ev_rd);
-        if (w - r >= LX_IG_EVENTS) {
-            (void)sys(e, NR_rt_sigprocmask, 2, (long)&h->old, 0, 8);
-            return -1;
-        }
+        if (w - r >= LX_IG_EVENTS) return -1;
         if (__atomic_compare_exchange_n(&e->p->ev_wr, &w, w + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             h->idx = (long)w;
             return 0;
@@ -481,14 +472,20 @@ static void ev_commit(const struct env* e, const struct evh* h, long tg, uint8_t
     __atomic_store_n(&ev->seq, (uint32_t)idx + 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&e->s->ev[(uint32_t)tg & (LX_IG_CWD_SLOTS - 1)], 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&e->s->evsum, 1, __ATOMIC_RELEASE);
-    (void)sys(e, NR_rt_sigprocmask, 2, (long)&h->old, 0, 8);
 }
 
-/* The calling process, if it owns this region's fd map; else 0. */
+/* The calling process, if it owns this region's fd map; else 0. The page
+   names somebody only while nobody else is in this memory. */
 static long owner(const struct env* e) {
-    const long tg = sys(e, NR_getpid, 0, 0, 0, 0);
-    if (tg <= 0 || tg != (long)__atomic_load_n(&e->p->owner, __ATOMIC_ACQUIRE)) return 0;
+    const long tg = (long)__atomic_load_n(&e->p->owner, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(e->t->off_ops >> 30 & 1, 0) && tg > 0 && sys(e, NR_getpid, 0, 0, 0, 0) != tg)
+        __atomic_fetch_add(&e->s->gate[511], 1, __ATOMIC_RELAXED);   /* debug: must stay 0 */
     return tg;
+}
+/* The calling process, whoever else is in this memory. */
+static long self(const struct env* e) {
+    const long tg = owner(e);
+    return tg > 0 ? tg : sys(e, NR_getpid, 0, 0, 0, 0);
 }
 
 /* -- resolving a guest path -------------------------------------------------- */
@@ -563,7 +560,7 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
         r->dir_check = dl;
     } else if (g[0] != '/') {
         if (dirfd != AT_FDCWD_) return -1;
-        const long tg = sys(e, NR_getpid, 0, 0, 0, 0);
+        const long tg = self(e);
         if (tg <= 0) return -1;
         const struct lx_ig_cwd* cw = 0;
         const uint32_t start = (uint32_t)tg & (LX_IG_CWD_SLOTS - 1);
@@ -794,25 +791,21 @@ static int layers(const struct env* e, struct res* r, struct lnk* lk) {
     r->no_upper = no_upper;
 
     if (r->dir_check) {
-        /* the directory the name starts from, in either layer, must be the
-           one the fd has open; otherwise the name now means something else */
-        int ok = 0;
-        const int tail = (int)(r->dir_check == 1 ? gn : gn - r->dir_check);   /* "/a/b" */
         if (r->dir_check < skip) return -1;   /* a mount in between */
-        for (int layer = 0; layer < 2 && !ok; ++layer) {
-            char* p = layer ? r->lo : r->up;
-            const int pn = layer ? r->lon : r->upn;
-            if (pn <= 0) continue;
-            const int cut = pn - tail;
-            if (cut <= 0 || p[cut] != '/') continue;
-            p[cut] = 0;
-            struct kstat ds;
-            if (sys(e, NR_newfstatat, AT_FDCWD_, (long)p, (long)&ds, 0) == 0 &&
-                ds.dev == r->fst.dev && ds.ino == r->fst.ino)
-                ok = 1;
-            p[cut] = '/';
-        }
-        if (!ok) return -1;
+    }
+    /* A bind mount changes behind the supervisor's back: the directory the
+       name starts from must be the one the fd has open; otherwise the name
+       now means something else. (Elsewhere fd_current() has seen to it: a
+       rename, a removal or a mount since would show in dir_gen.) */
+    if (r->dir_check && m->kind != LX_IG_MNT_OVERLAY) {
+        const int tail = (int)(r->dir_check == 1 ? gn : gn - r->dir_check);   /* "/a/b" */
+        const int cut = r->lon - tail;
+        struct kstat ds;
+        if (cut <= 0 || r->lo[cut] != '/') return -1;
+        r->lo[cut] = 0;
+        const long rc = sys(e, NR_newfstatat, AT_FDCWD_, (long)r->lo, (long)&ds, 0);
+        r->lo[cut] = '/';
+        if (rc != 0 || ds.dev != r->fst.dev || ds.ino != r->fst.ino) return -1;
     }
     return 0;
 }
@@ -1443,7 +1436,7 @@ static int on_record(const struct env* e, const char* g, uint32_t n) {
     return 1;
 }
 /* A slot in names[], filled in and marked busy: before the call it is about,
-   so that nothing is made that nobody hears of. Signals must be blocked. */
+   so that nothing is made that nobody hears of. */
 static struct lx_ig_name* name_take(const struct env* e, const struct res* r, uint16_t op, uint32_t uid, uint32_t gid,
                                     uint32_t* idx) {
     struct lx_ig_stats* s = e->s;
@@ -1469,14 +1462,6 @@ static void name_done(struct lx_ig_name* m, uint32_t idx, const struct kstat* st
     uint32_t busy = idx | LX_IG_NAME_BUSY;
     __atomic_compare_exchange_n(&m->state, &busy, idx | (st ? LX_IG_NAME_DONE : LX_IG_NAME_NOOP), 0,
                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
-static int block_signals(const struct env* e, uint64_t* old) {
-    const uint64_t block = ~((1ULL << (9 - 1)) | (1ULL << (19 - 1)) | (1ULL << (11 - 1)) | (1ULL << (7 - 1)) |
-                             (1ULL << (4 - 1)) | (1ULL << (8 - 1)) | (1ULL << (5 - 1)));
-    return sys(e, NR_rt_sigprocmask, 2 /*SETMASK*/, (long)&block, (long)old, 8) == 0 ? 0 : -1;
-}
-static void unblock_signals(const struct env* e, const uint64_t* old) {
-    (void)sys(e, NR_rt_sigprocmask, 2, (long)old, 0, 8);
 }
 
 /* May the caller make a name in r's directory, or remove one there that is
@@ -1572,8 +1557,7 @@ static long do_mkdir(const struct env* e, uint64_t* f, long nr) {
     uint32_t uid, gid, idx = 0;
     if (may_change_dir(e, &r, 0, &uid, &gid) != 0) return FALLBACK;
     const int tell = uid || gid || r.m->kind == LX_IG_MNT_BIND || on_record(e, r.g, (uint32_t)r.gn);
-    uint64_t old;
-    if (!table_unchanged(e) || block_signals(e, &old) != 0) return FALLBACK;
+    if (!table_unchanged(e)) return FALLBACK;
     struct lx_ig_name* const m = tell ? name_take(e, &r, LX_IG_NAME_MADE, uid, gid, &idx) : 0;
     int made = 0;
     struct kstat st;
@@ -1583,7 +1567,6 @@ static long do_mkdir(const struct env* e, uint64_t* f, long nr) {
         if (!made) sys(e, NR_unlinkat, AT_FDCWD_, (long)r.hp, AT_REMOVEDIR_, 0);
     }
     name_done(m, idx, made ? &st : 0);
-    unblock_signals(e, &old);
     return made ? 0 : FALLBACK;
 }
 
@@ -1609,13 +1592,11 @@ static long do_unlink(const struct env* e, uint64_t* f, long nr) {
     if (r.hp == r.up && sys(e, NR_newfstatat, AT_FDCWD_, (long)r.lo, (long)&lo, AT_SYMLINK_NOFOLLOW_) != -ENOENT_)
         return FALLBACK;
     const int tell = r.m->kind == LX_IG_MNT_BIND || on_record(e, r.g, (uint32_t)r.gn) || name_pending(e, &r.st, &uid, &gid);
-    uint64_t old;
-    if (!table_unchanged(e) || (tell && block_signals(e, &old) != 0)) return FALLBACK;
+    if (!table_unchanged(e)) return FALLBACK;
     struct lx_ig_name* const m = tell ? name_take(e, &r, LX_IG_NAME_GONE, 0, 0, &idx) : 0;
     long rc = -1;
     if (m || !tell) rc = sys(e, NR_unlinkat, AT_FDCWD_, (long)r.hp, 0, 0);
     name_done(m, idx, rc == 0 ? &r.st : 0);
-    if (tell) unblock_signals(e, &old);
     return rc == 0 ? 0 : FALLBACK;
 }
 
@@ -1712,9 +1693,14 @@ static long do_open(const struct env* e, uint64_t* f, long nr, unsigned site) {
     /* O_NOFOLLOW: the leaf was not a link; if it became one, don't follow */
     const long fd = sys(e, NR_openat, AT_FDCWD_, (long)target, (flags & ~(long)O_CREAT_) | O_NOFOLLOW_, 0);
     if (fd < 0) { ev_commit(e, &ev, tg, LX_IG_EV_NOOP, -1, 0); return FALLBACK; }
+    /* Another file under the name since? Then it goes on record as the one
+       asked for, which every reader of the record finds it isn't: those are
+       told by the supervisor. But what is judged here and nowhere else (who
+       may read it, a library's copy) is about this very file. */
     struct kstat fs;
-    if (fd >= (long)LX_IG_FDS || sys(e, NR_fstat, fd, (long)&fs, 0, 0) != 0 ||
-        fs.dev != want_dev || fs.ino != want_ino || !table_unchanged(e)) {
+    if (fd >= (long)LX_IG_FDS || !table_unchanged(e) ||
+        ((r.unpriv || target == copy) && (sys(e, NR_fstat, fd, (long)&fs, 0, 0) != 0 ||
+                                          fs.dev != want_dev || fs.ino != want_ino))) {
         sys(e, NR_close, fd, 0, 0, 0);
         ev_commit(e, &ev, tg, LX_IG_EV_NOOP, -1, 0);
         return FALLBACK;
@@ -1729,8 +1715,8 @@ static long do_open(const struct env* e, uint64_t* f, long nr, unsigned site) {
     if (type == S_IFDIR_ && r.m->kind == LX_IG_MNT_BIND) ent.flags |= LX_IG_FD_NATIVE;
     ent.len = (uint16_t)asked_n;
     ent.gen = load_acq(&e->t->dir_gen);
-    ent.dev = fs.dev;
-    ent.ino = fs.ino;
+    ent.dev = want_dev;
+    ent.ino = want_ino;
     move(ent.path, asked, asked_n);
     (void)fd_write(e, fd, &ent);
     ev_commit(e, &ev, tg, LX_IG_EV_OPEN, fd, &ent);
@@ -1749,7 +1735,6 @@ static int fd_same(const struct env* e, long fd, struct lx_ig_fd* ent, struct ks
 static long do_close(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     struct lx_ig_fd ent;
-    struct kstat st;
     if (fd_read(e, fd, &ent) != 0) return FALLBACK;
     if (fd_plain(e, fd, &ent)) {
         /* a pipe, a socket: the supervisor keeps nothing for it */
@@ -1758,7 +1743,8 @@ static long do_close(const struct env* e, uint64_t* f) {
     }
     const long tg = owner(e);
     if (!tg) return FALLBACK;
-    if (fd_same(e, fd, &ent, &st) != 0) return FALLBACK;
+    /* (whatever the number is by now, the record goes with it) */
+    if (ent.kind != LX_IG_FD_HOST && ent.kind != LX_IG_FD_NAMED) return FALLBACK;
     struct evh ev;
     if (ev_reserve(e, &ev) != 0) return FALLBACK;
     /* clear first: once the kernel frees the number, another thread's open
@@ -1837,8 +1823,9 @@ static long do_dup(const struct env* e, uint64_t* f, long nr) {
        handed to the supervisor first: leave it the call */
     if (ent.flags & (LX_IG_FD_STREAM | LX_IG_FD_UNION)) return FALLBACK;
     struct kstat st;
-    if (fd_same(e, src, &ent, &st) != 0) return FALLBACK;
-    if (target == src && nr == NR_dup2) return src;   /* no change */
+    if (target == src && nr == NR_dup2)   /* no change, if it is open */
+        return fd_same(e, src, &ent, &st) != 0 ? FALLBACK : src;
+    if (ent.kind != LX_IG_FD_HOST && ent.kind != LX_IG_FD_NAMED) return FALLBACK;
     if (ev_reserve(e, &ev) != 0) return FALLBACK;
     const long fd = sys(e, nr, src, (long)ARG(f, 1), (long)ARG(f, 2), 0);
     if (fd < 0) { ev_commit(e, &ev, tg, LX_IG_EV_NOOP, -1, 0); return fd; }
@@ -2171,8 +2158,7 @@ static long do_getdents(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     struct lx_ig_fd ent;
     struct kstat st;
-    if (fd_host(e, fd, &ent, &st) != 0) return FALLBACK;
-    if (ent.flags & LX_IG_FD_STREAM) return FALLBACK;
+    if (fd_host(e, fd, &ent, &st) != 0 || (ent.flags & LX_IG_FD_STREAM)) return FALLBACK;
     if (!(ent.flags & LX_IG_FD_DIR) || (ent.flags & LX_IG_FD_NATIVE))
         return sys(e, NR_getdents64, fd, (long)ARG(f, 1), (long)ARG(f, 2), 0);
     const long tg = owner(e);
@@ -2247,7 +2233,7 @@ struct ctx { const struct env* e; uint64_t* frame; long nr; unsigned site; };
    (ENOENT), a buffer too small is ERANGE: the supervisor's order. */
 static long do_getcwd(const struct env* e, uint64_t* f) {
     const uint64_t buf = ARG(f, 0), cap = ARG(f, 1);
-    const long tg = sys(e, NR_getpid, 0, 0, 0, 0);
+    const long tg = self(e);
     if (tg <= 0) return FALLBACK;
     const struct lx_ig_cwd* cw = 0;
     const uint32_t start = (uint32_t)tg & (LX_IG_CWD_SLOTS - 1);
@@ -2512,7 +2498,8 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_set_robust_list || nr == NR_rseq;
 }
 
-/* Runs on the guest's stack: block signals, take a private stack, work.
+/* Runs on the guest's stack: take a private one, work there, and let in what
+   signals came meanwhile.
    `site`: what the stub knows of where the call was made (LX_IG_SITE_*). */
 static long handle(uint64_t* frame, unsigned nr, unsigned site) {
     if (!wanted((long)(int)nr, frame)) return FALLBACK;
@@ -2533,18 +2520,24 @@ static long handle(uint64_t* frame, unsigned nr, unsigned site) {
     if ((long)(int)nr == NR_rseq) return load_acq(&e.t->no_rseq) ? -ENOSYS_ : FALLBACK;
     if ((long)(int)nr == NR_clone || (long)(int)nr == NR_fork) return do_fork(&e, frame, (long)(int)nr);
 
-    /* No signal masking: a handler that interrupts this and makes a patched
-       call takes another stack slot (or falls back when none is free), and
-       every shared write here is a CAS or a reserved slot, so nesting is
-       safe. A fault in a guarded copy reaches the supervisor either way. */
+    /* No signal masking: the supervisor keeps signals off the private stacks
+       (struct lx_ig_crit). A thread that finds none free falls back. A fault
+       in a guarded copy reaches the supervisor either way. */
     long r = FALLBACK;
     for (uint32_t i = 0; i < LX_IG_STACKS; ++i) {
-        const uint32_t bit = 1u << i;
-        if (__atomic_fetch_or(&e.p->slots, bit, __ATOMIC_ACQUIRE) & bit) continue;
+        struct lx_ig_crit* const crit = &e.p->crit[i];
+        uint64_t mine = (uint64_t)frame, nobody = 0;
+        if (__atomic_load_n(&crit->frame, __ATOMIC_RELAXED) ||
+            !__atomic_compare_exchange_n(&crit->frame, &nobody, mine, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
         struct ctx c = {&e, frame, (long)(int)nr, site};
         char* top = base + LX_IG_STACKS_OFF + (uint64_t)(i + 1) * LX_IG_STACK_SIZE;
         r = lx_ig_on_stack(work, &c, top);
-        __atomic_fetch_and(&e.p->slots, ~bit, __ATOMIC_RELEASE);
+        if (__builtin_expect(!__atomic_compare_exchange_n(&crit->frame, &mine, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0)) {
+            /* signals wait (struct lx_ig_crit) */
+            const uint64_t mask = crit->mask;
+            __atomic_store_n(&crit->frame, 0, __ATOMIC_RELEASE);
+            (void)sys(&e, NR_rt_sigprocmask, 2 /*SETMASK*/, (long)&mask, 0, 8);
+        }
         break;
     }
     return r;

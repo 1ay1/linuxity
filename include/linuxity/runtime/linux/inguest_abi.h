@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 8u
+#define LX_IG_VERSION 9u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -216,21 +216,35 @@ struct lx_ig_ev {
 };
 enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 3 };
 
+/* One of the stacks. `frame` says whose it is: 0 nobody's, else an address on
+   the taker's own stack. No signal handler runs on a thread that has one: one
+   that never returns would leave the stack taken and an event half written.
+   Every signal stops at the supervisor on its way in, which sees by the stack
+   pointer or by `frame` that the thread has a stack, blocks the lot, leaves
+   the mask the thread had in `mask`, marks `frame` with LX_IG_HELD and queues
+   the signal again. The blob gives a marked stack back and then the mask. So a
+   call makes no other for this, and only a signal that hits pays. */
+#define LX_IG_HELD 1u
+struct lx_ig_crit {
+    uint64_t frame, mask;
+};
+
 /* Per process, at base + LX_IG_PROC_OFF. */
 #define LX_IG_LIMITS_KNOWN 0x80000000u
 struct lx_ig_proc {
-    uint32_t disabled;
-    uint32_t slots;     /* stacks in use, one bit each */
+    uint32_t disabled, pad0;
     int32_t  owner;     /* host tgid whose fd table the fd map describes; a
                            vfork child shares this memory but not the fds,
-                           so only the owner may change fds in the guest */
+                           so only the owner may change fds in the guest. 0
+                           while more than one process is in this memory: a
+                           caller that finds itself named here is that one */
     uint32_t slot;      /* the owner's index into stats.ev; >= CWD_SLOTS: none */
     uint32_t privileged;/* the owner may open anything it can read (root) */
     uint32_t ev_rd;     /* events the supervisor has applied */
     uint32_t ev_wr;     /* events reserved (blob) */
     uint32_t loader_open; /* the blob left a loader's open of a file it has no
                              copy on record for to the supervisor, which decides */
-    uint64_t probe;     /* the supervisor writes here to tell a shared mm */
+    uint64_t pad1;
     uint64_t ready;     /* LX_IG_READY once everything is mapped */
     uint64_t boot_key[2];   /* for a self-mapped region: the key, and the */
     char     boot_table[200]; /* table file to map */
@@ -260,6 +274,7 @@ struct lx_ig_proc {
     /* Its wait4 is the supervisor's: it has threads (glibc's cancellation
        looks at the pc a call blocks at), or traces another process. */
     uint32_t no_wait, pad3;
+    struct lx_ig_crit crit[LX_IG_STACKS];   /* (on a page every process writes) */
     struct lx_ig_ev ev[LX_IG_EVENTS];
 };
 
@@ -300,7 +315,7 @@ struct lx_ig_fd {
    ask (LX_IG_ATTACH_CMD). `base` is written last and names the region; 0:
    nothing was left. */
 #define LX_IG_MAIL_MAGIC  0x4c49414d5846584cULL
-#define LX_IG_MAIL_PROC   704u     /* bytes of lx_ig_proc, all that is before ev[] */
+#define LX_IG_MAIL_PROC   704u     /* bytes of lx_ig_proc, all that is before crit[] */
 #define LX_IG_MAIL_FDS    13u
 struct lx_ig_mail {
     uint32_t state;    /* of the start-up code: 0 new, 1 there, 2 never, 3 at it */

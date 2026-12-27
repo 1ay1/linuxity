@@ -54,7 +54,7 @@ static_assert(LX_IG_REGION_SIZE == 0x380000 && LX_IG_TABLE_OFF == 0xb0000 && LX_
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
               offsetof(lx_ig_proc, boot_table) == 0x40, "start-up code: process page");
 
-static_assert(offsetof(lx_ig_proc, ev) == LX_IG_MAIL_PROC && LX_IG_MAIL_PROC % 16 == 0 && sizeof(lx_ig_mail) <= 0x1000 &&
+static_assert(offsetof(lx_ig_proc, crit) == LX_IG_MAIL_PROC && LX_IG_MAIL_PROC % 16 == 0 && sizeof(lx_ig_mail) <= 0x1000 &&
               offsetof(lx_ig_mail, base) == 16 && offsetof(lx_ig_mail, n_fds) == 24 && offsetof(lx_ig_mail, proc) == 32 &&
               offsetof(lx_ig_mail, fds) == 32 + LX_IG_MAIL_PROC, "start-up code: what the supervisor leaves it");
 
