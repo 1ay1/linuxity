@@ -92,6 +92,18 @@ endforeach()
 target_compile_options(test_display_hosts PRIVATE -UNDEBUG)
 add_test(NAME display_hosts COMMAND test_display_hosts)
 
+# The Android host (built by the app, linuxity-app) with its GL and frame
+# clock stubbed: where a finger goes. Needs only the EGL and GLES headers.
+find_path(LX_GLES_INCLUDE GLES3/gl3.h)
+if(LX_GLES_INCLUDE AND NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+    add_executable(test_android_host ${CMAKE_SOURCE_DIR}/tests/display/test_android_host.cpp
+        ${CMAKE_SOURCE_DIR}/tests/display/android_stub/stub.cpp hosts/android/android_host.cpp)
+    target_include_directories(test_android_host PRIVATE ${CMAKE_SOURCE_DIR}/tests/display/android_stub ${LX_GLES_INCLUDE})
+    target_link_libraries(test_android_host PRIVATE linuxity_display_core)
+    target_compile_options(test_android_host PRIVATE -UNDEBUG -Wno-sign-conversion -Wno-old-style-cast)
+    add_test(NAME display_android COMMAND test_android_host)
+endif()
+
 if(APPLE)
     # The macOS host against real AppKit windows (needs a GUI session).
     add_executable(test_cocoa ${CMAKE_SOURCE_DIR}/tests/display/test_cocoa.mm)

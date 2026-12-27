@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include <ctime>
 #include <poll.h>
 
 namespace lx::display {
@@ -47,19 +48,25 @@ public:
             std::vector<pollfd> pfds;
             std::vector<std::shared_ptr<Entry>> who;
             auto now = std::chrono::steady_clock::now();
-            int timeout = -1;
+            auto left = std::chrono::nanoseconds{-1};       // till the first timer
             for (auto& e : entries_) {
                 if (e->fd >= 0) {
                     pfds.push_back({e->fd, e->events, 0});
                     who.push_back(e);
                 } else {
-                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(e->due - now).count();
-                    const int t = static_cast<int>(std::max<long long>(0, ms));
-                    timeout = timeout < 0 ? t : std::min(timeout, t);
+                    const auto t = std::max(std::chrono::nanoseconds{0}, std::chrono::duration_cast<std::chrono::nanoseconds>(e->due - now));
+                    left = left.count() < 0 ? t : std::min(left, t);
                 }
             }
-            if (!deferred_.empty()) timeout = 0;
-            const int n = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout);
+            if (!deferred_.empty()) left = {};
+#if defined(__linux__)
+            const timespec ts{static_cast<time_t>(left.count() / 1'000'000'000), static_cast<long>(left.count() % 1'000'000'000)};
+            const int n = ::ppoll(pfds.data(), static_cast<nfds_t>(pfds.size()), left.count() < 0 ? nullptr : &ts, nullptr);
+#else
+            // (rounded up: a timer that is almost due is not polled for)
+            const int n = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
+                                 left.count() < 0 ? -1 : static_cast<int>((left.count() + 999'999) / 1'000'000));
+#endif
             if (n < 0 && errno != EINTR) return;
             for (std::size_t k = 0; n > 0 && k < pfds.size(); ++k)
                 if (pfds[k].revents && who[k]->live) { auto keep = who[k]; keep->fn(); run_deferred(); }
@@ -67,7 +74,8 @@ public:
             for (std::size_t k = 0; k < entries_.size(); ++k) {
                 auto e = entries_[k];
                 if (e->fd >= 0 || !e->live || e->due > now) continue;
-                e->due = now + e->period;
+                e->due += e->period;            // in step, unless a whole one was missed
+                if (e->due <= now) e->due = now + e->period;
                 e->fn();
                 run_deferred();
             }

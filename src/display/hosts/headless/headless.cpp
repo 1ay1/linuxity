@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 
 namespace lx::display {
 
@@ -35,6 +36,7 @@ public:
         }
         if (log_)
             for (const auto& l : s.layers) log_->presents.push_back({l.id, l.damage, l.generation, l.source, l.rect});
+        if (log_ && log_->borrows) return write(kept(s));
         if (!dump_.empty()) write(s);
     }
     void request_attention() override { if (log_) ++log_->attention; }
@@ -71,6 +73,27 @@ public:
     [[nodiscard]] Rect work_area() const override { return screen_; }
 
 private:
+    // What a host that copies for itself has: the damage of each frame, in
+    // pixels of its own.
+    [[nodiscard]] Scene kept(Scene s) {
+        for (auto& l : s.layers) {
+            auto& mine = mine_[l.id];
+            if (!l.pixels) continue;
+            const Pixels& p = *l.pixels;
+            const bool fresh = mine.data.empty() || mine.width != p.width || mine.height != p.height;
+            if (fresh)
+                mine = {p.width, p.height, p.width * 4, p.format,
+                        std::vector<std::byte>(static_cast<std::size_t>(p.width) * static_cast<std::size_t>(p.height) * 4), {}};
+            const Rect r = fresh ? Rect{0, 0, p.width, p.height} : l.damage;
+            const auto stride = static_cast<std::size_t>(mine.stride);
+            if (!r.empty() && p.copy(r, mine.data.data() + static_cast<std::size_t>(r.y) * stride + static_cast<std::size_t>(r.x) * 4, stride) && p.lent)
+                ++log_->lent;
+            l.pixels = std::make_shared<Pixels>(mine);
+        }
+        return s;
+    }
+    std::unordered_map<std::uint64_t, Pixels> mine_;
+
     void write(const Scene& s) {
         const ComposedImage img = soft_compose(s);
         if (img.width == 0) return;
@@ -100,6 +123,7 @@ public:
     }
     EventLoop& loop() override { return *loop_; }
     [[nodiscard]] bool native_frames() const override { return phone_.w > 0 || (log_ && log_->native_frames); }
+    [[nodiscard]] bool borrows() const override { return log_ && log_->borrows; }
     std::optional<InitialState> initial_state(bool dialog) override {
         if (dialog || phone_.w <= 0) return std::nullopt;
         return InitialState{phone_, {.activated = true, .maximized = true}};

@@ -4614,14 +4614,68 @@ private:
         return f;
     }
 
+    // Exec of a file only the caller's fd leads to: a memfd, an unlinked one.
+    // Left to the host's kernel, a script in it (apk runs a package's from a
+    // memfd) ran the HOST's /bin/sh, and a dynamic program the host's loader.
+    // `shown`: what the program is told it was started as.
+    [[nodiscard]] Outcome exec_unnamed(int path_arg, int fd, std::string shown, Outcome plain) {
+        if constexpr (requires { mem_.host_tid(); }) {
+            const std::string proc = "/proc/" + std::to_string(mem_.host_tid());
+            const std::string file = proc + "/fd/" + std::to_string(fd);
+            struct ::stat st{};
+            if (::stat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return plain;
+            if (!(st.st_mode & 0111)) return eno(Errno::eacces);
+            const ExecFacts facts = exec_facts(file);
+            if (facts.machine == loader::ForeignArch::foreign) return eno(Errno::enoexec);
+            const bool script = !facts.shebang.interp.empty();
+            if (!script && facts.interp.empty()) return plain;      // static: the kernel's to run
+            bool closes = false;                                    // ...on exec
+            if (std::FILE* f = host::fopen_cloexec((proc + "/fdinfo/" + std::to_string(fd)).c_str(), "r")) {
+                char line[128];
+                unsigned flags = 0;
+                while (std::fgets(line, sizeof line, f))
+                    if (std::sscanf(line, "flags: %o", &flags) == 1) { closes = flags & O_CLOEXEC; break; }
+                std::fclose(f);
+            }
+            const auto on_host = [&](const std::string& p) {
+                const auto c = exec_classify(k_.files().absolutize(p));
+                return c.realm == kernel::Realm2::host_backed ? c.host_path : std::string{};
+            };
+            const std::string first = script ? facts.shebang.interp : facts.interp;
+            const std::string host = on_host(first);
+            if (host.empty() || ::access(host.c_str(), F_OK) != 0) return eno(Errno::enoent);
+            // its interpreter opens it again, by a name that is gone by then
+            if (closes) return !script && host == first ? plain : eno(script ? Errno::enoent : Errno::enoexec);
+            if (script) {
+                me().exe_next = exec_image(k_.files().canonical(k_.files().absolutize(first)));
+                const std::string ld = exec_facts(host).interp;
+                ExecInterp ei{path_arg, ld.empty() ? host : on_host(ld), std::move(shown)};
+                if (ei.interp_host.empty()) return eno(Errno::enoent);
+                if (!ld.empty()) {
+                    const std::string sh = k_.files().absolutize(first);
+                    ei.prefix.push_back(k_.files().as_seen(sh).value_or(sh));
+                }
+                if (!facts.shebang.arg.empty()) ei.prefix.push_back(facts.shebang.arg);
+                return ei;
+            }
+            if (host == first) return plain;
+            ExecInterp ei{path_arg, host, "/proc/self/fd/" + std::to_string(fd)};
+#if defined(__linux__)
+            ei.keep_argv0 = loader_takes_argv0(ei.interp_host);
+#endif
+            return ei;
+        } else {
+            return plain;
+        }
+    }
+
     [[nodiscard]] Outcome path_exec(const Regs& r, int path_arg) {
         const kernel::FileNamespace::ReadPin pin{k_.files()};
         kernel::StatOnce::keep_for_this_call();   // nothing here changes a file it asks about
         std::string abs;
         if (path_arg == 1 && empty_cstr_arg(r, 1) && wire::has_at(r.arg[4], wire::AtFlag::empty_path)) {
             // execveat(fd, "", ..., AT_EMPTY_PATH), which is fexecve(3): the
-            // file the fd is open on. One with no name we know (a memfd) is
-            // the host's to run.
+            // file the fd is open on.
             const int fd = static_cast<std::int32_t>(r.arg[0]);
             if (fd == wire::kAtFdCwd) return eno(Errno::eacces);
             if constexpr (requires { mem_.host_tid(); }) {
@@ -4629,7 +4683,7 @@ private:
                 if (host_fstat(fd, st) != Errno::ok) return eno(Errno::ebadf);
             }
             abs = std::string{k_.files().path_of_fd(fd)};
-            if (abs.empty() || !guest_exists(abs)) return fwd();
+            if (abs.empty() || !guest_exists(abs)) return exec_unnamed(path_arg, fd, "/dev/fd/" + std::to_string(fd), fwd());
         } else {
             if (empty_path_arg(r, path_arg)) return eno(Errno::enoent);
             const bool nofollow = path_arg == 1 && wire::has_at(r.arg[4], wire::AtFlag::symlink_nofollow);
@@ -4640,6 +4694,11 @@ private:
             }
         }
         auto pc = exec_classify(abs);
+        if (const int fd = magic_fd_of(abs.starts_with("/dev/fd/") ? "/proc/self" + abs.substr(4) : abs); fd >= 0)
+            if (const std::string named{k_.files().path_of_fd(fd)}; named.empty() || !guest_exists(named)) {
+                Outcome plain = pc.realm == kernel::Realm2::host_backed ? Outcome{Redirect{PathArg{path_arg, pc.host_path}}} : fwd();
+                return exec_unnamed(path_arg, fd, read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)])), std::move(plain));
+            }
         // Should this exec get `--overwrite "*"` appended? Only when the
         // program is pacman AND the transparent-overwrite mode is on
         // (LINUXITY_PACMAN_OVERWRITE, set by main.cpp's --pacman-overwrite,

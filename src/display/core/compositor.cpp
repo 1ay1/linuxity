@@ -109,11 +109,26 @@ void Compositor::queue_frame(std::shared_ptr<Callback> cb, Surface& of) {
 }
 
 void Compositor::start_ticker() {
-    if (ticker_) return;
+    if (paced_ || ticker_) return;
+    if (host_->request_frame()) { paced_ = true; return; }
     std::int32_t mhz = 60000;
     for (const auto& o : outputs_) mhz = std::max(mhz, o.refresh_mhz);
     const auto period = std::chrono::microseconds(1'000'000'000LL / std::max(mhz, 1000));
-    ticker_ = server_->loop().every(period, [this] { tick(); });
+    idle_ticks_ = 0;
+    ticker_ = server_->loop().every(period, [this] {
+        // It goes on for a few ticks with nothing to do: started anew by each
+        // frame, a period after it, an app got one every period plus the time
+        // it takes to draw.
+        idle_ticks_ = frames_.empty() ? idle_ticks_ + 1 : 0;
+        tick();
+        if (idle_ticks_ >= kIdleTicks) ticker_.reset();   // idle: no wakeups
+    });
+}
+
+void Compositor::host_frame() {
+    paced_ = false;
+    tick();
+    if (!frames_.empty()) start_ticker();
 }
 
 void Compositor::tick() {
@@ -129,7 +144,6 @@ void Compositor::tick() {
         }
         cb->fire(t);
     }
-    if (frames_.empty()) ticker_.reset();   // idle: no wakeups
 }
 
 void Compositor::host_windows_shown() {

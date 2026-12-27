@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -63,10 +64,28 @@ enum class PixelFormat : std::uint8_t {
 // then -- just Layer::damage, into its own GPU-visible store -- and never
 // keeps a pointer into them. That is what makes a terminal's keystroke
 // cost a few hundred bytes, not a window's worth of pixels.
+// Pixels still in the memory of the app that drew them (Host::borrows).
+class Loan {
+public:
+    virtual ~Loan() = default;
+    // False: they can't be read (the app took its memory away).
+    [[nodiscard]] virtual bool copy(Rect r, std::byte* to, std::size_t to_stride) const = 0;
+};
+
 struct Pixels {
     std::int32_t width{0}, height{0}, stride{0};
     PixelFormat format{PixelFormat::argb8888};
-    std::vector<std::byte> data;
+    std::vector<std::byte> data;                // empty where they are, or were, lent
+    std::shared_ptr<const Loan> lent{};
+    // `r` (inside the buffer) of them to `to`, which stands for r's corner.
+    [[nodiscard]] bool copy(Rect r, std::byte* to, std::size_t to_stride) const {
+        if (lent) return lent->copy(r, to, to_stride);
+        if (data.empty()) return false;
+        const std::byte* from = data.data() + static_cast<std::ptrdiff_t>(r.y) * stride + static_cast<std::ptrdiff_t>(r.x) * 4;
+        for (std::int32_t y = 0; y < r.h; ++y, from += stride, to += to_stride)
+            std::memcpy(to, from, static_cast<std::size_t>(r.w) * 4);
+        return true;
+    }
 };
 using PixelsRef = std::shared_ptr<const Pixels>;
 
@@ -154,6 +173,9 @@ public:
     virtual void host_pointer_leave() = 0;
     virtual void host_pointer_button(PointerButton b, bool pressed, std::uint32_t time_ms) = 0;
     virtual void host_scroll(const ScrollEvent& e, std::uint32_t time_ms) = 0;
+    // Does the app take input there? Not in the shadow around a menu, which
+    // is part of its view: what is under that is what is pointed at.
+    [[nodiscard]] virtual bool host_hit(double x, double y) const { (void)x; (void)y; return true; }
     // Fingers, in view coordinates; `id` names one for as long as it is
     // down. A finger stays with the window it came down on, wherever it
     // goes. host_touch_frame() ends each batch of simultaneous changes.
@@ -294,6 +316,8 @@ public:
     }
     // With no text field focused it is typed, key by key.
     virtual void host_text_commit(std::string text) { (void)text; }
+    // The screen takes the next frame from now on (Host::request_frame).
+    virtual void host_frame() {}
     // A window whose visible() was false is true now.
     virtual void host_windows_shown() {}
     virtual void host_outputs_changed() = 0;
@@ -322,6 +346,13 @@ public:
     // drawing shadows and resize borders nobody will see. macOS, and an
     // Android/Windows desktop host, say yes; headless says no.
     [[nodiscard]] virtual bool native_frames() const { return false; }
+    // Pixels are read with Pixels::copy only, and nowhere but in present():
+    // then an app's frame is copied once, from its own memory to the host's,
+    // and not to the core's in between.
+    [[nodiscard]] virtual bool borrows() const { return false; }
+    // Call host_frame() once, when the screen next refreshes: what paces the
+    // apps' drawing. False: there is no such signal, and the core keeps time.
+    [[nodiscard]] virtual bool request_frame() { return false; }
     // There is a touch screen: apps are offered wl_touch.
     [[nodiscard]] virtual bool has_touch() const { return false; }
     // The size and state a new window should open with, where the platform

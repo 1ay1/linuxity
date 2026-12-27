@@ -405,7 +405,7 @@ void Seat::pointer_motion(ShellSurface& win, double vx, double vy, std::uint32_t
             pointer_frame(hit->client());
             return;
         }
-        if (!hit) return;
+        if (!hit || (lx == ptr_x_ && ly == ptr_y_)) return;   // (hosts look again before a click)
     }
     ptr_x_ = lx;
     ptr_y_ = ly;

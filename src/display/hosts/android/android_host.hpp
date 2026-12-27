@@ -59,7 +59,8 @@ class AndroidHost : public Host {
 public:
     // A finger of a touch event, in surface pixels.
     struct Finger { std::int32_t id; float x, y; };
-    enum class Touch { down, move, up, cancel };
+    // first: a down with no other finger on the screen, whatever we think
+    enum class Touch { down, move, up, cancel, first };
 
     virtual void post(std::function<void()> fn) = 0;             // run on the loop
     // Draw window `id` here from now on (null: nowhere). Returns once the old

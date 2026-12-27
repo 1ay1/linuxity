@@ -9,17 +9,20 @@
 #include "android_host.hpp"
 
 #include "gl.hpp"
+#include "vsync.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <unordered_map>
 #include <utility>
 
 #include <android/native_window.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace lx::display {
@@ -42,8 +45,10 @@ struct Task {
     int width{0}, height{0}, inset{0};
     double fit{1};              // shrinks what is larger than the screen
     double zoom{1};             // the user's, on top
+    double pinch{1};            // ... before it snaps to none
     double ox{0}, oy{0};        // where root 0,0 is, in pixels
     bool dirty{false}, text{false}, fullscreen{false};
+    bool painted{false};        // since the screen last refreshed
     Size asked{};               // the size its main window was last asked for
     // Runs while the answer to that is due. Until it comes (or this ends) what
     // no longer fits is cut off, not shown smaller: shrunk to fit the room
@@ -133,9 +138,14 @@ public:
     HostImpl(AndroidApp& app, AndroidScreen s)
         : app_(app), screen_(s), loop_(make_poll_loop()), wake_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
           gestures_(*loop_, *this) {
+        // (this thread's: it is what a finger waits for)
+        (void)::setpriority(PRIO_PROCESS, 0, -8);
         waker_ = loop_->on_readable(wake_, [this] { drain(); });
+        vsync_ = make_vsync([this] { post([this] { refreshed(); }); });
+        deadline_ = make_deadline(std::chrono::milliseconds{3});
     }
     ~HostImpl() override {
+        vsync_.reset();
         gl_.free(cursor_);
         waker_.reset();
         ::close(wake_);
@@ -164,6 +174,12 @@ public:
     }
     [[nodiscard]] bool native_frames() const override { return true; }
     [[nodiscard]] bool has_touch() const override { return true; }
+    [[nodiscard]] bool borrows() const override { return true; }
+    [[nodiscard]] bool request_frame() override {
+        frame_wanted_ = true;
+        ask_refresh();
+        return true;
+    }
     std::optional<InitialState> initial_state(bool dialog) override {
         if (dialog) return std::nullopt;
         const int w = last_w_ ? last_w_ : screen_.width, h = last_h_ ? last_h_ : screen_.height;
@@ -221,6 +237,7 @@ public:
             w->task_->inset = px;
             w->configure();
             layout(*w->task_);
+            if (task_now_ == id) bounds(*w->task_);
         });
     }
     void set_focused(int id, bool on) override {
@@ -230,6 +247,13 @@ public:
             else if (focused_ == id) focused_ = 0;
             if ((was != 0) != (focused_ != 0)) sink_->host_app_active(focused_ != 0);
             refocus();
+            // another window in front: the cursor, and what was under way, are not the old one's
+            if (Win* w = on && id != task_now_ && !touching() ? main_of(id) : nullptr) {
+                gestures_.cancel(now());
+                task_now_ = id;
+                bounds(*w->task_);
+                cursor_moved();
+            }
         });
     }
     void close_window(int id) override {
@@ -254,7 +278,7 @@ public:
         post([this, id] {
             Win* m = main_of(id);
             if (!m) return;
-            m->task_->zoom = 1;
+            m->task_->zoom = m->task_->pinch = 1;
             (void)pan(*m->task_, 0, 0);
         });
     }
@@ -265,7 +289,7 @@ public:
         post([this, id, x, y, t] { cursor_visible_ = false; pointer_at(id, x, y, t); });
     }
     void mouse_button(int id, PointerButton b, bool pressed, std::uint32_t t) override {
-        post([this, id, b, pressed, t] { task_now_ = id; gesture_button(b, pressed, t); });
+        post([this, id, b, pressed, t] { gestures_.settle(t); task_now_ = id; gesture_button(b, pressed, t); });
     }
     void mouse_wheel(int id, float x, float y, std::uint32_t t) override {
         post([this, id, x, y, t] {
@@ -285,7 +309,7 @@ public:
     }
     void set_touch_mode(TouchMode m) override {
         post([this, m] {
-            gestures_.cancel(now());
+            let_go(now());
             gestures_.set_mode(m);
             cursor_visible_ = m == TouchMode::trackpad;
             cursor_moved();
@@ -306,19 +330,23 @@ public:
 
     // -- GestureSink: units, of the task being touched -------------------------------------
     void gesture_motion(double x, double y, std::uint32_t t) override {
-        pointer_at(task_now_, x * screen_.scale, y * screen_.scale, t);
+        const double px = x * screen_.scale, py = y * screen_.scale;
         Win* w = main_of(task_now_);
-        if (!w || !cursor_visible_) return;
-        // zoomed in, the view follows the cursor
-        const Task& k = *w->task_;
-        const double px = x * screen_.scale, py = y * screen_.scale, edge = 40 * screen_.scale;
-        const double dx = std::max(0.0, edge - px) - std::max(0.0, px - (k.width - edge));
-        const double dy = std::max(0.0, edge - py) - std::max(0.0, py - (area_h(k) - edge));
-        if (k.zoom > 1 && (dx != 0 || dy != 0)) (void)pan(*w->task_, dx * 0.3, dy * 0.3);
-        cursor_moved();
+        if (w && cursor_visible_ && w->task_->zoom > 1) {       // zoomed in, the view follows the cursor
+            const Task& k = *w->task_;
+            const double edge = 40 * screen_.scale;
+            const double dx = std::max(0.0, edge - px) - std::max(0.0, px - (k.width - edge));
+            const double dy = std::max(0.0, edge - py) - std::max(0.0, py - (area_h(k) - edge));
+            if (dx != 0 || dy != 0) (void)pan(*w->task_, dx * 0.3, dy * 0.3);
+        }
+        pointer_at(task_now_, px, py, t);
+        if (cursor_visible_) cursor_moved();
     }
     void gesture_button(PointerButton b, bool pressed, std::uint32_t t) override {
         if (pressed) {
+            // A menu may have closed under a pointer that stood still, or a
+            // window opened: a click is for what is there now.
+            if (!held_buttons_) pointer_at(task_now_, at_x_, at_y_, t);
             if (!over_) return;
             if (!held_buttons_++) grab_ = over_;
             focus_on(over_);
@@ -344,7 +372,9 @@ public:
         if (!m) return;
         Task& k = *m->task_;
         const double was = k.zoom;
-        k.zoom = std::clamp(k.zoom * f, 1.0, 5.0);
+        k.pinch = std::clamp(k.pinch * f, 1.0, 5.0);
+        // (a hair off full size only blurs, and makes every scroll a pan first)
+        k.zoom = k.pinch < 1.08 ? 1 : k.pinch;
         const double px = x * screen_.scale, py = y * screen_.scale, r = k.zoom / was;
         k.ox = px - (px - k.ox) * r;
         k.oy = py - (py - k.oy) * r;
@@ -397,6 +427,7 @@ public:
         if (grab_ == w) { grab_ = nullptr; held_buttons_ = 0; }
         if (focus_ == w) focus_ = nullptr;
         std::erase_if(app_fingers_, [w](const AppFinger& f) { return f.on == w; });
+        if (app_tap_.on == w) app_tap_.on = nullptr;
         for (auto& [_, t] : w->textures_) gl_.free(t);
         const std::shared_ptr<Task> k = w->task_;
         const bool was_main = w->main();
@@ -415,6 +446,8 @@ public:
             drop_surface(*k);
             app_.window_closed(k->id);
             if (focused_ == k->id) focused_ = 0;
+            // the finger that closed it lifts with nobody to tell us
+            if (task_now_ == k->id) let_go(now());
         } else {
             layout(*k);
             if (!w->popup()) titled(*k);
@@ -470,20 +503,46 @@ public:
         return {rx, ry};
     }
 
+    // Drawn at once if this refresh of the screen has had nothing yet (an
+    // answer to a key or a finger is on its way with no wait), else with the
+    // next: more often than that nobody sees, and it holds up the input.
     void redraw(Task& k) {
         if (std::exchange(k.dirty, true)) return;
+        if (k.painted) return ask_refresh();
         loop_->defer([this, id = k.id] {
-            if (Win* w = main_of(id)) {
-                w->task_->dirty = false;
-                paint(*w->task_);
-            }
+            if (Win* w = main_of(id); w && w->task_->dirty && !w->task_->painted) paint(*w->task_);
         });
     }
-
-    void paint(const Task& k) {
-        if (k.surface == EGL_NO_SURFACE || !gl_.begin(k.surface, k.width, k.height)) return;
-        const double s = scale_of(k);
+    void refreshed() {
+        refresh_asked_ = false;
+        no_refresh_.reset();
         for (const Win* w : windows_) {
+            if (!w->main()) continue;
+            w->task_->painted = false;
+            if (w->task_->dirty) paint(*w->task_);
+        }
+        if (std::exchange(frame_wanted_, false) && sink_) sink_->host_frame();
+        if (!deadline_) return;
+        // all this thread did since the last: input, the apps' frames, ours
+        timespec ts{};
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        const auto busy = std::chrono::seconds{ts.tv_sec} + std::chrono::nanoseconds{ts.tv_nsec};
+        if (const auto work = busy - std::exchange(busy_, busy); work > std::chrono::microseconds{200}) deadline_->took(work);
+    }
+    void ask_refresh() {
+        if (std::exchange(refresh_asked_, true)) return;
+        vsync_->ask();
+        // (a screen that is off may have no more of them; programs go on)
+        no_refresh_ = loop_->every(std::chrono::milliseconds{100}, [this] { refreshed(); });
+    }
+
+    void paint(Task& k) {
+        k.dirty = false;
+        if (k.surface == EGL_NO_SURFACE || !gl_.begin(k.surface, k.width, k.height)) return;
+        k.painted = true;
+        ask_refresh();
+        const double s = scale_of(k);
+        for (Win* w : windows_) {
             if (w->task_.get() != &k) continue;
             const Point p = w->pos();
             const auto snap = [&](Rect r) {
@@ -515,7 +574,19 @@ public:
     [[nodiscard]] AndroidApp& app() { return app_; }
 
 private:
-    struct AppFinger { std::int32_t id; Win* on; };
+    // A finger an app has as wl_touch.
+    struct AppFinger {
+        std::int32_t id;
+        Win* on;
+        double x0, y0, x, y;            // pixels: where it came down, where the app was told it is
+        double dx, dy;                  // what is added to those (double taps)
+        // Not moved enough to mean it. A finger is never still, and an app
+        // that is told so sees a drag: what it pressed lets go, and is not
+        // clicked. When it does move the app gets all of its way.
+        bool still{true};
+        std::vector<std::pair<std::pair<double, double>, std::uint32_t>> way{};
+    };
+    struct AppTap { Win* on{nullptr}; double x{0}, y{0}; std::uint32_t t{0}; };
 
     [[nodiscard]] static std::uint32_t now() {
         return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -552,10 +623,11 @@ private:
         drop_surface(*k);
         if (!n) return;
         k->native = n;
+        k->painted = false;
         k->surface = gl_.surface_for(n);
         k->width = last_w_ = width;
         k->height = last_h_ = height;
-        gestures_.set_bounds(width / screen_.scale, height / screen_.scale);
+        bounds(*k);
         w->configure();
         layout(*k);
         if (sink_) sink_->host_windows_shown();
@@ -568,7 +640,8 @@ private:
             Win* w = *it;
             if (w->task_.get() != &k) continue;
             const Point p = w->pos();
-            if (x >= p.x && y >= p.y && x < p.x + w->view_.w && y < p.y + w->view_.h) return w;
+            // (a menu's shadow is in its view, and is not it)
+            if (x >= p.x && y >= p.y && x < p.x + w->view_.w && y < p.y + w->view_.h && w->sink_->host_hit(x - p.x, y - p.y)) return w;
         }
         return main_of(k);
     }
@@ -578,62 +651,150 @@ private:
         const Point p = w.pos();
         return {(px - k.ox) / s - p.x, (py - k.oy) / s - p.y};
     }
+    // The same for what is pointed at: just off the edge of a window is its
+    // edge. (A window's size is whole logical pixels: the last of the screen's
+    // may be past it, where the scroll bars and close buttons are.)
+    [[nodiscard]] std::pair<double, double> pointed(const Win& w, double px, double py) const {
+        auto [x, y] = in_view(w, px, py);
+        if (!w.main()) return {x, y};
+        const double reach = 16 * screen_.scale / scale_of(*w.task_);
+        const auto onto = [reach](double v, int size) {
+            if (v < 0 && v > -reach) return 0.0;
+            return v >= size && v < size + reach ? size - 0.5 : v;
+        };
+        return {onto(x, w.view_.w), onto(y, w.view_.h)};
+    }
+    // the trackpad's cursor keeps to what of the window is in sight
+    void bounds(const Task& k) { gestures_.set_bounds(k.width / screen_.scale, area_h(k) / screen_.scale); }
 
     void pointer_at(int id, double px, double py, std::uint32_t t) {
         Win* m = main_of(id);
         if (!m) return;
         task_now_ = id;
+        at_x_ = px;
+        at_y_ = py;
         Win* w = grab_ ? grab_ : hit(*m->task_, px, py);
         if (over_ && over_ != w) over_->sink_->host_pointer_leave();
         over_ = w;
-        const auto [x, y] = in_view(*w, px, py);
+        const auto [x, y] = grab_ ? in_view(*w, px, py) : pointed(*w, px, py);
         w->sink_->host_pointer_motion(x, y, t);
     }
 
-    void touched(int id, Touch what, const std::vector<Finger>& fingers, std::uint32_t t) {
-        Win* m = main_of(id);
-        if (!m) return;
-        if (what == Touch::cancel) {
-            hold_.off();
-            for (const auto& f : std::exchange(app_fingers_, {})) f.on->sink_->host_touch_cancel();
+    [[nodiscard]] bool touching() const { return !app_fingers_.empty() || gestures_.active(); }
+    // of everything a finger has hold of
+    void let_go(std::uint32_t t) {
+        hold_.off();
+        app_tap_.on = nullptr;
+        std::vector<Win*> told;
+        for (const auto& f : std::exchange(app_fingers_, {}))
+            if (std::ranges::find(told, f.on) == told.end()) { told.push_back(f.on); f.on->sink_->host_touch_cancel(); }
+        gestures_.cancel(t);
+    }
+
+    void app_down(int id, Win* w, const Finger& f, std::uint32_t t) {
+        std::erase_if(app_fingers_, [&f](const AppFinger& a) { return a.id == f.id; });
+        AppFinger a{.id = f.id, .on = w, .x0 = f.x, .y0 = f.y, .x = f.x, .y = f.y, .dx = 0, .dy = 0};
+        if (app_fingers_.empty()) {
             gestures_.cancel(t);
+            // nothing stays lit where a pointer last was
+            if (over_ && !held_buttons_) std::exchange(over_, nullptr)->sink_->host_pointer_leave();
+            focus_on(w);
+            // the second of two taps: a double click, if it is in one place
+            if (app_tap_.on == w && t - app_tap_.t < kDoubleMs &&
+                std::hypot(f.x - app_tap_.x, f.y - app_tap_.y) < kDoubleSlop * screen_.scale) {
+                a.dx = app_tap_.x - f.x;
+                a.dy = app_tap_.y - f.y;
+            }
+            // (in a menu a finger that stays is only a slow one)
+            if (!w->popup())
+                hold_.down(f.x / screen_.scale, f.y / screen_.scale, t, opened_, [this, id] { app_.haptic(id); });
+            else hold_.off();
+        } else {
+            hold_.off();
+        }
+        app_tap_.on = nullptr;
+        const auto [x, y] = pointed(*w, f.x + a.dx, f.y + a.dy);
+        app_fingers_.push_back(std::move(a));
+        w->sink_->host_touch_down(f.id, x, y, t);
+        // (which may have closed a menu, and with it a window of ours)
+        if (const auto still = std::ranges::find(app_fingers_, f.id, &AppFinger::id); still != app_fingers_.end())
+            still->on->sink_->host_touch_frame();
+    }
+    void app_motion(AppFinger& a, double px, double py, std::uint32_t t) {
+        if (px == a.x && py == a.y) return;
+        a.x = px;
+        a.y = py;
+        const auto [x, y] = in_view(*a.on, px + a.dx, py + a.dy);
+        a.on->sink_->host_touch_motion(a.id, x, y, t);
+    }
+    void app_move(AppFinger& a, const Finger& f, std::uint32_t t) {
+        hold_.move(f.x / screen_.scale, f.y / screen_.scale);
+        if (a.still) {
+            if (std::hypot(f.x - a.x0, f.y - a.y0) <= kTouchSlop * screen_.scale) {
+                if (a.way.size() < 128) a.way.push_back({{f.x, f.y}, t});
+                return;
+            }
+            a.still = false;
+            for (const auto& [at, when] : std::exchange(a.way, {})) {
+                app_motion(a, at.first, at.second, when);
+                a.on->sink_->host_touch_frame();
+            }
+        }
+        app_motion(a, f.x, f.y, t);
+    }
+    void app_up(int id, std::vector<AppFinger>::iterator a, const Finger& f, std::uint32_t t) {
+        Win* const w = a->on;
+        const bool alone = app_fingers_.size() == 1;
+        if (alone && hold_.up(t, opened_)) {
+            // not a tap as well: for the app the touch never was
+            const double x = a->x0, y = a->y0;
+            app_fingers_.clear();
+            w->sink_->host_touch_cancel();
+            pointer_at(id, x, y, t);
+            gesture_button(PointerButton::right, true, t);
+            gesture_button(PointerButton::right, false, t);
             return;
         }
+        if (!a->still) app_motion(*a, f.x, f.y, t);
+        else if (alone) app_tap_ = {w, a->x0 + a->dx, a->y0 + a->dy, t};
+        app_fingers_.erase(a);
+        w->sink_->host_touch_up(f.id, t);
+        w->sink_->host_touch_frame();
+    }
+
+    void touched(int id, Touch what, const std::vector<Finger>& fingers, std::uint32_t t) {
+        // The first finger there is: one we still think is down never lifted as
+        // far as we were told. Left there it made this one a second.
+        if (what == Touch::first) {
+            if (touching()) let_go(t);
+            what = Touch::down;
+        }
+        Win* m = main_of(id);
+        if (!m || what == Touch::cancel) {
+            if (touching()) let_go(t);
+            return;
+        }
+        bool app = false;
         for (const Finger& f : fingers) {
             if (what == Touch::down && !gestures_.active()) {
-                task_now_ = id;
                 Win* w = hit(*m->task_, f.x, f.y);
                 // a gesture belongs to whoever got its first finger
                 if (!app_fingers_.empty() || (gestures_.mode() == TouchMode::direct && w->sink_->host_takes_touch())) {
-                    if (app_fingers_.empty()) focus_on(w);
-                    app_fingers_.push_back({f.id, w});
-                    // (in a menu a finger that stays is only a slow one)
-                    if (app_fingers_.size() == 1 && !w->popup())
-                        hold_.down(f.x / screen_.scale, f.y / screen_.scale, opened_, [this, id] { app_.haptic(id); });
-                    else hold_.off();
-                    const auto [x, y] = in_view(*w, f.x, f.y);
-                    w->sink_->host_touch_down(f.id, x, y, t);
-                    w->sink_->host_touch_frame();
+                    task_now_ = id;
+                    app_down(id, w, f, t);
                     continue;
+                }
+                task_now_ = id;
+                bounds(*m->task_);
+                if (gestures_.mode() == TouchMode::trackpad) {      // wherever that was left
+                    cursor_visible_ = true;
+                    pointer_at(id, gestures_.x() * screen_.scale, gestures_.y() * screen_.scale, t);
                 }
             }
             const auto a = std::ranges::find(app_fingers_, f.id, &AppFinger::id);
             if (a != app_fingers_.end()) {
-                Win* w = a->on;
-                if (what == Touch::move) hold_.move(f.x / screen_.scale, f.y / screen_.scale);
-                else if (what == Touch::up && app_fingers_.size() == 1 && hold_.up(opened_)) {
-                    // not a tap as well: for the app the touch never was
-                    app_fingers_.clear();
-                    w->sink_->host_touch_cancel();
-                    pointer_at(id, f.x, f.y, t);
-                    gesture_button(PointerButton::right, true, t);
-                    gesture_button(PointerButton::right, false, t);
-                    continue;
-                }
-                const auto [x, y] = in_view(*w, f.x, f.y);
-                if (what == Touch::move) w->sink_->host_touch_motion(f.id, x, y, t);
-                else if (what == Touch::up) { app_fingers_.erase(a); w->sink_->host_touch_up(f.id, t); }
-                if (&f == &fingers.back()) w->sink_->host_touch_frame();
+                if (what == Touch::move) { app_move(*a, f, t); app = true; }
+                else if (what == Touch::up) app_up(id, a, f, t);
                 continue;
             }
             const double ux = f.x / screen_.scale, uy = f.y / screen_.scale;
@@ -641,6 +802,8 @@ private:
             else if (what == Touch::move) gestures_.move(f.id, ux, uy, t);
             else gestures_.up(f.id, t);
         }
+        // (one frame for what moved together; to a client nothing was said to it is none)
+        if (app) for (const AppFinger& a : app_fingers_) a.on->sink_->host_touch_frame();
     }
 
     void cursor_moved() {
@@ -685,13 +848,21 @@ private:
     HostSink* sink_{nullptr};
     Gestures gestures_;
 
+    std::unique_ptr<Vsync> vsync_;
+    bool refresh_asked_{false}, frame_wanted_{false};
+    std::unique_ptr<EventLoop::Source> no_refresh_;
+    std::unique_ptr<Deadline> deadline_;
+    std::chrono::nanoseconds busy_{0};      // this thread's CPU time, at the last refresh
+
     std::vector<Win*> windows_;             // back to front
     int last_id_{0}, last_w_{0}, last_h_{0};
     int focused_{0};                        // the task Android gave the focus
     int task_now_{0};                       // the one last touched
     Win *focus_{nullptr}, *over_{nullptr}, *grab_{nullptr};
     int held_buttons_{0};
+    double at_x_{0}, at_y_{0};              // the pointer, in pixels of task_now_
     std::vector<AppFinger> app_fingers_;    // that go to an app as wl_touch
+    AppTap app_tap_;                        // the last that was a tap
     Hold hold_{*loop_};                     // ...and what one held still is
     std::uint64_t opened_{0};               // windows and menus so far
     std::uint64_t clip_generation_{1};

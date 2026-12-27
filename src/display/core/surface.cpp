@@ -158,7 +158,7 @@ bool ShmMapping::remap(std::size_t new_size) {
 
 bool Buffer::copy_into(std::shared_ptr<Pixels>& content, std::optional<Rect> damage) const {
     // a fresh store when there is none or the shape changed: copy it all
-    if (!content || content->width != w_ || content->height != h_ || content->format != fmt_) {
+    if (!content || content->data.empty() || content->width != w_ || content->height != h_ || content->format != fmt_) {
         auto px = std::make_shared<Pixels>();
         px->width = w_;
         px->height = h_;
@@ -175,16 +175,20 @@ bool Buffer::copy_into(std::shared_ptr<Pixels>& content, std::optional<Rect> dam
         if (r <= l || b <= t) return true;   // nothing changed
         d = {l, t, r - l, b - t};
     }
-    const auto row = static_cast<std::size_t>(d.w) * 4;
     std::byte* dst = content->data.data() + static_cast<std::size_t>(d.y) * static_cast<std::size_t>(content->stride) +
                      static_cast<std::size_t>(d.x) * 4;
+    return copy(d, dst, static_cast<std::size_t>(content->stride));
+}
+
+bool Buffer::copy(Rect d, std::byte* dst, std::size_t to_stride) const {
+    if (d.w <= 0 || d.h <= 0) return true;
     if (solid_) {
         for (int y = 0; y < d.h; ++y)
             for (int x = 0; x < d.w; ++x)
-                std::memcpy(dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(content->stride) + static_cast<std::size_t>(x) * 4,
-                            &*solid_, 4);
+                std::memcpy(dst + static_cast<std::size_t>(y) * to_stride + static_cast<std::size_t>(x) * 4, &*solid_, 4);
         return true;
     }
+    const auto row = static_cast<std::size_t>(d.w) * 4;
     const auto stride = static_cast<std::size_t>(stride_);
     const std::uint64_t first = static_cast<std::uint64_t>(offset_) + static_cast<std::uint64_t>(d.y) * stride +
                                 static_cast<std::uint64_t>(d.x) * 4;
@@ -194,8 +198,22 @@ bool Buffer::copy_into(std::shared_ptr<Pixels>& content, std::optional<Rect> dam
     struct ::stat st{};
     if (::fstat(map_->fd.get(), &st) == 0 && static_cast<std::uint64_t>(st.st_size) < end) return false;
     const auto* src = static_cast<const std::byte*>(map_->base) + first;
-    return guarded_rows(dst, static_cast<std::size_t>(content->stride), src, stride, row, static_cast<std::size_t>(d.h));
+    return guarded_rows(dst, to_stride, src, stride, row, static_cast<std::size_t>(d.h));
 }
+
+namespace {
+
+// A buffer the host is to read itself. The app has it back when this ends.
+class BufferLoan final : public Loan {
+public:
+    explicit BufferLoan(std::shared_ptr<Buffer> b) : b_(std::move(b)) {}
+    ~BufferLoan() override { if (b_->alive()) b_->release(); }
+    [[nodiscard]] bool copy(Rect r, std::byte* to, std::size_t to_stride) const override { return b_->copy(r, to, to_stride); }
+private:
+    std::shared_ptr<Buffer> b_;
+};
+
+}  // namespace
 
 // -- Surface ------------------------------------------------------------------
 
@@ -459,6 +477,21 @@ bool Surface::take_buffer(SurfaceState& st) {
     pending_buffer_.reset();
     if (!b) return true;
     const bool sync = effectively_sync();
+    // A window's own surface, to a host that copies for itself: lent till it is
+    // presented, which is as soon as the client's requests are done with. (Not
+    // a subsurface: the next window it is in would have nothing to show.)
+    if (!sync && !parent() && role_ && role_->role_borrows()) {
+        const bool same = content_ && content_->width == b->size().w && content_->height == b->size().h && content_->format == b->format();
+        auto px = std::make_shared<Pixels>();
+        px->width = b->size().w;
+        px->height = b->size().h;
+        px->stride = px->width * 4;
+        px->format = b->format();
+        px->lent = std::make_shared<BufferLoan>(b);
+        content_ = std::move(px);
+        if (!same) st.damage_all = true;
+        return true;
+    }
     std::optional<Rect> damage;
     if (!st.damage_all) damage = st.damage;
     bool ok;

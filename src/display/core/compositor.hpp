@@ -55,6 +55,9 @@ public:
     // Guarded against the client shrinking its pool under us; false if the
     // memory can't be read.
     [[nodiscard]] bool copy_into(std::shared_ptr<Pixels>& content, std::optional<Rect> damage) const;
+    // `r`, inside the buffer, to `to` (the same guard).
+    [[nodiscard]] bool copy(Rect r, std::byte* to, std::size_t to_stride) const;
+    [[nodiscard]] PixelFormat format() const noexcept { return fmt_; }
     void release() { send(proto::WlBuffer::Ev::release); }
     [[nodiscard]] Size size() const noexcept { return {w_, h_}; }
 protected:
@@ -76,6 +79,8 @@ public:
     // The surface tree under this role changed (a subsurface committed).
     virtual void role_tree_changed() { role_commit(); }
     [[nodiscard]] virtual bool role_is_sync_child() const { return false; }
+    // What is committed now is presented before the app is heard again.
+    [[nodiscard]] virtual bool role_borrows() const { return false; }
     // The surface was destroyed under the role object.
     virtual void role_surface_gone() {}
 };
@@ -131,7 +136,10 @@ public:
     // damage not yet shown by the host, and a counter of content changes
     [[nodiscard]] Rect unpresented_damage() const noexcept { return present_damage_; }
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
-    void presented() noexcept { present_damage_ = {}; }
+    void presented() noexcept {
+        present_damage_ = {};
+        if (content_) content_->lent.reset();       // the app's again
+    }
     [[nodiscard]] bool accepts_input(double x, double y) const noexcept;
     [[nodiscard]] Point take_delta() noexcept { return std::exchange(delta_, Point{}); }
 
@@ -274,6 +282,7 @@ public:
 
     // SurfaceRole
     void role_commit() override;
+    [[nodiscard]] bool role_borrows() const override;
     void role_surface_gone() override { unmap(); }
 
     // WindowSink
@@ -286,6 +295,7 @@ public:
     void host_pointer_leave() override;
     void host_pointer_button(PointerButton b, bool pressed, std::uint32_t t) override;
     void host_scroll(const ScrollEvent& e, std::uint32_t t) override;
+    [[nodiscard]] bool host_hit(double x, double y) const override;
     [[nodiscard]] bool host_takes_touch() const override;
     void host_touch_down(std::int32_t id, double x, double y, std::uint32_t t) override;
     void host_touch_motion(std::int32_t id, double x, double y, std::uint32_t t) override;
@@ -589,6 +599,7 @@ public:
     void host_text_commit(std::string text) override {
         if (!on_text_commit || !on_text_commit(text)) seat_.type(text);
     }
+    void host_frame() override;
     void host_windows_shown() override;
     void host_outputs_changed() override;
     void host_keyboard_changed() override;
@@ -623,6 +634,9 @@ private:
     void start_ticker();
     std::vector<Frame> frames_, hidden_frames_;   // the latter's windows are out of sight
     std::unique_ptr<EventLoop::Source> ticker_;
+    static constexpr int kIdleTicks = 6;
+    int idle_ticks_{0};
+    bool paced_{false};                           // the host was asked for its next frame
     std::vector<std::weak_ptr<ShellSurface>> windows_;
 
     friend class OutputResource;

@@ -275,6 +275,8 @@ void ShellSurface::request(std::uint16_t op, wire::Args& a) {
     }
 }
 
+bool ShellSurface::role_borrows() const { return window_ && comp_->host().borrows(); }
+
 void ShellSurface::role_commit() {
     Surface* s = surface();
     if (!s) return;
@@ -490,7 +492,17 @@ void ShellSurface::host_pointer_button(PointerButton b, bool pressed, std::uint3
     comp_->seat().pointer_button(*this, b, pressed, t);
 }
 void ShellSurface::host_scroll(const ScrollEvent& e, std::uint32_t t) { comp_->seat().pointer_scroll(*this, e, t); }
-bool ShellSurface::host_takes_touch() const { return comp_->seat().takes_touch(client()); }
+bool ShellSurface::host_hit(double x, double y) const {
+    double lx = 0, ly = 0;
+    return pick(x, y, lx, ly) != nullptr;
+}
+bool ShellSurface::host_takes_touch() const {
+    // An X server takes it, and most X programs don't: they get a pointer made
+    // up from it, whose every drag selects or moves something, none scrolls,
+    // and no finger is a right click. Ours does all of that.
+    if (toplevel_ && (toplevel_->x11_owner || toplevel_->title().starts_with("Xwayland on :"))) return false;
+    return comp_->seat().takes_touch(client());
+}
 void ShellSurface::host_touch_down(std::int32_t id, double x, double y, std::uint32_t t) {
     comp_->seat().touch_down(*this, id, x, y, t);
 }

@@ -514,6 +514,69 @@ void test_damage_only_copies() {
     check(f.log.presents.back().damage == Rect{2, 4, 6, 8}, "wl_surface.damage scales to buffer pixels");
 }
 
+// The same to a host that copies for itself: from the app's own memory, which
+// the app has back as soon as that is done, and never sooner.
+void test_borrowed_pixels() {
+    Fixture f;
+    f.log.borrows = true;
+    ShmBuffer a(100, 80, 0x00000000), b(100, 80, 0x00000000);
+    const auto buf = f.buffer(a, 100, 80), buf2 = f.buffer(b, 100, 80);
+    auto [s, xs, tl] = f.toplevel(buf, "term");
+    f.c->take("wl_buffer", "release", buf);
+    b.fill(10, 20, 8, 16, 0x00ffffff);
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf2}, 0, 0);
+    f.c->req(s, WlSurface::Req::damage_buffer, 10, 20, 8, 16);
+    f.c->req(s, WlSurface::Req::commit);
+    f.sync();
+    const auto cell = ppm_pixel(f.dump_of(1, "term"), 12, 25);
+    check(f.log.lent == 1 && cell && cell->r == 255, "a frame is copied once, from the app's memory");
+    check(f.c->has("wl_buffer", "release", buf2), "which it has back");
+    // two commits before we get to show either: both buffers come back, all damage shows
+    a.fill(30, 30, 4, 4, 0x00ff0000);
+    a.fill(50, 50, 4, 4, 0x00ff0000);
+    b.fill(30, 30, 4, 4, 0x00ff0000);
+    f.c->take("wl_buffer", "release", buf2);
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf2}, 0, 0);
+    f.c->req(s, WlSurface::Req::damage_buffer, 30, 30, 4, 4);
+    f.c->req(s, WlSurface::Req::commit);
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf}, 0, 0);
+    f.c->req(s, WlSurface::Req::damage_buffer, 50, 50, 4, 4);
+    f.c->req(s, WlSurface::Req::commit);
+    f.sync();
+    const auto one = ppm_pixel(f.dump_of(1, "term"), 31, 31), two = ppm_pixel(f.dump_of(1, "term"), 51, 51);
+    check(one && one->r == 255 && two && two->r == 255, "two frames in one go: the changes of both show");
+    check(f.c->has("wl_buffer", "release", buf) && f.c->has("wl_buffer", "release", buf2), "and both buffers are back");
+    // the buffer is destroyed right after the commit
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf2}, 0, 0);
+    f.c->req(s, WlSurface::Req::damage_buffer, 0, 0, 100, 80);
+    f.c->req(s, WlSurface::Req::commit);
+    f.c->req(buf2, WlBuffer::Req::destroy);
+    f.sync();
+    const auto last = ppm_pixel(f.dump_of(1, "term"), 12, 25);
+    check(last && last->r == 255 && !f.c->has("wl_display", "error"), "a buffer destroyed after its commit still shows");
+}
+
+// An app that draws for a while and then asks for its next frame gets one
+// every refresh, not one a refresh after it asked.
+void test_frame_pace() {
+    Fixture f;
+    ShmBuffer px(8, 8, 0);
+    auto [s, xs, tl] = f.toplevel(f.buffer(px, 8, 8), "anim");
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr int kFrames = 20;
+    for (int k = 0; k < kFrames; ++k) {
+        const auto cb = f.c->make(WlCallback::iface);
+        f.c->req(s, WlSurface::Req::frame, wire::NewId{cb});
+        f.c->req(s, WlSurface::Req::commit);
+        (void)pump(f.host->loop(), *f.c, [&] { return f.c->has("wl_callback", "done", cb); });
+        const auto drawn = f.host->loop().every(std::chrono::milliseconds(8), [&] { f.host->loop().stop(); });
+        f.host->loop().run();
+    }
+    const double each = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kFrames;
+    std::printf("     an app that needs 8 ms a frame gets one every %.1f ms\n", each);
+    check(each < 21, "an app that needs 8 ms a frame draws one a refresh");
+}
+
 void ack_first_configure(Fixture& f, wire::ObjectId s, wire::ObjectId xs) {
     f.c->req(s, WlSurface::Req::commit);
     pump(f.host->loop(), *f.c, [&] { return f.c->has("xdg_surface", "configure", xs); });
@@ -1004,16 +1067,21 @@ void test_gestures() {
     Gestures g{*loop, s};
     g.set_bounds(400, 800);
     const auto wait_hold = [&] {
-        const auto t = loop->every(std::chrono::milliseconds(500), [&] { loop->stop(); });
+        const auto t = loop->every(std::chrono::milliseconds(560), [&] { loop->stop(); });
         loop->run();
+    };
+    const auto wait_click = [&] {
+        const auto t = loop->every(std::chrono::milliseconds(30), [&] { loop->stop(); });
+        loop->run();
+        return s.take();
     };
 
     g.down(0, 50, 60, 0); g.up(0, 90);
-    check(s.take() == "L+L-" && s.x == 50 && s.y == 60, "direct: a tap clicks where it is");
-    g.down(0, 50, 60, 1000); g.move(0, 50, 100, 1020); g.move(0, 50, 130, 1040); g.up(0, 1050);
-    check(s.take() == "s" && s.scrolled == 70, "direct: a drag scrolls, all of it");
+    check(s.log == "L+" && wait_click() == "L+L-" && s.x == 50 && s.y == 60, "direct: a tap clicks where it is");
+    g.down(0, 50, 60, 1000); g.move(0, 50, 100, 1020); g.move(0, 50, 130, 1040); g.up(0, 1200);
+    check(s.take() == "s" && s.scrolled == 30, "direct: a drag scrolls, from where it plainly was one");
     g.down(0, 50, 60, 2000); wait_hold(); g.up(0, 2600);
-    check(s.take() == "hR+R-", "direct: a hold is a right click");
+    check(wait_click() == "hR+R-", "direct: a hold is a right click");
     g.down(0, 50, 60, 3000); wait_hold(); g.move(0, 90, 60, 3600); g.up(0, 3700);
     check(s.take() == "hL+L-" && s.x == 90, "direct: a hold, dragged, drags");
 
@@ -1024,13 +1092,13 @@ void test_gestures() {
     g.down(0, 10, 10, 5000); g.up(0, 5050); g.down(0, 10, 10, 5150); g.move(0, 40, 10, 5170); g.up(0, 5200);
     check(s.take() == "L+L-L+L-", "trackpad: tap, then drag, drags");
     g.down(0, 10, 10, 6000); g.down(1, 60, 10, 6010); g.up(0, 6080); g.up(1, 6090);
-    check(s.take() == "R+R-", "two fingers tap: right click");
+    check(wait_click() == "R+R-", "two fingers tap: right click");
     g.down(0, 10, 10, 7000); g.down(1, 60, 10, 7010); g.move(1, 110, 10, 7050); g.move(1, 160, 10, 7060); g.up(0, 7070); g.up(1, 7080);
     check(s.take().empty() && s.zoom > 1.4, "two fingers apart: zoom");
     s.scrolled = 0;
     g.down(0, 10, 10, 8000); g.down(1, 60, 10, 8010);
     for (int k = 1; k <= 10; ++k) { g.move(0, 10, 10 + 4 * k, 8010 + 10 * k); g.move(1, 60, 10 + 4 * k, 8010 + 10 * k); }
-    g.up(0, 8200); g.up(1, 8210);
+    g.up(0, 8300); g.up(1, 8310);
     check(s.take() == "s" && s.scrolled > 25, "two fingers along: scroll");
 }
 
@@ -1038,25 +1106,25 @@ void test_hold() {
     const auto loop = make_poll_loop();
     Hold h{*loop};
     int felt = 0;
-    const auto down = [&](std::uint64_t opened) { h.down(50, 60, opened, [&] { ++felt; }); };
+    const auto down = [&](std::uint64_t opened) { h.down(50, 60, 0, opened, [&] { ++felt; }); };
     const auto wait = [&](int ms) {
         const auto t = loop->every(std::chrono::milliseconds(ms), [&] { loop->stop(); });
         loop->run();
     };
     down(3);
-    check(!h.up(3) && felt == 0, "an app's touch: a tap is only a tap");
+    check(!h.up(700, 3) && felt == 0, "an app's touch: a tap is only a tap");
     down(3); wait(700); h.move(53, 62);
-    check(felt == 1 && h.up(3), "an app's touch: held still, and lifted, is a right click");
-    check(!h.up(3), "... once");
+    check(felt == 1 && h.up(700, 3), "an app's touch: held still, and lifted, is a right click");
+    check(!h.up(700, 3), "... once");
     down(3); wait(700);
-    check(!h.up(4), "... not when the app opened a menu of its own");
+    check(!h.up(700, 4), "... not when the app opened a menu of its own");
     down(3); wait(700); h.move(80, 60);
-    check(!h.up(3), "... nor when it went on as a drag");
+    check(!h.up(700, 3), "... nor when it went on as a drag");
     felt = 0;
     down(3); h.move(80, 60); wait(700);
-    check(felt == 0 && !h.up(3), "... nor when it moved before");
+    check(felt == 0 && !h.up(700, 3), "... nor when it moved before");
     down(3); h.off(); wait(700);
-    check(felt == 0 && !h.up(3), "... nor with a second finger");
+    check(felt == 0 && !h.up(700, 3), "... nor with a second finger");
 }
 
 }  // namespace
@@ -1069,6 +1137,8 @@ int main() {
     test_gestures();
     test_hold();
     test_registry();
+    test_borrowed_pixels();
+    test_frame_pace();
     test_toplevel_pixels();
     test_subsurface_and_frame();
     test_unconfigured_buffer_is_an_error();
