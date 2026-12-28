@@ -26,6 +26,8 @@ namespace lx::display {
 class Compositor;
 class Surface;
 class ShellSurface;
+class AppWindow;
+class X11Server;
 class Seat;
 
 // -- Buffers ------------------------------------------------------------------
@@ -72,6 +74,7 @@ private:
 // -- Surfaces -----------------------------------------------------------------
 
 // What a role does when its surface commits.
+class Toplevel;
 class SurfaceRole {
 public:
     virtual ~SurfaceRole() = default;
@@ -81,6 +84,8 @@ public:
     [[nodiscard]] virtual bool role_is_sync_child() const { return false; }
     // What is committed now is presented before the app is heard again.
     [[nodiscard]] virtual bool role_borrows() const { return false; }
+    // The xdg_toplevel it is, if it is one (mapped or not).
+    [[nodiscard]] virtual Toplevel* role_toplevel() const { return nullptr; }
     // The surface was destroyed under the role object.
     virtual void role_surface_gone() {}
 };
@@ -246,50 +251,40 @@ struct PositionerState {
 class Toplevel;
 class Popup;
 
-// xdg_surface, and the window it becomes: implements the host's WindowSink.
-class ShellSurface final : public Object<proto::XdgSurface>, public SurfaceRole, public WindowSink {
+// A surface that is a window of the host's: an xdg_surface, or an X program's
+// (xwm.hpp). What the two have in common: the scene, and what the host says
+// passed on to the seat.
+class AppWindow : public SurfaceRole, public WindowSink {
 public:
-    ShellSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s);
-    ~ShellSurface() override;
+    AppWindow(Compositor& comp, std::shared_ptr<Surface> s) : comp_(&comp), surface_(s) {}
 
     [[nodiscard]] Compositor& comp() const noexcept { return *comp_; }
     [[nodiscard]] Surface* surface() const noexcept { return surface_.lock().get(); }
     [[nodiscard]] HostWindow* window() const noexcept { return window_.get(); }
-    [[nodiscard]] Toplevel* toplevel() const noexcept { return toplevel_; }
-    [[nodiscard]] Popup* popup() const noexcept { return popup_; }
     [[nodiscard]] bool mapped() const noexcept { return window_ != nullptr; }
-    [[nodiscard]] std::shared_ptr<ShellSurface> self() { return std::static_pointer_cast<ShellSurface>(shared_from_this()); }
-
-    [[nodiscard]] Rect geometry() const;       // window geometry, root-surface space
     [[nodiscard]] Rect view() const noexcept { return scene_.view; }
-    [[nodiscard]] Decorations decorations() const noexcept;
+    // the window itself in its surface: without the shadow its program draws
+    [[nodiscard]] virtual Rect window_geometry() const { return scene_.geometry; }
 
-    // configure sequence
-    std::uint32_t send_configure();            // xdg_surface.configure (after the role's own)
-    [[nodiscard]] bool configured() const noexcept { return acked_any_; }
-    [[nodiscard]] bool initial_committed() const noexcept { return initial_commit_seen_; }
-    void schedule_present();
-    void unmap();
+    [[nodiscard]] virtual std::shared_ptr<AppWindow> window_self() = 0;
+    [[nodiscard]] virtual bool window_alive() const = 0;
+    [[nodiscard]] virtual bool is_main() const = 0;                 // and not a menu of one
+    [[nodiscard]] virtual std::string_view app_name() const = 0;    // its application id
+    [[nodiscard]] virtual Toplevel* toplevel() const { return nullptr; }
+    [[nodiscard]] virtual Popup* popup() const { return nullptr; }
+    virtual void pointer_comes() {}                                 // the pointer, or a finger, is about to enter
 
     // Find the surface under view point (vx, vy); local coords out.
     [[nodiscard]] Surface* pick(double vx, double vy, double& lx, double& ly) const;
     // Where `s` sits in view coordinates (for pointer grabs).
     [[nodiscard]] std::optional<Point> origin_of(const Surface* s) const;
-
-    // role links
-    void attach_toplevel(Toplevel* t) { toplevel_ = t; }
-    void attach_popup(Popup* p) { popup_ = p; }
+    void schedule_present();
 
     // SurfaceRole
-    void role_commit() override;
     [[nodiscard]] bool role_borrows() const override;
-    void role_surface_gone() override { unmap(); }
+    [[nodiscard]] Toplevel* role_toplevel() const override { return toplevel(); }
 
     // WindowSink
-    void host_configure(Size size, WindowStates states) override;
-    void host_configure_and_wait(Size size, WindowStates states, std::chrono::milliseconds budget) override;
-    void host_close() override;
-    void host_close_app() override;
     void host_focus(bool focused) override;
     void host_pointer_motion(double x, double y, std::uint32_t t) override;
     void host_pointer_leave() override;
@@ -305,17 +300,75 @@ public:
     void host_output(std::size_t index) override;
 
 protected:
+    // The scene, all of its surfaces as large as they are; how much of it is
+    // the window's is for frame_scene() to say.
+    void build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& who) const;
+    virtual void frame_scene(Scene& out, Rect extent) const { out.geometry = out.view = extent; }
+    virtual void scene_moved() {}               // its view or geometry is another than was shown
+    void present_now();
+    void present_scene();
+    bool open_window(const WindowSpec& spec);   // on the scene as built; false: refused
+    void close_window();
+
+    Compositor* comp_;
+    std::weak_ptr<Surface> surface_;
+    std::unique_ptr<HostWindow> window_;
+    Scene scene_;
+    std::vector<std::weak_ptr<Surface>> scene_surfaces_;
+
+private:
+    bool present_scheduled_{false};
+    std::size_t output_{0};
+};
+
+// xdg_surface
+class ShellSurface final : public Object<proto::XdgSurface>, public AppWindow {
+public:
+    ShellSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s);
+    ~ShellSurface() override;
+
+    [[nodiscard]] Toplevel* toplevel() const noexcept override { return toplevel_; }
+    [[nodiscard]] Popup* popup() const noexcept override { return popup_; }
+    [[nodiscard]] std::shared_ptr<ShellSurface> self() { return std::static_pointer_cast<ShellSurface>(shared_from_this()); }
+    [[nodiscard]] std::shared_ptr<AppWindow> window_self() override { return self(); }
+    [[nodiscard]] bool window_alive() const override { return alive(); }
+    [[nodiscard]] bool is_main() const override { return toplevel_ != nullptr; }
+    [[nodiscard]] std::string_view app_name() const override;
+
+    [[nodiscard]] Rect geometry() const;       // window geometry, root-surface space
+    [[nodiscard]] Rect window_geometry() const override { return geometry(); }
+    [[nodiscard]] Decorations decorations() const noexcept;
+
+    // configure sequence
+    std::uint32_t send_configure();            // xdg_surface.configure (after the role's own)
+    [[nodiscard]] bool configured() const noexcept { return acked_any_; }
+    [[nodiscard]] bool initial_committed() const noexcept { return initial_commit_seen_; }
+    void unmap();
+
+    // role links
+    void attach_toplevel(Toplevel* t) { toplevel_ = t; }
+    void attach_popup(Popup* p) { popup_ = p; }
+
+    // SurfaceRole
+    void role_commit() override;
+    void role_surface_gone() override { unmap(); }
+
+    // WindowSink
+    void host_configure(Size size, WindowStates states) override;
+    void host_configure_and_wait(Size size, WindowStates states, std::chrono::milliseconds budget) override;
+    void host_close() override;
+    void host_close_app() override;
+    void host_focus(bool focused) override;
+
+protected:
     void request(std::uint16_t op, wire::Args& a) override;
     void on_destroy() override;
 
 private:
     void map();
-    void present_now();
-    void present_scene();
-    void build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& who) const;
+    void frame_scene(Scene& out, Rect extent) const override;
+    void scene_moved() override;
 
-    Compositor* comp_;
-    std::weak_ptr<Surface> surface_;
     Toplevel* toplevel_{nullptr};
     Popup* popup_{nullptr};
     std::optional<Rect> geometry_, pending_geometry_;
@@ -324,11 +377,6 @@ private:
     std::uint64_t commits_{0}, commits_at_ack_{0};   // buffer commits, and how many when the last ack came
     bool acked_any_{false};
     bool initial_commit_seen_{false};
-    std::unique_ptr<HostWindow> window_;
-    Scene scene_;
-    std::vector<std::weak_ptr<Surface>> scene_surfaces_;
-    bool present_scheduled_{false};
-    std::size_t output_{0};
 };
 
 class Decoration;
@@ -352,30 +400,20 @@ public:
     void on_mapped();
     [[nodiscard]] const WindowStates& states() const noexcept { return states_; }
     [[nodiscard]] Toplevel* parent() const noexcept { return parent_.lock().get(); }
-
-    // What somebody who knows better says of it (linuxity_x11_v1: the X
-    // window manager, of an Xwayland's window): its title and application
-    // ("": as they are), and the size below which what it shows can't be
-    // drawn. A client that is asked for less commits what it is asked for
-    // (an X server does), so it is asked for more, in the shape the host
-    // wanted, and the host shows that smaller.
-    void describe(std::string_view title, std::string_view app_id, Size needs);
-    // The X display it was last described as (0: never).
-    std::uint32_t x11_display{0};
-    std::uint64_t x11_owner{0};     // ...by this client (its serial number)
+    // A dialog of another program's window (xdg-foreign: the file chooser of a portal).
+    void set_transient_for(std::weak_ptr<Surface> of) { foreign_ = std::move(of); }
+    [[nodiscard]] Surface* foreign_parent() const noexcept { return foreign_.lock().get(); }
 
 protected:
     void request(std::uint16_t op, wire::Args& a) override;
     void on_destroy() override;
 
 private:
-    [[nodiscard]] Size asked(Size wanted) const noexcept;
     std::weak_ptr<ShellSurface> xdg_;
     std::weak_ptr<Toplevel> parent_;
+    std::weak_ptr<Surface> foreign_;
     std::string title_, app_id_;
     Size min_, max_;
-    Size needs_;                // describe()'s
-    Size wanted_;               // what the host wants it to be
     Size size_;                 // what we last asked for (0 = client picks)
     WindowStates states_;
     Decorations decorations_{Decorations::client};
@@ -386,9 +424,10 @@ private:
 class Popup final : public Object<proto::XdgPopup> {
 public:
     Popup(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<ShellSurface> xs,
-          std::shared_ptr<ShellSurface> parent, PositionerState pos);
+          std::shared_ptr<AppWindow> parent, PositionerState pos);
     [[nodiscard]] ShellSurface* xdg() const noexcept { return xdg_.lock().get(); }
-    [[nodiscard]] ShellSurface* parent() const noexcept { return parent_.lock().get(); }
+    [[nodiscard]] AppWindow* parent() const noexcept { return parent_.lock().get(); }
+    void set_parent(const std::shared_ptr<AppWindow>& p) { parent_ = p; }
     void configure();
     [[nodiscard]] Rect placement() const noexcept { return placement_; }
     // Where its window's view origin sits relative to the parent's view.
@@ -402,7 +441,8 @@ protected:
     void on_destroy() override;
 
 private:
-    std::weak_ptr<ShellSurface> xdg_, parent_;
+    std::weak_ptr<ShellSurface> xdg_;
+    std::weak_ptr<AppWindow> parent_;
     PositionerState pos_;
     Rect placement_;
     bool grab_{false};
@@ -431,6 +471,17 @@ class DataDevice;
 class DataSource;
 class CursorRole;
 
+// Who has the clipboard: a client's wl_data_source, or an X program.
+class SelectionSource {
+public:
+    virtual ~SelectionSource() = default;
+    std::vector<std::string> mimes;
+    virtual void send_to(std::string_view mime, wire::Fd fd) = 0;
+    virtual void cancelled() = 0;                      // it has it no longer
+    [[nodiscard]] virtual bool live() const = 0;
+    [[nodiscard]] virtual Client* from() const = 0;    // null: no Wayland client's
+};
+
 class Seat {
 public:
     explicit Seat(Compositor& c);
@@ -444,15 +495,15 @@ public:
     void add_data_device(const std::shared_ptr<DataDevice>& d);
 
     // pointer, from a window
-    void pointer_motion(ShellSurface& win, double vx, double vy, std::uint32_t t);
-    void pointer_leave(ShellSurface& win);
-    void pointer_button(ShellSurface& win, PointerButton b, bool pressed, std::uint32_t t);
-    void pointer_scroll(ShellSurface& win, const ScrollEvent& e, std::uint32_t t);
+    void pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t);
+    void pointer_leave(AppWindow& win);
+    void pointer_button(AppWindow& win, PointerButton b, bool pressed, std::uint32_t t);
+    void pointer_scroll(AppWindow& win, const ScrollEvent& e, std::uint32_t t);
     [[nodiscard]] std::uint32_t last_press_serial() const noexcept { return press_serial_; }
 
     // touch, from a window
     [[nodiscard]] bool takes_touch(Client& c);
-    void touch_down(ShellSurface& win, std::int32_t id, double vx, double vy, std::uint32_t t);
+    void touch_down(AppWindow& win, std::int32_t id, double vx, double vy, std::uint32_t t);
     void touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t);
     void touch_up(std::int32_t id, std::uint32_t t);
     void touch_frame();
@@ -466,15 +517,15 @@ public:
     // a spare one.
     void type(std::string_view utf8);
     void release_all();                         // the host lost focus: nothing is held
-    void focus_window(ShellSurface* win);         // the host focused this window (null: none)
+    void focus_window(AppWindow* win);         // the host focused this window (null: none)
     void refocus();                             // recompute after a popup grab change
     void keyboard_changed();                    // new layout / repeat settings
 
     // popup grabs
-    void push_popup(const std::shared_ptr<ShellSurface>& p);
-    void remove_popup(const ShellSurface* p);
+    void push_popup(const std::shared_ptr<AppWindow>& p);
+    void remove_popup(const AppWindow* p);
     void dismiss_popups();                      // all of them, topmost first
-    [[nodiscard]] bool in_popup_chain(const ShellSurface* w) const;
+    [[nodiscard]] bool in_popup_chain(const AppWindow* w) const;
 
     // cursor
     void set_cursor(Pointer& from, std::uint32_t serial, std::shared_ptr<Surface> s, Point hotspot);
@@ -493,8 +544,18 @@ public:
     [[nodiscard]] std::uint32_t last_enter_serial() const noexcept { return enter_serial_; }
 
     // selection (clipboard)
-    void set_selection(Client& from, std::shared_ptr<DataSource> src);
-    void source_gone(const DataSource* src);
+    void set_selection(std::shared_ptr<SelectionSource> src);
+    void source_gone(const SelectionSource* src);
+    // For those who are no Wayland client: hear of a new owner (null: the
+    // host's, or nobody), what types there are, and read one.
+    // The pointer went this far, over a surface of `to`. True: it holds the
+    // pointer locked, and is not to hear where it is.
+    std::function<bool(Client& to, double dx, double dy, std::uint32_t t)> on_relative_motion;
+    using SelectionListener = std::function<void(const SelectionSource* now)>;
+    void add_selection_listener(SelectionListener f) { selection_listeners_.push_back(std::move(f)); }
+    [[nodiscard]] std::vector<std::string> selection_mimes() const;
+    void read_selection(std::string_view mime, wire::Fd to);
+    [[nodiscard]] static const std::vector<std::string>& text_mimes();
     void host_clipboard_check();               // pull the host's clipboard if it changed
 
     // a surface is going away
@@ -509,6 +570,7 @@ private:
     void keyboard_enter(Surface* s);
     void send_modifiers(Client* only = nullptr);
     void offer_selection(Client& to);
+    void selection_changed();
     [[nodiscard]] wire::Fd keymap_fd(std::size_t& size);
     template <class F> void each_pointer(Client& c, F&& f);
     template <class F> void each_keyboard(Client& c, F&& f);
@@ -522,30 +584,31 @@ private:
     std::vector<std::weak_ptr<DataDevice>> data_devices_;
 
     // a finger that is down: its surface, and where that sits in its window
-    struct Finger { std::int32_t id; std::weak_ptr<Surface> on; std::weak_ptr<ShellSurface> win; };
+    struct Finger { std::int32_t id; std::weak_ptr<Surface> on; std::weak_ptr<AppWindow> win; };
     std::vector<Finger> fingers_;
     std::vector<Client*> touched_;   // whom the next touch frame goes to
 
     std::weak_ptr<Surface> ptr_focus_;
-    std::weak_ptr<ShellSurface> ptr_window_;
+    std::weak_ptr<AppWindow> ptr_window_;
     double ptr_x_{0}, ptr_y_{0};
     std::uint32_t buttons_down_{0};
     std::uint32_t enter_serial_{0}, press_serial_{0}, key_serial_{0};
     std::vector<FocusListener> focus_listeners_;
 
-    std::weak_ptr<ShellSurface> focused_window_;
+    std::weak_ptr<AppWindow> focused_window_;
     std::weak_ptr<Surface> kb_focus_;
     std::vector<std::uint32_t> keys_down_;
     std::uint32_t term_shift_{0};   // a Cmd key a terminal gets as Ctrl+Shift (seat.cpp)
     Modifiers mods_;
-    std::vector<std::weak_ptr<ShellSurface>> popups_;
+    std::vector<std::weak_ptr<AppWindow>> popups_;
 
     std::weak_ptr<Surface> cursor_surface_;
     Point cursor_hotspot_;
     // surfaces given the wl_pointer.cursor role, by surface uid
     std::vector<std::pair<std::uint64_t, std::unique_ptr<CursorRole>>> cursor_roles_;
 
-    std::weak_ptr<DataSource> selection_;
+    std::weak_ptr<SelectionSource> selection_;
+    std::vector<SelectionListener> selection_listeners_;
     bool selection_from_host_{false};
     std::uint64_t host_clip_gen_{0};
     std::string keymap_text_;
@@ -574,6 +637,8 @@ public:
     [[nodiscard]] const CompositorOptions& options() const noexcept { return opts_; }
     [[nodiscard]] std::uint64_t next_uid() noexcept { return ++uid_; }
 
+    // run once with the next refresh, after its frame callbacks
+    void after_frame(std::function<void()> f) { after_.push_back(std::move(f)); start_ticker(); }
     // frame callbacks fire on the next refresh
     void queue_frame(std::shared_ptr<Callback> cb, Surface& of);
     // ... or now: a client blocked on its frame callback may draw at once
@@ -585,10 +650,10 @@ public:
     [[nodiscard]] std::int32_t max_scale() const noexcept;
 
     // window bookkeeping (Dock icon, quit when idle)
-    void window_mapped(ShellSurface& w);
-    void window_unmapped(ShellSurface& w);
+    void window_mapped(AppWindow& w);
+    void window_unmapped(AppWindow& w);
     [[nodiscard]] std::size_t window_count() const noexcept { return windows_.size(); }
-    [[nodiscard]] std::vector<std::shared_ptr<ShellSurface>> windows() const;
+    [[nodiscard]] std::vector<std::shared_ptr<AppWindow>> windows() const;
 
     // HostSink
     void host_key(std::uint32_t code, bool pressed, std::uint32_t t) override;
@@ -612,9 +677,10 @@ public:
     // which output a bound wl_output resource describes
     [[nodiscard]] std::optional<std::size_t> output_index_of(const Resource& r) const;
     // the mapped window whose tree `s` belongs to
-    [[nodiscard]] ShellSurface* window_of(Surface* s) const;
+    [[nodiscard]] AppWindow* window_of(Surface* s) const;
     // Somewhere for an extension to keep compositor-wide state (extras.cpp)
     std::shared_ptr<void> extras;
+    std::shared_ptr<X11Server> x11;           // xwm.cpp
 
 private:
     void add_globals();
@@ -632,12 +698,13 @@ private:
     std::vector<BoundOutput> bound_outputs_;
     struct Frame { std::weak_ptr<Callback> cb; std::weak_ptr<Surface> of; };
     void start_ticker();
+    std::vector<std::function<void()>> after_;
     std::vector<Frame> frames_, hidden_frames_;   // the latter's windows are out of sight
     std::unique_ptr<EventLoop::Source> ticker_;
     static constexpr int kIdleTicks = 6;
     int idle_ticks_{0};
     bool paced_{false};                           // the host was asked for its next frame
-    std::vector<std::weak_ptr<ShellSurface>> windows_;
+    std::vector<std::weak_ptr<AppWindow>> windows_;
 
     friend class OutputResource;
 };

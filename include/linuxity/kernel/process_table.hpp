@@ -65,6 +65,7 @@ struct Creds {
                   cap_bnd{kAllCaps}, cap_amb{0};
     bool keepcaps{false};
     bool no_new_privs{false};
+    bool dumpable{true};        // as prctl told it: to the host it always is
     std::uint32_t securebits{0};   // PR_SET_SECUREBITS, keep-caps aside
     // Landlock layers linuxity enforces itself (hosts with no Landlock);
     // shared with a fork, replaced by a new restriction
@@ -331,7 +332,7 @@ public:
         w.pod(c.uids); w.pod(c.gids);
         w.pod(c.cap_eff); w.pod(c.cap_prm); w.pod(c.cap_inh); w.pod(c.cap_bnd); w.pod(c.cap_amb);
         w.pod(c.keepcaps); w.pod(c.no_new_privs); w.pod(c.nice); w.pod(c.hard_over); w.pod(c.host_cur); w.pod(c.host_max); w.pod(c.seccomp_strict); w.pod(c.securebits);
-        w.pod(c.nproc_cur); w.pod(c.nproc_max); w.pod(c.soft_over); w.pod(c.sched);
+        w.pod(c.nproc_cur); w.pod(c.nproc_max); w.pod(c.soft_over); w.pod(c.sched); w.pod(c.dumpable);
         // The namespaces (a fresh-process child must land in the same ones,
         // its pid-for-children made current) and the pid-namespace chain
         // above them with each one's numbering so far.
@@ -373,6 +374,7 @@ public:
         c.nproc_max = r.pod<std::uint64_t>();
         c.soft_over = r.pod<decltype(c.soft_over)>();
         c.sched = r.pod<Sched>();
+        c.dumpable = r.pod<bool>();
         inherited_creds_ = std::move(c);
         inherited_ns_ = r.pod<NsSet>();
         const auto n = r.pod<std::uint32_t>();

@@ -7,6 +7,7 @@
 // The modifier masks below are the standard real-modifier bits every such
 // keymap gets (Shift Lock Control Mod1..Mod5).
 #include "compositor.hpp"
+#include "fd_io.hpp"
 #include "us_keys.hpp"
 
 #include <algorithm>
@@ -34,66 +35,6 @@ constexpr std::string_view kTextMimes[] = {"text/plain;charset=utf-8", "text/pla
 [[nodiscard]] bool is_text_mime(std::string_view m) {
     return std::find(std::begin(kTextMimes), std::end(kTextMimes), m) != std::end(kTextMimes);
 }
-
-// Write a string into an fd without blocking the compositor, then close it.
-class FdWriter : public std::enable_shared_from_this<FdWriter> {
-public:
-    static void start(EventLoop& loop, wire::Fd fd, std::string data) {
-        auto w = std::make_shared<FdWriter>();
-        w->fd_ = std::move(fd);
-        w->data_ = std::move(data);
-        (void)::fcntl(w->fd_.get(), F_SETFL, ::fcntl(w->fd_.get(), F_GETFL) | O_NONBLOCK);
-        w->src_ = loop.on_writable(w->fd_.get(), [w] { w->pump(); });
-    }
-private:
-    void pump() {
-        while (at_ < data_.size()) {
-            const ssize_t n = ::write(fd_.get(), data_.data() + at_, data_.size() - at_);
-            if (n > 0) { at_ += static_cast<std::size_t>(n); continue; }
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-            break;
-        }
-        auto keep = shared_from_this();
-        src_.reset();   // drops the loop's reference: we end here
-    }
-    wire::Fd fd_;
-    std::string data_;
-    std::size_t at_{0};
-    std::unique_ptr<EventLoop::Source> src_;
-};
-
-// Read an fd to EOF without blocking, then hand the bytes over.
-class FdReader : public std::enable_shared_from_this<FdReader> {
-public:
-    static void start(EventLoop& loop, wire::Fd fd, std::function<void(std::string)> done) {
-        auto r = std::make_shared<FdReader>();
-        r->fd_ = std::move(fd);
-        r->done_ = std::move(done);
-        (void)::fcntl(r->fd_.get(), F_SETFL, ::fcntl(r->fd_.get(), F_GETFL) | O_NONBLOCK);
-        r->src_ = loop.on_readable(r->fd_.get(), [r] { r->pump(); });
-    }
-private:
-    void pump() {
-        char buf[16384];
-        for (;;) {
-            const ssize_t n = ::read(fd_.get(), buf, sizeof buf);
-            if (n > 0) {
-                data_.append(buf, static_cast<std::size_t>(n));
-                if (data_.size() > (16u << 20)) break;   // not a clipboard any more
-                continue;
-            }
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-            break;
-        }
-        auto keep = shared_from_this();
-        src_.reset();
-        if (done_) done_(std::move(data_));
-    }
-    wire::Fd fd_;
-    std::string data_;
-    std::function<void(std::string)> done_;
-    std::unique_ptr<EventLoop::Source> src_;
-};
 
 }  // namespace
 
@@ -148,11 +89,13 @@ private:
     Seat* seat_;
 };
 
-class DataSource final : public Object<WlDataSource> {
+class DataSource final : public Object<WlDataSource>, public SelectionSource {
 public:
     DataSource(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
-    std::vector<std::string> mimes;
-    void send_to(std::string_view mime, wire::Fd fd) { send(WlDataSource::Ev::send, mime, wire::FdArg{fd.get()}); }
+    void send_to(std::string_view mime, wire::Fd fd) override { send(WlDataSource::Ev::send, mime, wire::FdArg{fd.get()}); }
+    void cancelled() override { send(WlDataSource::Ev::cancelled); }
+    [[nodiscard]] bool live() const override { return alive(); }
+    [[nodiscard]] Client* from() const override { return &client(); }
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op == WlDataSource::Req::offer) mimes.emplace_back(a.str(0));
@@ -164,7 +107,7 @@ private:
 
 class DataOffer final : public Object<WlDataOffer> {
 public:
-    DataOffer(Client& c, std::uint32_t v, ObjectId id, std::weak_ptr<DataSource> src,
+    DataOffer(Client& c, std::uint32_t v, ObjectId id, std::weak_ptr<SelectionSource> src,
               std::shared_ptr<const std::string> host_text)
         : Object(c, v, id), source_(std::move(src)), host_text_(std::move(host_text)) {}
 protected:
@@ -172,20 +115,20 @@ protected:
         if (op != WlDataOffer::Req::receive) return;
         auto fd = a.take_fd(1);
         if (host_text_) {
-            FdWriter::start(client().server().loop(), std::move(fd), *host_text_);
-        } else if (auto s = source_.lock(); s && s->alive()) {
+            write_all(client().server().loop(), std::move(fd), *host_text_);
+        } else if (auto s = source_.lock(); s && s->live()) {
             s->send_to(a.str(0), std::move(fd));
         }
     }
 private:
-    std::weak_ptr<DataSource> source_;
+    std::weak_ptr<SelectionSource> source_;
     std::shared_ptr<const std::string> host_text_;
 };
 
 class DataDevice final : public Object<WlDataDevice> {
 public:
     DataDevice(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
-    void offer(const std::shared_ptr<DataSource>& src, const std::shared_ptr<const std::string>& host_text,
+    void offer(const std::shared_ptr<SelectionSource>& src, const std::shared_ptr<const std::string>& host_text,
                const std::vector<std::string>& mimes) {
         if (!src && !host_text) { send(WlDataDevice::Ev::selection, wire::Null{}); return; }
         auto o = client().create_server_side<DataOffer>(version(), src, host_text);
@@ -198,7 +141,7 @@ protected:
         switch (op) {
             case WlDataDevice::Req::set_selection: {
                 auto src = a.obj(0) ? client().get<DataSource>(a.obj(0)) : nullptr;
-                seat_->set_selection(client(), src);
+                seat_->set_selection(src);
                 break;
             }
             case WlDataDevice::Req::start_drag: {
@@ -384,7 +327,7 @@ void Seat::send_pointer_leave() {
     pointer_frame(s->client());
 }
 
-void Seat::pointer_motion(ShellSurface& win, double vx, double vy, std::uint32_t t) {
+void Seat::pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t) {
     auto focus = ptr_focus_.lock();
     double lx = 0, ly = 0;
     if (buttons_down_ && focus && ptr_window_.lock().get() == &win) {
@@ -394,11 +337,12 @@ void Seat::pointer_motion(ShellSurface& win, double vx, double vy, std::uint32_t
         lx = vx - o->x;
         ly = vy - o->y;
     } else {
-        ptr_window_ = win.self();
+        ptr_window_ = win.window_self();
         Surface* hit = win.pick(vx, vy, lx, ly);
         if (hit != focus.get()) {
             if (focus) send_pointer_leave();
             if (!hit) { comp_->host().reset_cursor(); return; }
+            win.pointer_comes();
             send_pointer_enter(*hit, lx, ly);
             ptr_x_ = lx;
             ptr_y_ = ly;
@@ -407,23 +351,25 @@ void Seat::pointer_motion(ShellSurface& win, double vx, double vy, std::uint32_t
         }
         if (!hit || (lx == ptr_x_ && ly == ptr_y_)) return;   // (hosts look again before a click)
     }
+    const double dx = lx - ptr_x_, dy = ly - ptr_y_;
     ptr_x_ = lx;
     ptr_y_ = ly;
     auto s = ptr_focus_.lock();
+    if (on_relative_motion && on_relative_motion(s->client(), dx, dy, t)) return pointer_frame(s->client());
     each_pointer(s->client(), [&](Pointer& p) {
         p.send(WlPointer::Ev::motion, t, wire::Fixed::from(lx), wire::Fixed::from(ly));
     });
     pointer_frame(s->client());
 }
 
-void Seat::pointer_leave(ShellSurface& win) {
+void Seat::pointer_leave(AppWindow& win) {
     if (buttons_down_) return;
     if (ptr_window_.lock().get() != &win) return;
     send_pointer_leave();
     ptr_window_.reset();
 }
 
-void Seat::pointer_button(ShellSurface& win, PointerButton b, bool pressed, std::uint32_t t) {
+void Seat::pointer_button(AppWindow& win, PointerButton b, bool pressed, std::uint32_t t) {
     if (pressed && !popups_.empty() && !in_popup_chain(&win)) dismiss_popups();
     if (pressed) ++buttons_down_;
     else if (buttons_down_) --buttons_down_;
@@ -438,7 +384,7 @@ void Seat::pointer_button(ShellSurface& win, PointerButton b, bool pressed, std:
     pointer_frame(s->client());
 }
 
-void Seat::pointer_scroll(ShellSurface&, const ScrollEvent& e, std::uint32_t t) {
+void Seat::pointer_scroll(AppWindow&, const ScrollEvent& e, std::uint32_t t) {
     auto s = ptr_focus_.lock();
     if (!s || !s->alive()) return;
     each_pointer(s->client(), [&](Pointer& p) {
@@ -472,13 +418,14 @@ bool Seat::takes_touch(Client& c) {
     return any;
 }
 
-void Seat::touch_down(ShellSurface& win, std::int32_t id, double vx, double vy, std::uint32_t t) {
+void Seat::touch_down(AppWindow& win, std::int32_t id, double vx, double vy, std::uint32_t t) {
     if (!popups_.empty() && !in_popup_chain(&win)) dismiss_popups();
     double lx = 0, ly = 0;
     Surface* hit = win.pick(vx, vy, lx, ly);
     if (!hit) return;
+    win.pointer_comes();
     std::erase_if(fingers_, [id](const Finger& f) { return f.id == id; });
-    fingers_.push_back({id, hit->self(), win.self()});
+    fingers_.push_back({id, hit->self(), win.window_self()});
     const std::uint32_t serial = comp_->server().next_serial();
     press_serial_ = serial;
     each_touch(hit->client(), [&](Touch& c) {
@@ -492,7 +439,7 @@ void Seat::touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t) 
     if (f == fingers_.end()) return;
     auto s = f->on.lock();
     auto w = f->win.lock();
-    if (!s || !s->alive() || !w || !w->alive()) return;
+    if (!s || !s->alive() || !w || !w->window_alive()) return;
     const auto o = w->origin_of(s.get());
     if (!o) return;
     each_touch(s->client(), [&](Touch& c) {
@@ -608,8 +555,8 @@ void Seat::keyboard_enter(Surface* s) {
     for (auto& f : focus_listeners_) f(before, s);
 }
 
-void Seat::focus_window(ShellSurface* win) {
-    if (win) focused_window_ = win->self();
+void Seat::focus_window(AppWindow* win) {
+    if (win) focused_window_ = win->window_self();
     else focused_window_.reset();
     refocus();
 }
@@ -618,7 +565,7 @@ void Seat::refocus() {
     std::erase_if(popups_, [](const auto& w) { auto p = w.lock(); return !p || !p->mapped(); });
     Surface* target = nullptr;
     if (!popups_.empty()) target = popups_.back().lock()->surface();
-    else if (auto w = focused_window_.lock(); w && w->alive()) target = w->surface();
+    else if (auto w = focused_window_.lock(); w && w->window_alive()) target = w->surface();
     keyboard_enter(target);
 }
 
@@ -658,7 +605,7 @@ void Seat::key(std::uint32_t code, bool pressed, std::uint32_t t) {
     const bool term_key = (code == KEY_C || code == KEY_V || code == KEY_T || code == KEY_N);
     if (pressed && command && term_key) {
         auto w = focused_window_.lock();
-        if (w && w->toplevel() && is_terminal(w->toplevel()->app_id())) {
+        if (w && is_terminal(w->app_name())) {
             term_shift_ = code;
             send_modifiers();
         }
@@ -749,12 +696,12 @@ void Seat::release_all() {
 
 // -- popups -------------------------------------------------------------------------
 
-void Seat::push_popup(const std::shared_ptr<ShellSurface>& p) {
+void Seat::push_popup(const std::shared_ptr<AppWindow>& p) {
     popups_.push_back(p);
     refocus();
 }
 
-void Seat::remove_popup(const ShellSurface* p) {
+void Seat::remove_popup(const AppWindow* p) {
     const auto before = popups_.size();
     std::erase_if(popups_, [p](const auto& w) { auto s = w.lock(); return !s || s.get() == p; });
     if (popups_.size() != before) refocus();
@@ -768,35 +715,58 @@ void Seat::dismiss_popups() {
     refocus();
 }
 
-bool Seat::in_popup_chain(const ShellSurface* w) const {
+bool Seat::in_popup_chain(const AppWindow* w) const {
     return std::any_of(popups_.begin(), popups_.end(), [w](const auto& p) { return p.lock().get() == w; });
 }
 
 // -- selection --------------------------------------------------------------------------
 
+const std::vector<std::string>& Seat::text_mimes() {
+    static const std::vector<std::string> all{std::begin(kTextMimes), std::end(kTextMimes)};
+    return all;
+}
+
 void Seat::offer_selection(Client& to) {
     std::erase_if(data_devices_, [](const auto& w) { auto d = w.lock(); return !d || !d->alive(); });
     auto src = selection_.lock();
+    if (src && !src->live()) src = nullptr;
     std::shared_ptr<const std::string> host_text;
     std::vector<std::string> mimes;
-    if (src && src->alive()) {
+    if (src) {
         mimes = src->mimes;
     } else if (selection_from_host_) {
         if (HostClipboard* hc = comp_->host().clipboard())
             if (auto t = hc->text()) {
                 host_text = std::make_shared<const std::string>(std::move(*t));
-                mimes.assign(std::begin(kTextMimes), std::end(kTextMimes));
+                mimes = text_mimes();
             }
     }
     for (auto& w : data_devices_) {
         auto d = w.lock();
         if (&d->client() != &to) continue;
-        d->offer(src && src->alive() ? src : nullptr, host_text, mimes);
+        d->offer(src, host_text, mimes);
     }
 }
 
-void Seat::set_selection(Client& from, std::shared_ptr<DataSource> src) {
-    if (auto old = selection_.lock(); old && old != src && old->alive()) old->send(WlDataSource::Ev::cancelled);
+std::vector<std::string> Seat::selection_mimes() const {
+    if (auto src = selection_.lock(); src && src->live()) return src->mimes;
+    return selection_from_host_ && comp_->host().clipboard() ? text_mimes() : std::vector<std::string>{};
+}
+
+void Seat::read_selection(std::string_view mime, wire::Fd to) {
+    if (auto src = selection_.lock(); src && src->live()) return src->send_to(mime, std::move(to));
+    HostClipboard* const hc = selection_from_host_ ? comp_->host().clipboard() : nullptr;
+    if (auto t = hc ? hc->text() : std::nullopt) write_all(comp_->server().loop(), std::move(to), std::move(*t));
+}
+
+void Seat::selection_changed() {
+    const auto src = selection_.lock();
+    for (auto& f : selection_listeners_) f(src.get());
+    if (auto f = kb_focus_.lock(); f && f->alive()) offer_selection(f->client());
+}
+
+void Seat::set_selection(std::shared_ptr<SelectionSource> src) {
+    if (auto old = selection_.lock(); old && old != src && old->live()) old->cancelled();
     selection_ = src;
     selection_from_host_ = false;
     // Copy it out to the host clipboard, so the Mac (or Android, or Windows)
@@ -810,7 +780,7 @@ void Seat::set_selection(Client& from, std::shared_ptr<DataSource> src) {
                 (void)::fcntl(p[0], F_SETFD, FD_CLOEXEC);
                 (void)::fcntl(p[1], F_SETFD, FD_CLOEXEC);
                 src->send_to(*it, wire::Fd{p[1]});
-                FdReader::start(comp_->server().loop(), wire::Fd{p[0]}, [this, hc](std::string text) {
+                read_all(comp_->server().loop(), wire::Fd{p[0]}, [this, hc](std::string text) {
                     if (text.empty()) return;
                     hc->set_text(std::move(text));
                     host_clip_gen_ = hc->generation();
@@ -818,14 +788,13 @@ void Seat::set_selection(Client& from, std::shared_ptr<DataSource> src) {
             }
         }
     }
-    if (auto f = kb_focus_.lock(); f && f->alive() && &f->client() != &from) offer_selection(f->client());
-    if (auto f = kb_focus_.lock(); f && f->alive() && &f->client() == &from) offer_selection(from);
+    selection_changed();
 }
 
-void Seat::source_gone(const DataSource* src) {
+void Seat::source_gone(const SelectionSource* src) {
     if (selection_.lock().get() != src) return;
     selection_.reset();
-    if (auto f = kb_focus_.lock(); f && f->alive()) offer_selection(f->client());
+    selection_changed();
 }
 
 void Seat::host_clipboard_check() {
@@ -835,10 +804,10 @@ void Seat::host_clipboard_check() {
     if (g == host_clip_gen_) return;
     host_clip_gen_ = g;
     // someone outside copied: that is the selection now
-    if (auto old = selection_.lock(); old && old->alive()) old->send(WlDataSource::Ev::cancelled);
+    if (auto old = selection_.lock(); old && old->live()) old->cancelled();
     selection_.reset();
     selection_from_host_ = true;
-    if (auto f = kb_focus_.lock(); f && f->alive()) offer_selection(f->client());
+    selection_changed();
 }
 
 // -- teardown ----------------------------------------------------------------------------

@@ -147,6 +147,7 @@ inline void on_exec(ProcInfo& p, std::uint32_t set_uid, std::uint32_t set_gid) {
         p.cap_eff = p.cap_amb;
     }
     p.keepcaps = false;
+    p.dumpable = true;
 }
 
 // capset(2): the new sets must be within what the caller may grant itself.

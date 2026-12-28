@@ -365,6 +365,7 @@ public:
     virtual void set_cursor_shape(CursorShape s) { (void)s; reset_cursor(); }
     virtual void reset_cursor() {}                 // the platform's default arrow
     virtual void bell() {}                         // the system alert sound
+    virtual void notice(std::string_view text) { (void)text; }     // tell the user, for a moment
     [[nodiscard]] virtual HostClipboard* clipboard() { return nullptr; }
     // Windows exist (show us in the Dock / task switcher) or not.
     virtual void set_has_windows(bool any) { (void)any; }

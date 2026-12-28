@@ -10,6 +10,22 @@
 namespace lx::display::proto {
 
 
+// wp_alpha_modifier_v1 v1 (alpha-modifier-v1.xml)
+struct WpAlphaModifierV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, get_surface }; };
+    enum class Error : std::uint32_t { already_constructed = 0 };
+};
+
+// wp_alpha_modifier_surface_v1 v1 (alpha-modifier-v1.xml)
+struct WpAlphaModifierSurfaceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, set_multiplier }; };
+    enum class Error : std::uint32_t { no_surface = 0 };
+};
+
 // wp_content_type_manager_v1 v1 (content-type-v1.xml)
 struct WpContentTypeManagerV1 {
     static const wire::Interface iface;
@@ -42,6 +58,54 @@ struct WpCursorShapeDeviceV1 {
     enum class Error : std::uint32_t { invalid_shape = 1 };
 };
 
+// ext_data_control_manager_v1 v1 (ext-data-control-v1.xml)
+struct ExtDataControlManagerV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { create_data_source, get_data_device, destroy }; };
+};
+
+// ext_data_control_device_v1 v1 (ext-data-control-v1.xml)
+struct ExtDataControlDeviceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { set_selection, destroy, set_primary_selection }; };
+    struct Ev { enum : std::uint16_t { data_offer, selection, finished, primary_selection }; };
+    enum class Error : std::uint32_t { used_source = 1 };
+};
+
+// ext_data_control_source_v1 v1 (ext-data-control-v1.xml)
+struct ExtDataControlSourceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { offer, destroy }; };
+    struct Ev { enum : std::uint16_t { send, cancelled }; };
+    enum class Error : std::uint32_t { invalid_offer = 1 };
+};
+
+// ext_data_control_offer_v1 v1 (ext-data-control-v1.xml)
+struct ExtDataControlOfferV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { receive, destroy }; };
+    struct Ev { enum : std::uint16_t { offer }; };
+};
+
+// ext_idle_notifier_v1 v2 (ext-idle-notify-v1.xml)
+struct ExtIdleNotifierV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 2;
+    struct Req { enum : std::uint16_t { destroy, get_idle_notification, get_input_idle_notification }; };
+};
+
+// ext_idle_notification_v1 v2 (ext-idle-notify-v1.xml)
+struct ExtIdleNotificationV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 2;
+    struct Req { enum : std::uint16_t { destroy }; };
+    struct Ev { enum : std::uint16_t { idled, resumed }; };
+};
+
 // wp_fractional_scale_manager_v1 v1 (fractional-scale-v1.xml)
 struct WpFractionalScaleManagerV1 {
     static const wire::Interface iface;
@@ -72,11 +136,27 @@ struct ZwpIdleInhibitorV1 {
     struct Req { enum : std::uint16_t { destroy }; };
 };
 
-// linuxity_x11_v1 v1 (linuxity-x11.xml)
-struct LinuxityX11V1 {
+// zwp_keyboard_shortcuts_inhibit_manager_v1 v1 (keyboard-shortcuts-inhibit-unstable-v1.xml)
+struct ZwpKeyboardShortcutsInhibitManagerV1 {
     static const wire::Interface iface;
     static constexpr std::uint32_t version = 1;
-    struct Req { enum : std::uint16_t { destroy, describe }; };
+    struct Req { enum : std::uint16_t { destroy, inhibit_shortcuts }; };
+    enum class Error : std::uint32_t { already_inhibited = 0 };
+};
+
+// zwp_keyboard_shortcuts_inhibitor_v1 v1 (keyboard-shortcuts-inhibit-unstable-v1.xml)
+struct ZwpKeyboardShortcutsInhibitorV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy }; };
+    struct Ev { enum : std::uint16_t { active, inactive }; };
+};
+
+// linuxity_x11_v1 v2 (linuxity-x11.xml)
+struct LinuxityX11V1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 2;
+    struct Req { enum : std::uint16_t { destroy, describe, run, notice }; };
 };
 
 // zwp_pointer_constraints_v1 v1 (pointer-constraints-unstable-v1.xml)
@@ -111,18 +191,18 @@ struct ZwpPointerGesturesV1 {
     struct Req { enum : std::uint16_t { get_swipe_gesture, get_pinch_gesture, release, get_hold_gesture }; };
 };
 
-// zwp_pointer_gesture_swipe_v1 v2 (pointer-gestures-unstable-v1.xml)
+// zwp_pointer_gesture_swipe_v1 v3 (pointer-gestures-unstable-v1.xml)
 struct ZwpPointerGestureSwipeV1 {
     static const wire::Interface iface;
-    static constexpr std::uint32_t version = 2;
+    static constexpr std::uint32_t version = 3;
     struct Req { enum : std::uint16_t { destroy }; };
     struct Ev { enum : std::uint16_t { begin, update, end }; };
 };
 
-// zwp_pointer_gesture_pinch_v1 v2 (pointer-gestures-unstable-v1.xml)
+// zwp_pointer_gesture_pinch_v1 v3 (pointer-gestures-unstable-v1.xml)
 struct ZwpPointerGesturePinchV1 {
     static const wire::Interface iface;
-    static constexpr std::uint32_t version = 2;
+    static constexpr std::uint32_t version = 3;
     struct Req { enum : std::uint16_t { destroy }; };
     struct Ev { enum : std::uint16_t { begin, update, end }; };
 };
@@ -133,6 +213,23 @@ struct ZwpPointerGestureHoldV1 {
     static constexpr std::uint32_t version = 3;
     struct Req { enum : std::uint16_t { destroy }; };
     struct Ev { enum : std::uint16_t { begin, end }; };
+};
+
+// wp_presentation v3 (presentation-time.xml)
+struct WpPresentation {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 3;
+    struct Req { enum : std::uint16_t { destroy, feedback }; };
+    struct Ev { enum : std::uint16_t { clock_id }; };
+    enum class Error : std::uint32_t { invalid_timestamp = 0, invalid_flag = 1 };
+};
+
+// wp_presentation_feedback v3 (presentation-time.xml)
+struct WpPresentationFeedback {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 3;
+    struct Ev { enum : std::uint16_t { sync_output, presented, discarded }; };
+    struct Kind { enum : std::uint32_t { vsync = 0x1, hw_clock = 0x2, hw_completion = 0x4, zero_copy = 0x8, fixed_rate = 0x10, variable_rate = 0x20 }; };
 };
 
 // zwp_primary_selection_device_manager_v1 v1 (primary-selection-unstable-v1.xml)
@@ -504,6 +601,59 @@ struct WlSubsurface {
     enum class Error : std::uint32_t { bad_surface = 0 };
 };
 
+// zwlr_data_control_manager_v1 v2 (wlr-data-control-unstable-v1.xml)
+struct ZwlrDataControlManagerV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 2;
+    struct Req { enum : std::uint16_t { create_data_source, get_data_device, destroy }; };
+};
+
+// zwlr_data_control_device_v1 v2 (wlr-data-control-unstable-v1.xml)
+struct ZwlrDataControlDeviceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 2;
+    struct Req { enum : std::uint16_t { set_selection, destroy, set_primary_selection }; };
+    struct Ev { enum : std::uint16_t { data_offer, selection, finished, primary_selection }; };
+    enum class Error : std::uint32_t { used_source = 1 };
+};
+
+// zwlr_data_control_source_v1 v1 (wlr-data-control-unstable-v1.xml)
+struct ZwlrDataControlSourceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { offer, destroy }; };
+    struct Ev { enum : std::uint16_t { send, cancelled }; };
+    enum class Error : std::uint32_t { invalid_offer = 1 };
+};
+
+// zwlr_data_control_offer_v1 v1 (wlr-data-control-unstable-v1.xml)
+struct ZwlrDataControlOfferV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { receive, destroy }; };
+    struct Ev { enum : std::uint16_t { offer }; };
+};
+
+// zwlr_layer_shell_v1 v5 (wlr-layer-shell-unstable-v1.xml)
+struct ZwlrLayerShellV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 5;
+    struct Req { enum : std::uint16_t { get_layer_surface, destroy }; };
+    enum class Error : std::uint32_t { role = 0, invalid_layer = 1, already_constructed = 2 };
+    enum class Layer : std::uint32_t { background = 0, bottom = 1, top = 2, overlay = 3 };
+};
+
+// zwlr_layer_surface_v1 v5 (wlr-layer-shell-unstable-v1.xml)
+struct ZwlrLayerSurfaceV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 5;
+    struct Req { enum : std::uint16_t { set_size, set_anchor, set_exclusive_zone, set_margin, set_keyboard_interactivity, get_popup, ack_configure, destroy, set_layer, set_exclusive_edge }; };
+    struct Ev { enum : std::uint16_t { configure, closed }; };
+    enum class KeyboardInteractivity : std::uint32_t { none = 0, exclusive = 1, on_demand = 2 };
+    enum class Error : std::uint32_t { invalid_surface_state = 0, invalid_size = 1, invalid_anchor = 2, invalid_keyboard_interactivity = 3, invalid_exclusive_edge = 4 };
+    struct Anchor { enum : std::uint32_t { top = 1, bottom = 2, left = 4, right = 8 }; };
+};
+
 // xdg_activation_v1 v1 (xdg-activation-v1.xml)
 struct XdgActivationV1 {
     static const wire::Interface iface;
@@ -535,6 +685,53 @@ struct ZxdgToplevelDecorationV1 {
     struct Ev { enum : std::uint16_t { configure }; };
     enum class Error : std::uint32_t { unconfigured_buffer = 0, already_constructed = 1, orphaned = 2, invalid_mode = 3 };
     enum class Mode : std::uint32_t { client_side = 1, server_side = 2 };
+};
+
+// xdg_wm_dialog_v1 v1 (xdg-dialog-v1.xml)
+struct XdgWmDialogV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, get_xdg_dialog }; };
+    enum class Error : std::uint32_t { already_used = 0 };
+};
+
+// xdg_dialog_v1 v1 (xdg-dialog-v1.xml)
+struct XdgDialogV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, set_modal, unset_modal }; };
+};
+
+// zxdg_exporter_v2 v1 (xdg-foreign-unstable-v2.xml)
+struct ZxdgExporterV2 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, export_toplevel }; };
+    enum class Error : std::uint32_t { invalid_surface = 0 };
+};
+
+// zxdg_importer_v2 v1 (xdg-foreign-unstable-v2.xml)
+struct ZxdgImporterV2 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, import_toplevel }; };
+};
+
+// zxdg_exported_v2 v1 (xdg-foreign-unstable-v2.xml)
+struct ZxdgExportedV2 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy }; };
+    struct Ev { enum : std::uint16_t { handle }; };
+};
+
+// zxdg_imported_v2 v1 (xdg-foreign-unstable-v2.xml)
+struct ZxdgImportedV2 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, set_parent_of }; };
+    struct Ev { enum : std::uint16_t { destroyed }; };
+    enum class Error : std::uint32_t { invalid_surface = 0 };
 };
 
 // zxdg_output_manager_v1 v3 (xdg-output-unstable-v1.xml)
@@ -607,6 +804,22 @@ struct XdgSystemBellV1 {
     static const wire::Interface iface;
     static constexpr std::uint32_t version = 1;
     struct Req { enum : std::uint16_t { destroy, ring }; };
+};
+
+// xdg_toplevel_icon_manager_v1 v1 (xdg-toplevel-icon-v1.xml)
+struct XdgToplevelIconManagerV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, create_icon, set_icon }; };
+    struct Ev { enum : std::uint16_t { icon_size, done }; };
+};
+
+// xdg_toplevel_icon_v1 v1 (xdg-toplevel-icon-v1.xml)
+struct XdgToplevelIconV1 {
+    static const wire::Interface iface;
+    static constexpr std::uint32_t version = 1;
+    struct Req { enum : std::uint16_t { destroy, set_name, add_buffer }; };
+    enum class Error : std::uint32_t { invalid_buffer = 1, immutable = 2, no_buffer = 3 };
 };
 
 // xwayland_shell_v1 v1 (xwayland-shell-v1.xml)

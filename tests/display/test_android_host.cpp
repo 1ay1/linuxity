@@ -48,6 +48,7 @@ struct App final : AndroidApp {
     void cursor_shape(int) override {}
     void haptic(int) override { ++felt; }
     void bell() override {}
+    void notice(const std::string&) override {}
     std::optional<std::string> clipboard() override { return std::nullopt; }
     void set_clipboard(const std::string&) override {}
 };

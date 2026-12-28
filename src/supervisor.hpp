@@ -119,6 +119,7 @@ public:
         if (o_.cfg.bridge) start_bridge();
         add_x11();
         add_bus(false);
+        add_system_bus(false);
 
         (void)env::write_file_atomic(o_.pid_path, std::to_string(::getpid()) + "\n");
         for (auto& sc : o_.cfg.services) {
@@ -400,13 +401,40 @@ private:
             set("PATH", helpers_path_ + (p.empty() ? "" : ":" + p));
         }
         set("LINUXITY_ENV", o_.env_name);
-        // An X11 display of its own for each session, in turn (linuxity-x11
-        // listens on a few): a program launched has its own window on the
-        // host, not a corner of a screen it shares with the others.
-        if (x11_) set("DISPLAY", ":" + std::to_string(next_display_++ % 8));
-        if (!bus_.empty() && env_get(e, "DBUS_SESSION_BUS_ADDRESS").empty()) set("DBUS_SESSION_BUS_ADDRESS", bus_);
+        if (x11_) {
+            set("DISPLAY", ":0");       // linuxity-x11's
+            // Java waits for a frame around its windows, which there is none
+            // of here, and draws nothing till it has one
+            set("_JAVA_AWT_WM_NONREPARENTING", "1");
+        }
+        // /run/user/<uid> is this user's: the base's is of whom the instance
+        // came up for, and a user made since had root's, which it may not
+        // write to (no bus, no sockets of any program's).
+        if (const std::string base = env_get(e, "XDG_RUNTIME_DIR"), rt = runtime_dir(base, u); rt != base) {
+            if (const std::string wl = env_get(e, "WAYLAND_DISPLAY"); !wl.empty() && wl.front() != '/') set("WAYLAND_DISPLAY", base + "/" + wl);
+            set("XDG_RUNTIME_DIR", rt);
+        }
+        if (!bus_.empty() && (u.uid == bus_uid_ || u.uid == 0) && env_get(e, "DBUS_SESSION_BUS_ADDRESS").empty()) set("DBUS_SESSION_BUS_ADDRESS", bus_);
         for (const auto& [k, v] : extra) set(k, v);
         return e;
+    }
+
+    // The user's own in place of `base`, made if it isn't there yet.
+    [[nodiscard]] std::string runtime_dir(const std::string& base, const env::UserInfo& u) const {
+        constexpr std::string_view kAll = "/run/user/";
+        const std::string own = std::string{kAll} + std::to_string(u.uid);
+        if (!base.starts_with(kAll) || base == own) return base;
+        std::lock_guard g{k_.mutex()};
+        const auto at = k_.files().classify("/run/user");
+        if (at.host_path.empty()) return base;
+        const std::string host = at.host_path + "/" + std::to_string(u.uid);
+        if (::mkdir(host.c_str(), 0700) == 0) {
+            k_.files().meta().set_owner(own, u.uid, u.gid);
+            k_.files().meta().set_mode(own, 0700);
+        } else if (errno != EEXIST) {
+            return base;
+        }
+        return own;
     }
 
     [[nodiscard]] static std::string env_get(const std::vector<std::string>& e, std::string_view k) {
@@ -483,7 +511,7 @@ private:
         std::vector<std::string> argv = spec.argv;
         if (argv.empty()) argv = o_.cfg.command;
         if (argv.empty()) argv = {shell, "-l"};
-        if (spec.service.empty()) add_bus(true);    // (one installed since the instance came up counts too)
+        if (spec.service.empty()) { add_bus(true); add_system_bus(true); }    // (one installed since the instance came up counts too)
         auto envp = session_env(*u, shell, spec.env);
         session_display(envp, spec);
         std::string guest = argv[0];
@@ -805,7 +833,7 @@ private:
             applied.push_back("service." + sc.name);
         }
         for (auto it = services_.begin(); it != services_.end();) {
-            const bool keep = it->first == kX11 || it->first == kBus ||      // ours, not the config's
+            const bool keep = it->first == kX11 || it->first == kBus || it->first == kSystemBus ||      // ours, not the config's
                               std::any_of(next.services.begin(), next.services.end(),
                                           [&](const env::Service& s) { return s.name == it->first; });
             if (keep) { ++it; continue; }
@@ -916,6 +944,7 @@ private:
         if (!env::write_file_atomic(helper, blob) || ::chmod(helper.c_str(), 0755) != 0) return;
         Svc sv;
         sv.cfg.name = kX11;
+        sv.cfg.user = "root";       // it installs Xwayland where there is none
         sv.cfg.command = {helpers_path_ + "/linuxity-x11"};
         sv.cfg.cwd = "/";
         services_[kX11] = std::move(sv);
@@ -934,19 +963,56 @@ private:
     // the same, started when first asked for: src/session_bus.hpp.)
     static constexpr const char* kBus = "bus";
     void add_bus(bool now) {
-        if (services_.count(kBus)) return;
-        const std::string rt = env_get(h_.base_env, "XDG_RUNTIME_DIR");
-        if (!rt.starts_with("/run/user/") || !env_get(h_.base_env, "DBUS_SESSION_BUS_ADDRESS").empty()) return;
+        if (!env_get(h_.base_env, "DBUS_SESSION_BUS_ADDRESS").empty()) return;
+        const auto u = env::resolve_user(h_.layers, o_.user.empty() ? "root" : o_.user);
+        const std::string base = env_get(h_.base_env, "XDG_RUNTIME_DIR");
+        if (!u || !base.starts_with("/run/user/")) return;
+        // (the login user may be another than when it was started)
+        const std::string address = "unix:path=/run/user/" + std::to_string(u->uid) + "/bus";
+        const auto it = services_.find(kBus);
+        if (it != services_.end() && bus_ == address) return;
+        const std::string daemon = h_.which("dbus-daemon", "/usr/bin:/bin:/usr/local/bin");
+        if (daemon.empty()) return;
+        Svc& sv = it != services_.end() ? it->second : services_[kBus];
+        sv.cfg.name = kBus;
+        sv.cfg.user = u->name;
+        sv.cfg.command = {daemon, "--session", "--address=" + address, "--nofork", "--nopidfile"};
+        sv.cfg.cwd = "/";
+        sv.cfg.restart = env::Restart::on_failure;
+        bus_ = address;
+        bus_uid_ = u->uid;
+        if (sv.pid) { stop_service(sv); sv.restart_after_stop = true; }
+        else if (now) { sv.quick_exits = 0; start_service(sv); }      // (at the instance's start it is one of those started together)
+    }
+
+    // And the system's bus, where polkit, colord, upower and the like are
+    // found, and pkexec ("run this as root": GParted, printer settings) fails
+    // without. No systemd here to start it, so it is a service too, root's.
+    // Who may sudo with no password (linuxity set it up so) may do what polkit
+    // asks about as well: there is no agent here to type a password into.
+    static constexpr const char* kSystemBus = "system-bus";
+    void add_system_bus(bool now) {
+        if (services_.count(kSystemBus)) return;
         const std::string daemon = h_.which("dbus-daemon", "/usr/bin:/bin:/usr/local/bin");
         if (daemon.empty()) return;
         Svc sv;
-        sv.cfg.name = kBus;
-        sv.cfg.command = {daemon, "--session", "--address=unix:path=" + rt + "/bus", "--nofork", "--nopidfile"};
+        sv.cfg.name = kSystemBus;
+        sv.cfg.user = "root";
         sv.cfg.cwd = "/";
         sv.cfg.restart = env::Restart::on_failure;
-        bus_ = "unix:path=" + rt + "/bus";
-        auto& ref = services_[kBus] = std::move(sv);
-        if (now) start_service(ref);     // (at the instance's start it is one of those started together)
+        sv.cfg.command = {"/bin/sh", "-c",
+            "[ -e /usr/share/dbus-1/system.conf ] || [ -e /etc/dbus-1/system.conf ] || exit 0\n"
+            "mkdir -p /run/dbus && rm -f /run/dbus/system_bus_socket /run/dbus/pid\n"
+            "r=/etc/polkit-1/rules.d\n"
+            "for f in /etc/sudoers.d/90-linuxity-*; do\n"
+            "  u=${f##*/90-linuxity-}\n"
+            "  [ -f \"$f\" ] && [ -d $r ] && [ ! -e $r/49-linuxity-$u.rules ] && grep -qE 'NOPASSWD|!authenticate' \"$f\" || continue\n"
+            "  printf '// %s may sudo with no password (%s): the same for polkit\\npolkit.addRule(function(a, s) { if (s.user == \"%s\") return polkit.Result.YES; });\\n'"
+            " \"$u\" \"$f\" \"$u\" > $r/49-linuxity-$u.rules && chmod 644 $r/49-linuxity-$u.rules\n"
+            "done\n"
+            "exec \"$0\" --system --nofork --nopidfile --address=unix:path=/run/dbus/system_bus_socket", daemon};
+        auto& ref = services_[kSystemBus] = std::move(sv);
+        if (now) start_service(ref);
     }
 
     void accept_bridge() {
@@ -1175,8 +1241,8 @@ private:
     bool x11_{false};                       // sessions get an X11 display (add_x11)
     bool boot_services_{false};             // the services of the instance's start are still to be started
     std::string bus_;                       // ...and this D-Bus session bus (add_bus)
+    std::uint32_t bus_uid_{0};
     std::map<std::string, std::string> display_mounts_;   // a caller's display socket (host path) -> where sessions find it
-    mutable unsigned next_display_{0};
     std::int64_t bridge_seq_{0};
     std::map<std::int64_t, int> pending_;   // bridge request id -> guest conn
     std::vector<std::unique_ptr<Client>> clients_;

@@ -16,6 +16,8 @@ void bind_shell_globals(Compositor& comp);
 void bind_seat_globals(Compositor& comp);
 void bind_scale_globals(Compositor& comp);
 void bind_extra_globals(Compositor& comp);
+void bind_x11_globals(Compositor& comp);
+void bind_desktop_globals(Compositor& comp);
 
 class OutputResource final : public Object<WlOutput> {
 public:
@@ -56,6 +58,8 @@ void Compositor::add_globals() {
     bind_seat_globals(*this);
     bind_scale_globals(*this);
     bind_extra_globals(*this);
+    bind_x11_globals(*this);
+    bind_desktop_globals(*this);
     sync_outputs();
 }
 
@@ -83,7 +87,7 @@ void Compositor::sync_outputs() {
             bound_outputs_.push_back({r, k});
             // windows already on this output enter it now
             for (auto& w : windows())
-                if (&w->client() == &c) w->host_output(k);
+                if (Surface* s = w->surface(); s && &s->client() == &c) w->host_output(k);
         }));
     }
 }
@@ -119,7 +123,7 @@ void Compositor::start_ticker() {
         // It goes on for a few ticks with nothing to do: started anew by each
         // frame, a period after it, an app got one every period plus the time
         // it takes to draw.
-        idle_ticks_ = frames_.empty() ? idle_ticks_ + 1 : 0;
+        idle_ticks_ = frames_.empty() && after_.empty() ? idle_ticks_ + 1 : 0;
         tick();
         if (idle_ticks_ >= kIdleTicks) ticker_.reset();   // idle: no wakeups
     });
@@ -128,7 +132,7 @@ void Compositor::start_ticker() {
 void Compositor::host_frame() {
     paced_ = false;
     tick();
-    if (!frames_.empty()) start_ticker();
+    if (!frames_.empty() || !after_.empty()) start_ticker();
 }
 
 void Compositor::tick() {
@@ -138,12 +142,13 @@ void Compositor::tick() {
     for (auto& f : due) {
         auto cb = f.cb.lock();
         if (!cb || !cb->alive()) continue;
-        if (ShellSurface* w = window_of(f.of.lock().get()); w && w->window() && !w->window()->visible()) {
+        if (AppWindow* w = window_of(f.of.lock().get()); w && w->window() && !w->window()->visible()) {
             hidden_frames_.push_back(std::move(f));
             continue;
         }
         cb->fire(t);
     }
+    for (const auto& f : std::exchange(after_, {})) f();
 }
 
 void Compositor::host_windows_shown() {
@@ -155,24 +160,24 @@ void Compositor::host_windows_shown() {
 
 // -- windows -------------------------------------------------------------------------
 
-void Compositor::window_mapped(ShellSurface& w) {
-    windows_.push_back(w.self());
-    if (w.toplevel()) host_->set_has_windows(true);
+void Compositor::window_mapped(AppWindow& w) {
+    windows_.push_back(w.window_self());
+    if (w.is_main()) host_->set_has_windows(true);
 }
 
-void Compositor::window_unmapped(ShellSurface& w) {
+void Compositor::window_unmapped(AppWindow& w) {
     std::erase_if(windows_, [&w](const auto& p) { auto s = p.lock(); return !s || s.get() == &w; });
     const bool any = std::any_of(windows_.begin(), windows_.end(), [](const auto& p) {
         auto s = p.lock();
-        return s && s->toplevel();
+        return s && s->is_main();
     });
     if (!any) host_->set_has_windows(false);
 }
 
-std::vector<std::shared_ptr<ShellSurface>> Compositor::windows() const {
-    std::vector<std::shared_ptr<ShellSurface>> out;
+std::vector<std::shared_ptr<AppWindow>> Compositor::windows() const {
+    std::vector<std::shared_ptr<AppWindow>> out;
     for (const auto& w : windows_)
-        if (auto s = w.lock(); s && s->alive()) out.push_back(s);
+        if (auto s = w.lock(); s && s->window_alive()) out.push_back(s);
     return out;
 }
 
@@ -182,11 +187,11 @@ std::optional<std::size_t> Compositor::output_index_of(const Resource& r) const 
     return std::nullopt;
 }
 
-ShellSurface* Compositor::window_of(Surface* s) const {
+AppWindow* Compositor::window_of(Surface* s) const {
     if (!s) return nullptr;
     Surface* root = s->root();
     for (const auto& w : windows_)
-        if (auto x = w.lock(); x && x->alive() && x->surface() == root) return x.get();
+        if (auto x = w.lock(); x && x->window_alive() && x->surface() == root) return x.get();
     return nullptr;
 }
 
@@ -216,7 +221,7 @@ void Compositor::host_quit() {
     // ends the process on its own schedule; the requests go out on the
     // next flush, before it does.
     for (auto& w : windows())
-        if (w->toplevel()) w->toplevel()->send(XdgToplevel::Ev::close);
+        if (w->is_main()) w->host_close();
 }
 
 }  // namespace lx::display

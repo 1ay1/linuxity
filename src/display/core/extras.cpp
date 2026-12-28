@@ -219,7 +219,7 @@ protected:
             const auto it = state_->tokens.find(std::string{a.str(0)});
             const bool entitled = it != state_->tokens.end() && it->second;
             if (it != state_->tokens.end()) state_->tokens.erase(it);
-            ShellSurface* w = comp_->window_of(client().get<Surface>(a.obj(1)).get());
+            AppWindow* w = comp_->window_of(client().get<Surface>(a.obj(1)).get());
             if (!w || !w->window()) return;
             // Focus stealing is the user's call: with no fresh input behind
             // it, the window asks for attention instead (a bouncing Dock icon).
@@ -242,7 +242,7 @@ protected:
         if (op != XdgSystemBellV1::Req::ring) return;
         comp_->host().bell();
         // a bell from a window you're not looking at also asks for attention
-        if (ShellSurface* w = comp_->window_of(a.obj(0) ? client().get<Surface>(a.obj(0)).get() : nullptr);
+        if (AppWindow* w = comp_->window_of(a.obj(0) ? client().get<Surface>(a.obj(0)).get() : nullptr);
             w && w->window() && w->toplevel() && !w->toplevel()->states().activated)
             w->window()->request_attention();
     }
@@ -266,7 +266,7 @@ protected:
 private:
     void set(bool on) {
         const auto s = surface_.lock();
-        ShellSurface* w = s ? comp_->window_of(s.get()) : nullptr;
+        AppWindow* w = s ? comp_->window_of(s.get()) : nullptr;
         if (w && w->window()) w->window()->set_keep_awake(on);
     }
     Compositor* comp_;
@@ -280,41 +280,6 @@ protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op != ZwpIdleInhibitManagerV1::Req::create_inhibitor) return;
         (void)client().create<IdleInhibitor>(a.new_id(0), version(), *comp_, client().get<Surface>(a.obj(1)));
-    }
-private:
-    Compositor* comp_;
-};
-
-// -- X11 ---------------------------------------------------------------------------------
-//
-// linuxity_x11_v1 (third_party/wayland-protocols/linuxity-x11.xml): an X
-// screen that is one window here is, to us, "Xwayland on :N". The X window
-// manager of the environment (src/guest/linuxity-x11.c) says what is on it.
-
-class X11 final : public Object<LinuxityX11V1> {
-public:
-    X11(Client& c, std::uint32_t v, ObjectId id, Compositor& comp) : Object(c, v, id), comp_(&comp) {}
-protected:
-    void request(std::uint16_t op, wire::Args& a) override {
-        if (op != LinuxityX11V1::Req::describe) return;
-        const std::uint32_t display = a.u(0);
-        // The window: the one this window manager described as that display
-        // before, else the newest that calls itself that and is nobody's yet
-        // (two environments may each have a :0; each has its own manager).
-        const std::string was = "Xwayland on :" + std::to_string(display);
-        Toplevel* mine = nullptr;
-        Toplevel* fresh = nullptr;
-        for (const auto& w : comp_->windows()) {
-            Toplevel* t = w->toplevel();
-            if (!t) continue;
-            if (t->x11_owner == client().serial_no() && t->x11_display == display + 1) mine = t;
-            else if (t->x11_owner == 0 && t->title() == was) fresh = t;
-        }
-        Toplevel* t = fresh ? fresh : mine;      // (a new server on the display: the old window is going)
-        if (!t) return;
-        t->x11_owner = client().serial_no();
-        t->x11_display = display + 1;
-        t->describe(a.str(1), a.str(2), Size{a.i(3), a.i(4)});
     }
 private:
     Compositor* comp_;
@@ -429,14 +394,14 @@ void TextInputState::refresh_host() {
     active = want;
     auto win_of = [this](const std::shared_ptr<TextInput>& t) -> HostWindow* {
         if (!t) return nullptr;
-        ShellSurface* w = comp->window_of(t->entered.lock().get());
+        AppWindow* w = comp->window_of(t->entered.lock().get());
         return w ? w->window() : nullptr;
     };
     if (old && old != want)
         if (HostWindow* w = win_of(old)) w->set_text_input(std::nullopt);
     if (want) {
         Surface* s = want->entered.lock().get();
-        ShellSurface* sw = comp->window_of(s);
+        AppWindow* sw = comp->window_of(s);
         if (!sw || !sw->window()) return;
         std::optional<Rect> r;
         if (want->cursor) {
@@ -575,9 +540,6 @@ void bind_extra_globals(Compositor& comp) {
     });
     s.add_global<ZwpIdleInhibitManagerV1>(1, [&comp](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<IdleInhibitManager>(id, v, comp);
-    });
-    s.add_global<LinuxityX11V1>(1, [&comp](Client& c, std::uint32_t v, ObjectId id) {
-        (void)c.create<X11>(id, v, comp);
     });
     s.add_global<ZwpTextInputManagerV3>(1, [ex](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<TextInputManager>(id, v, ex->text);

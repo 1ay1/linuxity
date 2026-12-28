@@ -8,6 +8,15 @@ namespace lx::display::proto {
 namespace {
 using wire::Interface;
 using wire::Message;
+const Interface* const WpAlphaModifierV1_requests_1_types[] = { &WpAlphaModifierSurfaceV1::iface, &WlSurface::iface };
+const Message WpAlphaModifierV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"get_surface", "no", 1, false, WpAlphaModifierV1_requests_1_types},
+};
+const Message WpAlphaModifierSurfaceV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"set_multiplier", "u", 1, false, {}},
+};
 const Interface* const WpContentTypeManagerV1_requests_1_types[] = { &WpContentTypeV1::iface, &WlSurface::iface };
 const Message WpContentTypeManagerV1_requests[] = {
     {"destroy", "", 1, true, {}},
@@ -28,6 +37,58 @@ const Message WpCursorShapeDeviceV1_requests[] = {
     {"destroy", "", 1, true, {}},
     {"set_shape", "uu", 1, false, {}},
 };
+const Interface* const ExtDataControlManagerV1_requests_0_types[] = { &ExtDataControlSourceV1::iface };
+const Interface* const ExtDataControlManagerV1_requests_1_types[] = { &ExtDataControlDeviceV1::iface, &WlSeat::iface };
+const Message ExtDataControlManagerV1_requests[] = {
+    {"create_data_source", "n", 1, false, ExtDataControlManagerV1_requests_0_types},
+    {"get_data_device", "no", 1, false, ExtDataControlManagerV1_requests_1_types},
+    {"destroy", "", 1, true, {}},
+};
+const Interface* const ExtDataControlDeviceV1_requests_0_types[] = { &ExtDataControlSourceV1::iface };
+const Interface* const ExtDataControlDeviceV1_requests_2_types[] = { &ExtDataControlSourceV1::iface };
+const Interface* const ExtDataControlDeviceV1_events_0_types[] = { &ExtDataControlOfferV1::iface };
+const Interface* const ExtDataControlDeviceV1_events_1_types[] = { &ExtDataControlOfferV1::iface };
+const Interface* const ExtDataControlDeviceV1_events_3_types[] = { &ExtDataControlOfferV1::iface };
+const Message ExtDataControlDeviceV1_requests[] = {
+    {"set_selection", "?o", 1, false, ExtDataControlDeviceV1_requests_0_types},
+    {"destroy", "", 1, true, {}},
+    {"set_primary_selection", "?o", 1, false, ExtDataControlDeviceV1_requests_2_types},
+};
+const Message ExtDataControlDeviceV1_events[] = {
+    {"data_offer", "n", 1, false, ExtDataControlDeviceV1_events_0_types},
+    {"selection", "?o", 1, false, ExtDataControlDeviceV1_events_1_types},
+    {"finished", "", 1, false, {}},
+    {"primary_selection", "?o", 1, false, ExtDataControlDeviceV1_events_3_types},
+};
+const Message ExtDataControlSourceV1_requests[] = {
+    {"offer", "s", 1, false, {}},
+    {"destroy", "", 1, true, {}},
+};
+const Message ExtDataControlSourceV1_events[] = {
+    {"send", "sh", 1, false, {}},
+    {"cancelled", "", 1, false, {}},
+};
+const Message ExtDataControlOfferV1_requests[] = {
+    {"receive", "sh", 1, false, {}},
+    {"destroy", "", 1, true, {}},
+};
+const Message ExtDataControlOfferV1_events[] = {
+    {"offer", "s", 1, false, {}},
+};
+const Interface* const ExtIdleNotifierV1_requests_1_types[] = { &ExtIdleNotificationV1::iface, nullptr, &WlSeat::iface };
+const Interface* const ExtIdleNotifierV1_requests_2_types[] = { &ExtIdleNotificationV1::iface, nullptr, &WlSeat::iface };
+const Message ExtIdleNotifierV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"get_idle_notification", "nuo", 1, false, ExtIdleNotifierV1_requests_1_types},
+    {"get_input_idle_notification", "nuo", 2, false, ExtIdleNotifierV1_requests_2_types},
+};
+const Message ExtIdleNotificationV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+};
+const Message ExtIdleNotificationV1_events[] = {
+    {"idled", "", 1, false, {}},
+    {"resumed", "", 1, false, {}},
+};
 const Interface* const WpFractionalScaleManagerV1_requests_1_types[] = { &WpFractionalScaleV1::iface, &WlSurface::iface };
 const Message WpFractionalScaleManagerV1_requests[] = {
     {"destroy", "", 1, true, {}},
@@ -47,9 +108,23 @@ const Message ZwpIdleInhibitManagerV1_requests[] = {
 const Message ZwpIdleInhibitorV1_requests[] = {
     {"destroy", "", 1, true, {}},
 };
+const Interface* const ZwpKeyboardShortcutsInhibitManagerV1_requests_1_types[] = { &ZwpKeyboardShortcutsInhibitorV1::iface, &WlSurface::iface, &WlSeat::iface };
+const Message ZwpKeyboardShortcutsInhibitManagerV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"inhibit_shortcuts", "noo", 1, false, ZwpKeyboardShortcutsInhibitManagerV1_requests_1_types},
+};
+const Message ZwpKeyboardShortcutsInhibitorV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+};
+const Message ZwpKeyboardShortcutsInhibitorV1_events[] = {
+    {"active", "", 1, false, {}},
+    {"inactive", "", 1, false, {}},
+};
 const Message LinuxityX11V1_requests[] = {
     {"destroy", "", 1, true, {}},
     {"describe", "ussii", 1, false, {}},
+    {"run", "hh", 2, false, {}},
+    {"notice", "s", 2, false, {}},
 };
 const Interface* const ZwpPointerConstraintsV1_requests_1_types[] = { &ZwpLockedPointerV1::iface, &WlSurface::iface, &WlPointer::iface, &WlRegion::iface, nullptr };
 const Interface* const ZwpPointerConstraintsV1_requests_2_types[] = { &ZwpConfinedPointerV1::iface, &WlSurface::iface, &WlPointer::iface, &WlRegion::iface, nullptr };
@@ -111,6 +186,20 @@ const Message ZwpPointerGestureHoldV1_requests[] = {
 const Message ZwpPointerGestureHoldV1_events[] = {
     {"begin", "uuou", 3, false, ZwpPointerGestureHoldV1_events_0_types},
     {"end", "uui", 3, false, {}},
+};
+const Interface* const WpPresentation_requests_1_types[] = { &WlSurface::iface, &WpPresentationFeedback::iface };
+const Message WpPresentation_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"feedback", "on", 1, false, WpPresentation_requests_1_types},
+};
+const Message WpPresentation_events[] = {
+    {"clock_id", "u", 1, false, {}},
+};
+const Interface* const WpPresentationFeedback_events_0_types[] = { &WlOutput::iface };
+const Message WpPresentationFeedback_events[] = {
+    {"sync_output", "o", 1, false, WpPresentationFeedback_events_0_types},
+    {"presented", "uuuuuuu", 1, true, {}},
+    {"discarded", "", 1, true, {}},
 };
 const Interface* const ZwpPrimarySelectionDeviceManagerV1_requests_0_types[] = { &ZwpPrimarySelectionSourceV1::iface };
 const Interface* const ZwpPrimarySelectionDeviceManagerV1_requests_1_types[] = { &ZwpPrimarySelectionDeviceV1::iface, &WlSeat::iface };
@@ -549,6 +638,66 @@ const Message WlSubsurface_requests[] = {
     {"set_sync", "", 1, false, {}},
     {"set_desync", "", 1, false, {}},
 };
+const Interface* const ZwlrDataControlManagerV1_requests_0_types[] = { &ZwlrDataControlSourceV1::iface };
+const Interface* const ZwlrDataControlManagerV1_requests_1_types[] = { &ZwlrDataControlDeviceV1::iface, &WlSeat::iface };
+const Message ZwlrDataControlManagerV1_requests[] = {
+    {"create_data_source", "n", 1, false, ZwlrDataControlManagerV1_requests_0_types},
+    {"get_data_device", "no", 1, false, ZwlrDataControlManagerV1_requests_1_types},
+    {"destroy", "", 1, true, {}},
+};
+const Interface* const ZwlrDataControlDeviceV1_requests_0_types[] = { &ZwlrDataControlSourceV1::iface };
+const Interface* const ZwlrDataControlDeviceV1_requests_2_types[] = { &ZwlrDataControlSourceV1::iface };
+const Interface* const ZwlrDataControlDeviceV1_events_0_types[] = { &ZwlrDataControlOfferV1::iface };
+const Interface* const ZwlrDataControlDeviceV1_events_1_types[] = { &ZwlrDataControlOfferV1::iface };
+const Interface* const ZwlrDataControlDeviceV1_events_3_types[] = { &ZwlrDataControlOfferV1::iface };
+const Message ZwlrDataControlDeviceV1_requests[] = {
+    {"set_selection", "?o", 1, false, ZwlrDataControlDeviceV1_requests_0_types},
+    {"destroy", "", 1, true, {}},
+    {"set_primary_selection", "?o", 2, false, ZwlrDataControlDeviceV1_requests_2_types},
+};
+const Message ZwlrDataControlDeviceV1_events[] = {
+    {"data_offer", "n", 1, false, ZwlrDataControlDeviceV1_events_0_types},
+    {"selection", "?o", 1, false, ZwlrDataControlDeviceV1_events_1_types},
+    {"finished", "", 1, false, {}},
+    {"primary_selection", "?o", 2, false, ZwlrDataControlDeviceV1_events_3_types},
+};
+const Message ZwlrDataControlSourceV1_requests[] = {
+    {"offer", "s", 1, false, {}},
+    {"destroy", "", 1, true, {}},
+};
+const Message ZwlrDataControlSourceV1_events[] = {
+    {"send", "sh", 1, false, {}},
+    {"cancelled", "", 1, false, {}},
+};
+const Message ZwlrDataControlOfferV1_requests[] = {
+    {"receive", "sh", 1, false, {}},
+    {"destroy", "", 1, true, {}},
+};
+const Message ZwlrDataControlOfferV1_events[] = {
+    {"offer", "s", 1, false, {}},
+};
+const Interface* const ZwlrLayerShellV1_requests_0_types[] = { &ZwlrLayerSurfaceV1::iface, &WlSurface::iface, &WlOutput::iface, nullptr, nullptr };
+const Message ZwlrLayerShellV1_requests[] = {
+    {"get_layer_surface", "no?ous", 1, false, ZwlrLayerShellV1_requests_0_types},
+    {"destroy", "", 3, true, {}},
+};
+const Interface* const ZwlrLayerSurfaceV1_requests_5_types[] = { &XdgPopup::iface };
+const Message ZwlrLayerSurfaceV1_requests[] = {
+    {"set_size", "uu", 1, false, {}},
+    {"set_anchor", "u", 1, false, {}},
+    {"set_exclusive_zone", "i", 1, false, {}},
+    {"set_margin", "iiii", 1, false, {}},
+    {"set_keyboard_interactivity", "u", 1, false, {}},
+    {"get_popup", "o", 1, false, ZwlrLayerSurfaceV1_requests_5_types},
+    {"ack_configure", "u", 1, false, {}},
+    {"destroy", "", 1, true, {}},
+    {"set_layer", "u", 2, false, {}},
+    {"set_exclusive_edge", "u", 5, false, {}},
+};
+const Message ZwlrLayerSurfaceV1_events[] = {
+    {"configure", "uuu", 1, false, {}},
+    {"closed", "", 1, false, {}},
+};
 const Interface* const XdgActivationV1_requests_1_types[] = { &XdgActivationTokenV1::iface };
 const Interface* const XdgActivationV1_requests_2_types[] = { nullptr, &WlSurface::iface };
 const Message XdgActivationV1_requests[] = {
@@ -580,6 +729,40 @@ const Message ZxdgToplevelDecorationV1_requests[] = {
 };
 const Message ZxdgToplevelDecorationV1_events[] = {
     {"configure", "u", 1, false, {}},
+};
+const Interface* const XdgWmDialogV1_requests_1_types[] = { &XdgDialogV1::iface, &XdgToplevel::iface };
+const Message XdgWmDialogV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"get_xdg_dialog", "no", 1, false, XdgWmDialogV1_requests_1_types},
+};
+const Message XdgDialogV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"set_modal", "", 1, false, {}},
+    {"unset_modal", "", 1, false, {}},
+};
+const Interface* const ZxdgExporterV2_requests_1_types[] = { &ZxdgExportedV2::iface, &WlSurface::iface };
+const Message ZxdgExporterV2_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"export_toplevel", "no", 1, false, ZxdgExporterV2_requests_1_types},
+};
+const Interface* const ZxdgImporterV2_requests_1_types[] = { &ZxdgImportedV2::iface, nullptr };
+const Message ZxdgImporterV2_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"import_toplevel", "ns", 1, false, ZxdgImporterV2_requests_1_types},
+};
+const Message ZxdgExportedV2_requests[] = {
+    {"destroy", "", 1, true, {}},
+};
+const Message ZxdgExportedV2_events[] = {
+    {"handle", "s", 1, false, {}},
+};
+const Interface* const ZxdgImportedV2_requests_1_types[] = { &WlSurface::iface };
+const Message ZxdgImportedV2_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"set_parent_of", "o", 1, false, ZxdgImportedV2_requests_1_types},
+};
+const Message ZxdgImportedV2_events[] = {
+    {"destroyed", "", 1, false, {}},
 };
 const Interface* const ZxdgOutputManagerV1_requests_1_types[] = { &ZxdgOutputV1::iface, &WlOutput::iface };
 const Message ZxdgOutputManagerV1_requests[] = {
@@ -675,6 +858,23 @@ const Message XdgSystemBellV1_requests[] = {
     {"destroy", "", 1, true, {}},
     {"ring", "?o", 1, false, XdgSystemBellV1_requests_1_types},
 };
+const Interface* const XdgToplevelIconManagerV1_requests_1_types[] = { &XdgToplevelIconV1::iface };
+const Interface* const XdgToplevelIconManagerV1_requests_2_types[] = { &XdgToplevel::iface, &XdgToplevelIconV1::iface };
+const Message XdgToplevelIconManagerV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"create_icon", "n", 1, false, XdgToplevelIconManagerV1_requests_1_types},
+    {"set_icon", "o?o", 1, false, XdgToplevelIconManagerV1_requests_2_types},
+};
+const Message XdgToplevelIconManagerV1_events[] = {
+    {"icon_size", "i", 1, false, {}},
+    {"done", "", 1, false, {}},
+};
+const Interface* const XdgToplevelIconV1_requests_2_types[] = { &WlBuffer::iface, nullptr };
+const Message XdgToplevelIconV1_requests[] = {
+    {"destroy", "", 1, true, {}},
+    {"set_name", "s", 1, false, {}},
+    {"add_buffer", "oi", 1, false, XdgToplevelIconV1_requests_2_types},
+};
 const Interface* const XwaylandShellV1_requests_1_types[] = { &XwaylandSurfaceV1::iface, &WlSurface::iface };
 const Message XwaylandShellV1_requests[] = {
     {"destroy", "", 1, true, {}},
@@ -686,22 +886,34 @@ const Message XwaylandSurfaceV1_requests[] = {
 };
 }  // namespace
 
+const Interface WpAlphaModifierV1::iface{"wp_alpha_modifier_v1", 1, WpAlphaModifierV1_requests, {}};
+const Interface WpAlphaModifierSurfaceV1::iface{"wp_alpha_modifier_surface_v1", 1, WpAlphaModifierSurfaceV1_requests, {}};
 const Interface WpContentTypeManagerV1::iface{"wp_content_type_manager_v1", 1, WpContentTypeManagerV1_requests, {}};
 const Interface WpContentTypeV1::iface{"wp_content_type_v1", 1, WpContentTypeV1_requests, {}};
 const Interface WpCursorShapeManagerV1::iface{"wp_cursor_shape_manager_v1", 2, WpCursorShapeManagerV1_requests, {}};
 const Interface WpCursorShapeDeviceV1::iface{"wp_cursor_shape_device_v1", 2, WpCursorShapeDeviceV1_requests, {}};
+const Interface ExtDataControlManagerV1::iface{"ext_data_control_manager_v1", 1, ExtDataControlManagerV1_requests, {}};
+const Interface ExtDataControlDeviceV1::iface{"ext_data_control_device_v1", 1, ExtDataControlDeviceV1_requests, ExtDataControlDeviceV1_events};
+const Interface ExtDataControlSourceV1::iface{"ext_data_control_source_v1", 1, ExtDataControlSourceV1_requests, ExtDataControlSourceV1_events};
+const Interface ExtDataControlOfferV1::iface{"ext_data_control_offer_v1", 1, ExtDataControlOfferV1_requests, ExtDataControlOfferV1_events};
+const Interface ExtIdleNotifierV1::iface{"ext_idle_notifier_v1", 2, ExtIdleNotifierV1_requests, {}};
+const Interface ExtIdleNotificationV1::iface{"ext_idle_notification_v1", 2, ExtIdleNotificationV1_requests, ExtIdleNotificationV1_events};
 const Interface WpFractionalScaleManagerV1::iface{"wp_fractional_scale_manager_v1", 1, WpFractionalScaleManagerV1_requests, {}};
 const Interface WpFractionalScaleV1::iface{"wp_fractional_scale_v1", 1, WpFractionalScaleV1_requests, WpFractionalScaleV1_events};
 const Interface ZwpIdleInhibitManagerV1::iface{"zwp_idle_inhibit_manager_v1", 1, ZwpIdleInhibitManagerV1_requests, {}};
 const Interface ZwpIdleInhibitorV1::iface{"zwp_idle_inhibitor_v1", 1, ZwpIdleInhibitorV1_requests, {}};
-const Interface LinuxityX11V1::iface{"linuxity_x11_v1", 1, LinuxityX11V1_requests, {}};
+const Interface ZwpKeyboardShortcutsInhibitManagerV1::iface{"zwp_keyboard_shortcuts_inhibit_manager_v1", 1, ZwpKeyboardShortcutsInhibitManagerV1_requests, {}};
+const Interface ZwpKeyboardShortcutsInhibitorV1::iface{"zwp_keyboard_shortcuts_inhibitor_v1", 1, ZwpKeyboardShortcutsInhibitorV1_requests, ZwpKeyboardShortcutsInhibitorV1_events};
+const Interface LinuxityX11V1::iface{"linuxity_x11_v1", 2, LinuxityX11V1_requests, {}};
 const Interface ZwpPointerConstraintsV1::iface{"zwp_pointer_constraints_v1", 1, ZwpPointerConstraintsV1_requests, {}};
 const Interface ZwpLockedPointerV1::iface{"zwp_locked_pointer_v1", 1, ZwpLockedPointerV1_requests, ZwpLockedPointerV1_events};
 const Interface ZwpConfinedPointerV1::iface{"zwp_confined_pointer_v1", 1, ZwpConfinedPointerV1_requests, ZwpConfinedPointerV1_events};
 const Interface ZwpPointerGesturesV1::iface{"zwp_pointer_gestures_v1", 3, ZwpPointerGesturesV1_requests, {}};
-const Interface ZwpPointerGestureSwipeV1::iface{"zwp_pointer_gesture_swipe_v1", 2, ZwpPointerGestureSwipeV1_requests, ZwpPointerGestureSwipeV1_events};
-const Interface ZwpPointerGesturePinchV1::iface{"zwp_pointer_gesture_pinch_v1", 2, ZwpPointerGesturePinchV1_requests, ZwpPointerGesturePinchV1_events};
+const Interface ZwpPointerGestureSwipeV1::iface{"zwp_pointer_gesture_swipe_v1", 3, ZwpPointerGestureSwipeV1_requests, ZwpPointerGestureSwipeV1_events};
+const Interface ZwpPointerGesturePinchV1::iface{"zwp_pointer_gesture_pinch_v1", 3, ZwpPointerGesturePinchV1_requests, ZwpPointerGesturePinchV1_events};
 const Interface ZwpPointerGestureHoldV1::iface{"zwp_pointer_gesture_hold_v1", 3, ZwpPointerGestureHoldV1_requests, ZwpPointerGestureHoldV1_events};
+const Interface WpPresentation::iface{"wp_presentation", 3, WpPresentation_requests, WpPresentation_events};
+const Interface WpPresentationFeedback::iface{"wp_presentation_feedback", 3, {}, WpPresentationFeedback_events};
 const Interface ZwpPrimarySelectionDeviceManagerV1::iface{"zwp_primary_selection_device_manager_v1", 1, ZwpPrimarySelectionDeviceManagerV1_requests, {}};
 const Interface ZwpPrimarySelectionDeviceV1::iface{"zwp_primary_selection_device_v1", 1, ZwpPrimarySelectionDeviceV1_requests, ZwpPrimarySelectionDeviceV1_events};
 const Interface ZwpPrimarySelectionOfferV1::iface{"zwp_primary_selection_offer_v1", 1, ZwpPrimarySelectionOfferV1_requests, ZwpPrimarySelectionOfferV1_events};
@@ -745,10 +957,22 @@ const Interface WlOutput::iface{"wl_output", 4, WlOutput_requests, WlOutput_even
 const Interface WlRegion::iface{"wl_region", 1, WlRegion_requests, {}};
 const Interface WlSubcompositor::iface{"wl_subcompositor", 1, WlSubcompositor_requests, {}};
 const Interface WlSubsurface::iface{"wl_subsurface", 1, WlSubsurface_requests, {}};
+const Interface ZwlrDataControlManagerV1::iface{"zwlr_data_control_manager_v1", 2, ZwlrDataControlManagerV1_requests, {}};
+const Interface ZwlrDataControlDeviceV1::iface{"zwlr_data_control_device_v1", 2, ZwlrDataControlDeviceV1_requests, ZwlrDataControlDeviceV1_events};
+const Interface ZwlrDataControlSourceV1::iface{"zwlr_data_control_source_v1", 1, ZwlrDataControlSourceV1_requests, ZwlrDataControlSourceV1_events};
+const Interface ZwlrDataControlOfferV1::iface{"zwlr_data_control_offer_v1", 1, ZwlrDataControlOfferV1_requests, ZwlrDataControlOfferV1_events};
+const Interface ZwlrLayerShellV1::iface{"zwlr_layer_shell_v1", 5, ZwlrLayerShellV1_requests, {}};
+const Interface ZwlrLayerSurfaceV1::iface{"zwlr_layer_surface_v1", 5, ZwlrLayerSurfaceV1_requests, ZwlrLayerSurfaceV1_events};
 const Interface XdgActivationV1::iface{"xdg_activation_v1", 1, XdgActivationV1_requests, {}};
 const Interface XdgActivationTokenV1::iface{"xdg_activation_token_v1", 1, XdgActivationTokenV1_requests, XdgActivationTokenV1_events};
 const Interface ZxdgDecorationManagerV1::iface{"zxdg_decoration_manager_v1", 1, ZxdgDecorationManagerV1_requests, {}};
 const Interface ZxdgToplevelDecorationV1::iface{"zxdg_toplevel_decoration_v1", 1, ZxdgToplevelDecorationV1_requests, ZxdgToplevelDecorationV1_events};
+const Interface XdgWmDialogV1::iface{"xdg_wm_dialog_v1", 1, XdgWmDialogV1_requests, {}};
+const Interface XdgDialogV1::iface{"xdg_dialog_v1", 1, XdgDialogV1_requests, {}};
+const Interface ZxdgExporterV2::iface{"zxdg_exporter_v2", 1, ZxdgExporterV2_requests, {}};
+const Interface ZxdgImporterV2::iface{"zxdg_importer_v2", 1, ZxdgImporterV2_requests, {}};
+const Interface ZxdgExportedV2::iface{"zxdg_exported_v2", 1, ZxdgExportedV2_requests, ZxdgExportedV2_events};
+const Interface ZxdgImportedV2::iface{"zxdg_imported_v2", 1, ZxdgImportedV2_requests, ZxdgImportedV2_events};
 const Interface ZxdgOutputManagerV1::iface{"zxdg_output_manager_v1", 3, ZxdgOutputManagerV1_requests, {}};
 const Interface ZxdgOutputV1::iface{"zxdg_output_v1", 3, ZxdgOutputV1_requests, ZxdgOutputV1_events};
 const Interface XdgWmBase::iface{"xdg_wm_base", 7, XdgWmBase_requests, XdgWmBase_events};
@@ -757,6 +981,8 @@ const Interface XdgSurface::iface{"xdg_surface", 7, XdgSurface_requests, XdgSurf
 const Interface XdgToplevel::iface{"xdg_toplevel", 7, XdgToplevel_requests, XdgToplevel_events};
 const Interface XdgPopup::iface{"xdg_popup", 7, XdgPopup_requests, XdgPopup_events};
 const Interface XdgSystemBellV1::iface{"xdg_system_bell_v1", 1, XdgSystemBellV1_requests, {}};
+const Interface XdgToplevelIconManagerV1::iface{"xdg_toplevel_icon_manager_v1", 1, XdgToplevelIconManagerV1_requests, XdgToplevelIconManagerV1_events};
+const Interface XdgToplevelIconV1::iface{"xdg_toplevel_icon_v1", 1, XdgToplevelIconV1_requests, {}};
 const Interface XwaylandShellV1::iface{"xwayland_shell_v1", 1, XwaylandShellV1_requests, {}};
 const Interface XwaylandSurfaceV1::iface{"xwayland_surface_v1", 1, XwaylandSurfaceV1_requests, {}};
 

@@ -1956,6 +1956,14 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                         if (const auto id = procs.fd_mount(static_cast<std::int32_t>(pid), std::atoi(tail.c_str() + 7)); id)
                             if (const auto at = f.find("mnt_id:\t"); at != std::string::npos)
                                 f.replace(at + 8, f.find('\n', at) - at - 8, std::to_string(id));
+                        // a pidfd's: whose it is, by the host's number (polkit
+                        // looks here for who a pidfd is of); -1, it is gone
+                        if (const auto at = f.find("\nPid:\t"); at != std::string::npos) {
+                            const int whose = std::atoi(f.c_str() + at + 6);
+                            const std::int32_t g = whose > 0 ? procs.guest_of(whose) : 0;
+                            const std::string n = std::to_string(whose <= 0 ? whose : g > 0 ? procs.view_pid(g) : 0);
+                            f.replace(at, std::string::npos, "\nPid:\t" + n + "\nNSpid:\t" + n + "\n");
+                        }
                         return ok(text_file(std::move(f)));
                     }
             }
@@ -1968,6 +1976,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                         at = nl + 1;
                     }
                     return ok(dir_file(std::move(e)));
+                } else if (host > 0) {
+                    kernel::VirtualFile vf;
+                    vf.redirect_host = "/proc/" + std::to_string(host) + "/fdinfo";
+                    return ok(std::move(vf));
                 }
             if (tail == "fd") {
                 // the host task's real fd numbers; links resolve through the

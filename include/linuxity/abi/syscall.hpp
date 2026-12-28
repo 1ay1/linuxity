@@ -1222,13 +1222,18 @@ private:
             //    and service syscalls. A non-dumpable task also blocks our
             //    unprivileged ptrace peek, breaking AF_UNIX path translation
             //    (the socket then leaks to the host). So we ACCEPT the call
-            //    (return 0) without dropping dumpability. PR_GET_DUMPABLE then
-            //    reports the real (still-dumpable) state, forwarded normally.
-            //    Every other prctl forwards unchanged.
+            //    (return 0) without dropping dumpability, and tell it what it
+            //    set: Chromium's setuid sandbox gives up when it reads back
+            //    another value. Every other prctl forwards unchanged.
             case Sysno::prctl: {
                 const int op = static_cast<int>(r.arg[0]);
                 if (auto a = prctl_creds(op, r)) return *a;
-                if (op == 4 /*PR_SET_DUMPABLE*/) return r.arg[1] > 1 ? eno(Errno::einval) : val(0);
+                if (op == 3 /*PR_GET_DUMPABLE*/) return val(me().dumpable ? 1 : 0);
+                if (op == 4 /*PR_SET_DUMPABLE*/) {
+                    if (r.arg[1] > 1) return eno(Errno::einval);
+                    me().dumpable = r.arg[1] != 0;
+                    return val(0);
+                }
                 // Who may trace this process though it isn't an ancestor (Yama).
                 // Forwarded, the host took it for one of its own pids and
                 // do_ptrace never heard: Breakpad's dump child was refused.
@@ -3334,7 +3339,7 @@ private:
         // that selects the copy-on-write branch: a create or truncate mutates
         // the filesystem even when the access mode is O_RDONLY, and the low
         // two bits are a MODE (O_RDONLY == 0), not a bit you can mask for.
-        const bool for_write = wire::writable(flags);
+        bool for_write = wire::writable(flags);
         // WriteIntent for the overlay copy-up decision. copy_leaf (the
         // default) copies the read-only lower file UP into the writable upper
         // before returning, so an in-place edit (O_WRONLY without O_TRUNC)
@@ -3367,6 +3372,9 @@ private:
                              ::lstat(n.host_path.c_str(), &lst) == 0);
             before.is_link = before.exists && n.realm == kernel::Realm2::host_backed && S_ISLNK(lst.st_mode);
         }
+        // O_CREAT of what is there already only opens it, which a read-only
+        // mount has nothing against.
+        if (for_write && before.exists && (flags & 3u) == 0 && open_wi == Wi::copy_leaf && k_.files().read_only(abs)) for_write = false;
         // A program that is running can't be written to. The host says so
         // for a file it runs itself; a program of the image is run from the
         // lower layer and would be written to in the upper, so nobody did.
@@ -4323,8 +4331,11 @@ private:
             if (slash != std::string::npos) {
                 std::string who = rest.substr(0, slash);
                 std::string tail = rest.substr(slash + 1);
+                // (a number is the reader's: 1, in a pid namespace of its own,
+                // is not init, whose /sbin/init Chromium's sandboxed zygote
+                // was told it runs)
                 std::int32_t pid = (who == "self" || who == "thread-self")
-                                       ? id.pid : atoi_safe(who);
+                                       ? id.pid : global_of_view(atoi_safe(who));
                 if (pid > 0) {
                     if (tail == "exe")  return exe_of(pid);
                     if (tail == "cwd") {
@@ -4965,6 +4976,10 @@ private:
         }
         if (!guest_may(k_.files().resolve_links(abs), 1)) return eno(Errno::eacces);
         if (!creds::capable(me(), 18 /*CAP_SYS_CHROOT*/)) return eno(Errno::eperm);
+        // (into /proc/self/fdinfo and then gone, as a sandbox does to have a
+        // root with nothing in it: whose it is must not change with who asks)
+        if (abs == "/proc/self" || abs.starts_with("/proc/self/"))
+            abs = "/proc/" + std::to_string(k_.procs().view_pid(ids().pid)) + abs.substr(10);
         k_.files().set_root(abs);
         return val(0);
     }
@@ -5865,6 +5880,8 @@ private:
         }
         std::string abs = resolve_arg(r, path_arg, at);
         if (wi == Wi::remove && k_.files().guest_mounted_at(abs)) return eno(Errno::ebusy);
+        if (wi == Wi::remove && k_.files().read_only(abs))      // whether it is there is not looked at
+            return eno(k_.files().classify(abs, true, false, wi).error);
         // mkdir/mknod: the name is taken if the guest sees it, the image's
         // copy included. Asked before classify, which clears a whiteout.
         const bool create_taken = wi == Wi::parents_only && guest_exists(abs);
@@ -6562,6 +6579,10 @@ private:
             wire::has_at(r.arg[static_cast<std::size_t>(link_flags_arg)], wire::AtFlag::symlink_follow);
         if (link_follow) src = k_.files().resolve_links(src);
         if (k_.files().crosses_guest_mount(src, dst) && guest_exists(src)) return eno(Errno::exdev);
+        // Neither end of a rename may be on a read-only mount, whatever is or
+        // isn't there; a link is refused for its new name.
+        if (k_.files().read_only(dst) || (move_meta && k_.files().read_only(src)))
+            return eno(move_meta ? Errno::erofs : k_.files().classify(dst, true, false, Wi::parents_only).error);
         // link(2) and RENAME_NOREPLACE never replace: the name is taken if the
         // guest sees it, the image's copy included. Asked before classify,
         // which clears a whiteout at the destination. Flags the kernel
@@ -7553,6 +7574,10 @@ private:
         auto h = synth_hstat(vf.is_dir, size, is_link);
         if (vf.uid) h.uid = ns_id(*vf.uid, false);
         if (vf.gid) h.gid = ns_id(*vf.gid, true);
+        // Its subdirectories' "..": of /proc/<pid>/task that is how many
+        // threads there are, and Chromium's sandbox counts them by it.
+        if (vf.is_dir)
+            h.nlink += static_cast<decltype(h.nlink)>(std::ranges::count(vf.entries, kernel::DType::dir, &kernel::VirtualDirent::type));
         if (vf.refused) h.mode = wire::bits(wire::FileType::regular) | 0400u;
         if (vf.chr) {
             h.mode = wire::bits(wire::FileType::chr) | 0666u;
@@ -7572,7 +7597,7 @@ private:
                    : is_dir  ? wire::bits(wire::FileType::dir) | 0555u
                              : wire::bits(wire::FileType::regular) | 0444u;
         h.ino    = 1;
-        h.nlink  = 1;
+        h.nlink  = is_dir ? 2 : 1;
         h.size   = size;
         h.blocks = static_cast<std::int64_t>((size + 511) / 512);
         return h;

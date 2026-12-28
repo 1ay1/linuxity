@@ -9,6 +9,10 @@ add_library(linuxity_display_core STATIC
     core/server.cpp
     core/surface.cpp
     core/shell.cpp
+    core/window.cpp
+    core/xwm.cpp
+    core/desktop.cpp
+    core/fd_io.cpp
     core/seat.cpp
     core/scale.cpp
     core/extras.cpp
@@ -91,6 +95,15 @@ foreach(h IN LISTS LX_DISPLAY_HOSTS)
 endforeach()
 target_compile_options(test_display_hosts PRIVATE -UNDEBUG)
 add_test(NAME display_hosts COMMAND test_display_hosts)
+
+# X programs, on a real Xwayland where there is one.
+if(NOT APPLE AND NOT WIN32 AND NOT ANDROID)
+    add_executable(test_xwayland ${CMAKE_SOURCE_DIR}/tests/display/test_xwayland.cpp)
+    target_link_libraries(test_xwayland PRIVATE linuxity_display_core linuxity_display_host_headless)
+    target_compile_options(test_xwayland PRIVATE -UNDEBUG -Wno-sign-conversion -Wno-old-style-cast)
+    add_test(NAME display_xwayland COMMAND test_xwayland)
+    set_tests_properties(display_xwayland PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+endif()
 
 # The Android host (built by the app, linuxity-app) with its GL and frame
 # clock stubbed: where a finger goes. Needs only the EGL and GLES headers.

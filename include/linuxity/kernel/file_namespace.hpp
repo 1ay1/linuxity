@@ -313,7 +313,29 @@ public:
     }
 
     [[nodiscard]] std::string_view cwd() const noexcept { return cwd_of(cur_pid_); }
-    void set_cwd(std::string c) { cwds_[cur_pid_] = normalize(c); last_cwd_ = cwds_[cur_pid_]; }
+    void set_cwd(std::string c) {
+        cwds_[cur_pid_] = normalize(c);
+        last_cwd_ = cwds_[cur_pid_];
+        for_fs_mates([&](std::int32_t p) { cwds_[p] = last_cwd_; });
+    }
+    // Processes with one root and cwd between them (CLONE_FS without
+    // CLONE_THREAD): what one of them changes is changed for all. Chromium's
+    // sandbox chroots itself through a helper cloned like that.
+    void share_fs(std::int32_t child, std::int32_t parent) {
+        const auto it = fs_group_.find(parent);
+        const std::int32_t g = it == fs_group_.end() ? parent : it->second;
+        fs_group_[parent] = fs_group_[child] = g;
+        // (the child may have run already)
+        if (const auto r = roots_.find(child); r != roots_.end()) { const std::string v = r->second; roots_[parent] = v; }
+        if (const auto c = cwds_.find(child); c != cwds_.end()) { const std::string v = c->second; cwds_[parent] = v; }
+    }
+    template <class F>
+    void for_fs_mates(F&& f) const {
+        if (fs_group_.empty()) return;
+        const auto me = fs_group_.find(cur_pid_);
+        if (me == fs_group_.end()) return;
+        for (const auto& [p, g] : fs_group_) if (g == me->second && p != cur_pid_) f(p);
+    }
 
     // A successful rename of `from` to `to`: every current directory and
     // every fd path at or below `from` now names the moved object. The
@@ -424,6 +446,7 @@ public:
         if (r == "/") r.clear();
         if (r.empty()) roots_.erase(cur_pid_);
         else roots_[cur_pid_] = r;
+        for_fs_mates([&](std::int32_t p) { if (r.empty()) roots_.erase(p); else roots_[p] = r; });
         cur_root_ = std::move(r);
         ++layout_version_;
     }
@@ -552,6 +575,7 @@ public:
         cwds_.erase(pid);
         roots_.erase(pid);
         fd_tables_.erase(pid);
+        if (!fs_group_.empty()) fs_group_.erase(pid);
         if (pid == seeded_pid_) seeded_pid_ = 0;
         sweep_mnt_ns();
         sweep_detached();
@@ -733,16 +757,28 @@ public:
             for (const auto& p : pinned_)
                 if (p.follow == follow && p.wi == wi && p.abs == abs) return p.pc;
         if (follow_journals_) catch_up_whiteouts();
-        PathClass pc = classify_impl(abs, for_write, follow, wi, 0);
-        // a write through a read-only mount; device nodes are exempt, as in
-        // the kernel
-        if (for_write && pc.realm == Realm2::host_backed && read_only(abs)) {
+        // A write through a read-only mount; device nodes are exempt, as in
+        // the kernel. Looked at for reading: nothing is copied up for a write
+        // that will not be. A name that is taken is that, not "read-only":
+        // bwrap makes the directories of a mount point it is given and goes on
+        // only if they are there (EEXIST) -- told EROFS, GTK's image loader
+        // did not start, and with it LibreOffice.
+        if (for_write && read_only(abs)) {
+            const PathClass at = classify_impl(abs, false, follow, WriteIntent::copy_leaf, 0);
             struct ::stat st{};
-            const bool special = ::lstat(pc.host_path.c_str(), &st) == 0 &&
-                                 (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) ||
-                                  S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
-            if (!special) return PathClass{Realm2::absent, {}, Errno::erofs, {}};
+            const bool there = at.realm == Realm2::virtual_file ||
+                               (at.realm == Realm2::host_backed && !at.host_path.empty() && ::lstat(at.host_path.c_str(), &st) == 0);
+            const bool special = S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+            if (wi == WriteIntent::parents_only && there) return PathClass{Realm2::absent, {}, Errno::eexist, {}};
+            if (!special && at.realm != Realm2::virtual_file) {
+                const auto cut = abs.rfind('/');
+                const PathClass up = classify_impl(cut == 0 || cut == abs.npos ? std::string_view{"/"} : abs.substr(0, cut), false, true, WriteIntent::copy_leaf, 0);
+                const bool homeless = !there && up.realm != Realm2::virtual_file &&
+                                      (up.host_path.empty() || ::stat(up.host_path.c_str(), &st) != 0);
+                return PathClass{Realm2::absent, {}, homeless ? Errno::enoent : Errno::erofs, {}};
+            }
         }
+        PathClass pc = classify_impl(abs, for_write, follow, wi, 0);
         // An emulated hardlink: the name is a placeholder, the data lives at
         // the backing. Everything except removal acts on the backing, so
         // open/stat/chmod/truncate on either name hit one inode. Removal acts
@@ -2572,6 +2608,7 @@ private:
     mutable std::int32_t cur_pid_{1};   // root/init
     // Per-process root (see chroot above); only chrooted processes have one.
     mutable std::unordered_map<std::int32_t, std::string> roots_{};
+    std::unordered_map<std::int32_t, std::int32_t> fs_group_;   // share_fs(): one of each group stands for it
     mutable std::string cur_root_{};
     mutable std::string inherited_root_{};
     std::uint64_t cwd_moves_{0};

@@ -147,11 +147,13 @@ public:
         return {o};
     }
     std::unique_ptr<HostWindow> create_window(const WindowSpec& spec, WindowSink& sink) override {
+        if (log_) { log_->title = spec.title; log_->app_id = spec.app_id; }
         return std::make_unique<HeadlessWindow>(sink, spec, dump_, ++n_, Rect{0, 0, 1920, 1080}, log_);
     }
     void set_cursor(const CursorImage&) override { if (log_) log_->cursor_shape = 0; }
     void set_cursor_shape(CursorShape s) override { if (log_) log_->cursor_shape = static_cast<std::uint32_t>(s); }
     void bell() override { if (log_) ++log_->bells; }
+    void notice(std::string_view text) override { std::fprintf(stderr, "linuxity-display: %.*s\n", static_cast<int>(text.size()), text.data()); }
 
 private:
     std::unique_ptr<EventLoop> loop_;

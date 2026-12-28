@@ -791,7 +791,9 @@ private:
     void trace_fate(const char* t, const abi::Regs& rg, const abi::Outcome& o) {
         const auto nr = static_cast<unsigned long long>(rg.nr);   // %llu below
         std::FILE* out = trace_out(t);
-        std::fprintf(out, "[lx] a0=%#llx a1=%#llx ",
+        int who = 0;                    // (several processes write one trace)
+        if constexpr (requires { trap_.host_tid(); }) who = trap_.host_tid();
+        std::fprintf(out, "[lx %d] a0=%#llx a1=%#llx ", who,
                      static_cast<unsigned long long>(rg.arg[0]),
                      static_cast<unsigned long long>(rg.arg[1]));
         o.match(
@@ -932,6 +934,8 @@ private:
                                 kernel_.files().inherit_cwd(
                                     static_cast<std::int32_t>(e.pid),
                                     static_cast<std::int32_t>(e.ppid));
+                            if constexpr (requires { e.shares_fs; })
+                                if (e.shares_fs) kernel_.files().share_fs(static_cast<std::int32_t>(e.pid), static_cast<std::int32_t>(e.ppid));
                             break;
                         }
                         kernel_.procs().upsert(pi);
@@ -947,6 +951,8 @@ private:
                         kernel_.files().inherit_cwd(
                             static_cast<std::int32_t>(e.pid),
                             static_cast<std::int32_t>(e.ppid));
+                        if constexpr (requires { e.shares_fs; })
+                            if (e.shares_fs) kernel_.files().share_fs(static_cast<std::int32_t>(e.pid), static_cast<std::int32_t>(e.ppid));
                         break;
                     }
                     case EV::exec:

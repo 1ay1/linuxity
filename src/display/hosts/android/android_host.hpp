@@ -48,6 +48,7 @@ public:
     virtual void cursor_shape(int shape) = 0;       // CursorShape; 0: none
     virtual void haptic(int id) = 0;
     virtual void bell() = 0;
+    virtual void notice(const std::string& text) = 0;             // to the user, for a moment
     [[nodiscard]] virtual std::optional<std::string> clipboard() = 0;
     virtual void set_clipboard(const std::string& text) = 0;
 };

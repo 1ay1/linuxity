@@ -453,32 +453,28 @@ void test_kde_decoration() {
     check(!f.c->has("wl_display", "error"), "and nothing was refused");
 }
 
-// An X screen that is one window (an Xwayland's): the environment's X window
-// manager says whose window is on it and how small that can be, and the
-// window is called that, and asked to be large enough (linuxity_x11_v1).
-void test_x11_described() {
-    ::setenv("LINUXITY_DISPLAY_PHONE", "400x800", 1);      // a phone: windows are as large as the screen
+// A layer surface (a launcher, a bar) is a window like any other.
+void test_layer_shell() {
+    ::setenv("LINUXITY_DISPLAY_PHONE", "400x800", 1);
     Fixture f;
     ::unsetenv("LINUXITY_DISPLAY_PHONE");
-    ShmBuffer b(400, 800, 0x00000000);
-    const auto buf = f.buffer(b, 400, 800);
-    auto [s, xs, tl] = f.toplevel(buf, "Xwayland on :3");
-    const auto x11 = f.bind(LinuxityX11V1::iface, 1);
-    f.c->events.clear();
-    f.c->req(x11, LinuxityX11V1::Req::describe, 3u, "A drawing", "Gimp", 1000, 300);
+    ShmBuffer b(400, 40, 0x00112233);
+    const auto buf = f.buffer(b, 400, 40);
+    const auto shell = f.bind(ZwlrLayerShellV1::iface, 4);
+    const auto s = f.surface();
+    const auto l = f.c->make(ZwlrLayerSurfaceV1::iface);
+    f.c->req(shell, ZwlrLayerShellV1::Req::get_layer_surface, wire::NewId{l}, wire::Object{s}, wire::Null{}, 2u, "launcher");
+    f.c->req(l, ZwlrLayerSurfaceV1::Req::set_size, 0u, 40u);
+    f.c->req(l, ZwlrLayerSurfaceV1::Req::set_anchor, 1u | 4u | 8u);
+    f.c->req(s, WlSurface::Req::commit);
     f.sync();
-    check(f.log.title == "A drawing" && f.log.app_id == "Gimp", "the window is called what is on its screen, and is that program's");
-    const auto big = f.c->take("xdg_toplevel", "configure", tl);
-    check(big && big->v[0] == 1000 && big->v[1] == 2000, "it is asked to be large enough, in the screen's shape");
-    // another display's window is another's
-    f.c->req(x11, LinuxityX11V1::Req::describe, 4u, "Other", "Other", 0, 0);
+    const auto c = f.c->take("zwlr_layer_surface_v1", "configure", l);
+    check(c && c->v[1] == 400 && c->v[2] == 40, "a bar is asked to be as wide as the screen");
+    f.c->req(l, ZwlrLayerSurfaceV1::Req::ack_configure, static_cast<std::uint32_t>(c ? c->v[0] : 0));
+    f.c->req(s, WlSurface::Req::attach, wire::Object{buf}, 0, 0);
+    f.c->req(s, WlSurface::Req::commit);
     f.sync();
-    check(f.log.title == "A drawing", "what is said of another display leaves this window alone");
-    // it fits again: back to the screen's own size
-    f.c->req(x11, LinuxityX11V1::Req::describe, 3u, "A drawing", "Gimp", 300, 300);
-    f.sync();
-    const auto back = f.c->take("xdg_toplevel", "configure", tl);
-    check(back && back->v[0] == 400 && back->v[1] == 800, "and the screen's size again once that is enough");
+    check(!f.log.presents.empty() && f.log.presents.back().rect.w == 400, "and shows");
     check(!f.c->has("wl_display", "error"), "and nothing was refused");
 }
 
@@ -1147,7 +1143,7 @@ int main() {
     test_positioner_constraints();
     test_decoration_policy();
     test_kde_decoration();
-    test_x11_described();
+    test_layer_shell();
     test_keyboard_keymap();
     test_damage_only_copies();
     test_viewport_and_single_pixel();

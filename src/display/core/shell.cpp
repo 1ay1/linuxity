@@ -208,7 +208,9 @@ void bind_shell_globals(Compositor& comp) {
 // -- xdg_surface ------------------------------------------------------------------
 
 ShellSurface::ShellSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s)
-    : Object(c, v, id), comp_(&comp), surface_(s) {}
+    : Object(c, v, id), AppWindow(comp, std::move(s)) {}
+
+std::string_view ShellSurface::app_name() const { return toplevel_ ? std::string_view{toplevel_->app_id()} : std::string_view{}; }
 
 ShellSurface::~ShellSurface() = default;
 
@@ -251,7 +253,8 @@ void ShellSurface::request(std::uint16_t op, wire::Args& a) {
             if (toplevel_ || popup_) { post_error(proto::XdgSurface::Error::already_constructed, "already has a role"); return; }
             auto parent = a.obj(1) ? client().get<ShellSurface>(a.obj(1)) : nullptr;
             auto pos = client().get<Positioner>(a.obj(2));
-            if (!parent) { post_error(XdgWmBase::Error::invalid_popup_parent, "popups need an xdg_surface parent"); return; }
+            // (none: another shell's window, which says so before this one is committed)
+            if (!parent && a.obj(1)) { post_error(XdgWmBase::Error::invalid_popup_parent, "popups need an xdg_surface parent"); return; }
             if (!pos || pos->state.size.empty()) { post_error(XdgWmBase::Error::invalid_positioner, "incomplete positioner"); return; }
             if (!s || !s->set_role("xdg_popup", this, *this, static_cast<std::uint32_t>(XdgWmBase::Error::role))) return;
             if (auto p = client().create<Popup>(a.new_id(0), version(), self(), parent, pos->state)) popup_ = p.get();
@@ -274,8 +277,6 @@ void ShellSurface::request(std::uint16_t op, wire::Args& a) {
         default: break;
     }
 }
-
-bool ShellSurface::role_borrows() const { return window_ && comp_->host().borrows(); }
 
 void ShellSurface::role_commit() {
     Surface* s = surface();
@@ -303,34 +304,7 @@ void ShellSurface::role_commit() {
     else if (window_) schedule_present();
 }
 
-void ShellSurface::build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& who) const {
-    out.layers.clear();
-    who.clear();
-    auto visit = [&](auto&& self_fn, Surface& s, Point at) -> void {
-        auto add_self = [&] {
-            if (!s.pixels()) return;
-            Layer l;
-            l.id = s.uid();
-            l.rect = {at.x, at.y, s.size().w, s.size().h};
-            l.pixels = s.pixels();
-            l.scale = s.scale();
-            l.source = s.source();
-            l.damage = s.unpresented_damage();
-            l.generation = s.generation();
-            out.layers.push_back(std::move(l));
-            who.push_back(s.self());
-        };
-        if (s.stack().empty()) { add_self(); return; }
-        for (const auto& w : s.stack()) {
-            auto c = w.lock();
-            if (!c) continue;
-            if (c.get() == &s) add_self();
-            else self_fn(self_fn, *c, at + c->position());
-        }
-    };
-    if (Surface* s = surface()) visit(visit, *s, Point{});
-    Rect extent;
-    for (const auto& l : out.layers) extent = extent.united(l.rect);
+void ShellSurface::frame_scene(Scene& out, Rect extent) const {
     // keep geometry() consistent with this scene
     Rect g = extent;
     if (geometry_) {
@@ -347,32 +321,8 @@ void ShellSurface::build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& 
     out.view = native ? g : extent;
 }
 
-void ShellSurface::schedule_present() {
-    if (present_scheduled_ || !window_) return;
-    present_scheduled_ = true;
-    std::weak_ptr<Resource> weak = weak_from_this();
-    comp_->server().loop().defer([weak] {
-        auto r = weak.lock();
-        if (!r || !r->alive()) return;
-        auto* xs = static_cast<ShellSurface*>(r.get());
-        xs->present_scheduled_ = false;
-        xs->present_now();
-    });
-}
-
-void ShellSurface::present_now() {
-    if (!window_) return;
-    const Rect old_view = scene_.view, old_geom = scene_.geometry;
-    build_scene(scene_, scene_surfaces_);
-    if (popup_ && (old_view != scene_.view || old_geom != scene_.geometry)) window_->move_popup(popup_->window_offset());
-    present_scene();
-}
-
-// Hand the scene to the host; its damage is then shown.
-void ShellSurface::present_scene() {
-    window_->present(scene_);
-    for (auto& w : scene_surfaces_)
-        if (auto s = w.lock()) s->presented();
+void ShellSurface::scene_moved() {
+    if (popup_) window_->move_popup(popup_->window_offset());
 }
 
 void ShellSurface::map() {
@@ -386,8 +336,9 @@ void ShellSurface::map() {
         spec.min = toplevel_->min_size();
         spec.max = toplevel_->max_size();
         if (Toplevel* p = toplevel_->parent(); p && p->xdg()) spec.transient_for = p->xdg()->window();
+        else if (AppWindow* o = comp_->window_of(toplevel_->foreign_parent())) spec.transient_for = o->window();
     } else {
-        ShellSurface* parent = popup_->parent();
+        AppWindow* parent = popup_->parent();
         if (!parent || !parent->window()) {   // a popup of nothing on screen
             popup_->dismiss();
             return;
@@ -396,52 +347,16 @@ void ShellSurface::map() {
         spec.parent = parent->window();
         spec.at = popup_->window_offset();
     }
-    window_ = comp_->host().create_window(spec, *this);
-    if (comp_->options().verbose)
-        std::fprintf(stderr, "linuxity-display: map %s \"%s\" view %dx%d+%d+%d, %zu layers%s\n",
-                     toplevel_ ? "toplevel" : "popup", toplevel_ ? toplevel_->title().c_str() : "",
-                     scene_.view.w, scene_.view.h, scene_.view.x, scene_.view.y, scene_.layers.size(),
-                     window_ ? "" : " (host refused)");
-    if (!window_) return;
-    present_scene();
-    comp_->window_mapped(*this);
-    host_output(output_);
+    if (!open_window(spec)) return;
     if (toplevel_) toplevel_->on_mapped();
     else popup_->on_mapped();
 }
 
 void ShellSurface::unmap() {
-    if (window_) {
-        comp_->seat().remove_popup(this);
-        if (Surface* s = surface()) comp_->seat().unmapped(s);
-        window_.reset();
-        comp_->window_unmapped(*this);
-    }
+    close_window();
     initial_commit_seen_ = false;
     acked_any_ = false;
     sent_serials_.clear();
-}
-
-Surface* ShellSurface::pick(double vx, double vy, double& lx, double& ly) const {
-    const double px = vx + scene_.view.x, py = vy + scene_.view.y;
-    for (std::size_t k = scene_.layers.size(); k-- > 0;) {
-        const Rect& r = scene_.layers[k].rect;
-        if (!r.contains(px, py)) continue;
-        auto s = scene_surfaces_[k].lock();
-        if (!s) continue;
-        const double sx = px - r.x, sy = py - r.y;
-        if (!s->accepts_input(sx, sy)) continue;
-        lx = sx;
-        ly = sy;
-        return s.get();
-    }
-    return nullptr;
-}
-
-std::optional<Point> ShellSurface::origin_of(const Surface* s) const {
-    for (std::size_t k = 0; k < scene_.layers.size(); ++k)
-        if (scene_surfaces_[k].lock().get() == s) return scene_.layers[k].rect.origin() - scene_.view.origin();
-    return std::nullopt;
 }
 
 void ShellSurface::host_configure(Size size, WindowStates states) {
@@ -476,7 +391,7 @@ void ShellSurface::host_close_app() {
     // every toplevel of this client, as a Linux desktop's "Quit" closes the
     // app's windows and lets it decide (unsaved work prompts stay possible)
     for (auto& w : comp_->windows())
-        if (&w->client() == &client() && w->toplevel()) w->toplevel()->send(XdgToplevel::Ev::close);
+        if (Toplevel* t = w->toplevel(); t && &t->client() == &client()) t->send(XdgToplevel::Ev::close);
 }
 void ShellSurface::host_focus(bool focused) {
     if (toplevel_) {
@@ -484,43 +399,8 @@ void ShellSurface::host_focus(bool focused) {
         st.activated = focused;
         toplevel_->host_wants({-1, -1}, st);
     }
-    comp_->seat().focus_window(focused ? this : nullptr);
+    AppWindow::host_focus(focused);
 }
-void ShellSurface::host_pointer_motion(double x, double y, std::uint32_t t) { comp_->seat().pointer_motion(*this, x, y, t); }
-void ShellSurface::host_pointer_leave() { comp_->seat().pointer_leave(*this); }
-void ShellSurface::host_pointer_button(PointerButton b, bool pressed, std::uint32_t t) {
-    comp_->seat().pointer_button(*this, b, pressed, t);
-}
-void ShellSurface::host_scroll(const ScrollEvent& e, std::uint32_t t) { comp_->seat().pointer_scroll(*this, e, t); }
-bool ShellSurface::host_hit(double x, double y) const {
-    double lx = 0, ly = 0;
-    return pick(x, y, lx, ly) != nullptr;
-}
-bool ShellSurface::host_takes_touch() const {
-    // An X server takes it, and most X programs don't: they get a pointer made
-    // up from it, whose every drag selects or moves something, none scrolls,
-    // and no finger is a right click. Ours does all of that.
-    if (toplevel_ && (toplevel_->x11_owner || toplevel_->title().starts_with("Xwayland on :"))) return false;
-    return comp_->seat().takes_touch(client());
-}
-void ShellSurface::host_touch_down(std::int32_t id, double x, double y, std::uint32_t t) {
-    comp_->seat().touch_down(*this, id, x, y, t);
-}
-void ShellSurface::host_touch_motion(std::int32_t id, double x, double y, std::uint32_t t) {
-    comp_->seat().touch_motion(id, x, y, t);
-}
-void ShellSurface::host_touch_up(std::int32_t id, std::uint32_t t) { comp_->seat().touch_up(id, t); }
-void ShellSurface::host_touch_frame() { comp_->seat().touch_frame(); }
-void ShellSurface::host_touch_cancel() { comp_->seat().touch_cancel(); }
-void ShellSurface::host_output(std::size_t index) {
-    if (index >= comp_->outputs().size()) index = 0;
-    output_ = index;
-    Surface* s = surface();
-    if (!s || comp_->outputs().empty()) return;
-    const OutputInfo& o = comp_->outputs()[index];
-    s->set_outputs(comp_->output_resources(client(), index), o.fractional_scale > 0 ? o.fractional_scale : o.scale);
-}
-
 void ShellSurface::on_destroy() {
     unmap();
     if (Surface* s = surface()) s->clear_role_impl(this);
@@ -587,7 +467,7 @@ void Toplevel::initial_configure() {
     if (decoration_) decoration_->announce();
     else if (Surface* s = xdg()->surface(); s && s->wanted_decorations()) decorations_ = *s->wanted_decorations();
     if (const auto init = comp.host().initial_state(parent() != nullptr)) {
-        size_ = wanted_ = init->size;
+        size_ = init->size;
         states_ = init->states;
     }
     configure();
@@ -612,44 +492,12 @@ void Toplevel::configure() {
     xs->send_configure();
 }
 
-// What to ask the client for when the host wants `wanted`: that, or, where
-// it needs more room than that (describe), the same shape large enough.
-Size Toplevel::asked(Size wanted) const noexcept {
-    if (wanted.empty() || needs_.empty()) return wanted;
-    const double f = std::max(static_cast<double>(needs_.w) / wanted.w, static_cast<double>(needs_.h) / wanted.h);
-    if (f <= 1.0) return wanted;
-    return {static_cast<std::int32_t>(std::ceil(wanted.w * f)), static_cast<std::int32_t>(std::ceil(wanted.h * f))};
-}
-
 void Toplevel::host_wants(Size size, WindowStates states) {
-    if (size.w < 0) size = wanted_;   // state-only change
-    wanted_ = size;
-    size = asked(size);
+    if (size.w < 0) size = size_;   // state-only change
     if (size == size_ && states == states_) return;
     size_ = size;
     states_ = states;
     ShellSurface* xs = xdg();
-    if (xs && xs->mapped()) configure();
-}
-
-void Toplevel::describe(std::string_view title, std::string_view app_id, Size needs) {
-    ShellSurface* xs = xdg();
-    HostWindow* w = xs ? xs->window() : nullptr;
-    if (!title.empty() && title != title_) {
-        title_ = title;
-        if (w) w->set_title(title_);
-    }
-    if (!app_id.empty() && app_id != app_id_) {
-        app_id_ = app_id;
-        if (w) w->set_app_id(app_id_);
-    }
-    // (a sane bound: nothing is shown at a tenth of its size)
-    needs = {std::clamp(needs.w, 0, 4096), std::clamp(needs.h, 0, 4096)};
-    if (needs == needs_) return;
-    needs_ = needs;
-    const Size next = asked(wanted_);
-    if (next == size_ || next.empty()) return;
-    size_ = next;
     if (xs && xs->mapped()) configure();
 }
 
@@ -680,18 +528,18 @@ void Toplevel::on_destroy() {
 // -- xdg_popup ----------------------------------------------------------------------
 
 Popup::Popup(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<ShellSurface> xs,
-             std::shared_ptr<ShellSurface> parent, PositionerState pos)
+             std::shared_ptr<AppWindow> parent, PositionerState pos)
     : Object(c, v, id), xdg_(xs), parent_(parent), pos_(pos) {}
 
 void Popup::configure() {
     ShellSurface* xs = xdg();
-    ShellSurface* p = parent();
+    AppWindow* p = parent();
     if (!xs) return;
     std::optional<Rect> bounds;
     if (p && p->window()) {
         // the screen's work area, in the parent's window-geometry space
         const Rect wa = p->window()->work_area();
-        bounds = wa.moved(p->view().origin() - p->geometry().origin());
+        bounds = wa.moved(p->view().origin() - p->window_geometry().origin());
     }
     placement_ = pos_.place(bounds);
     send(XdgPopup::Ev::configure, placement_.x, placement_.y, placement_.w, placement_.h);
@@ -700,9 +548,9 @@ void Popup::configure() {
 
 Point Popup::window_offset() const {
     ShellSurface* xs = xdg();
-    ShellSurface* p = parent();
+    AppWindow* p = parent();
     if (!xs || !p) return {};
-    return p->geometry().origin() + placement_.origin() - xs->geometry().origin() + xs->view().origin() -
+    return p->window_geometry().origin() + placement_.origin() - xs->geometry().origin() + xs->view().origin() -
            p->view().origin();
 }
 

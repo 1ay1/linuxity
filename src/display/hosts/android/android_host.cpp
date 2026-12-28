@@ -201,6 +201,7 @@ public:
     }
     void reset_cursor() override { set_cursor_shape(CursorShape::default_); }
     void bell() override { app_.bell(); }
+    void notice(std::string_view text) override { app_.notice(std::string{text}); }
     HostClipboard* clipboard() override { return this; }
 
     // -- HostClipboard --------------------------------------------------------------
