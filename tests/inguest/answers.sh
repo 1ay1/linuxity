@@ -74,6 +74,14 @@ static void read_only(void) {
     OK(!access("/usr/bin/env", X_OK));
     OK(!mount("/etc/passwd", "/tmp/usr/bin/env", 0, MS_BIND, 0));
 }
+static void proc_elsewhere(void) {
+    char p[64], l[256] = {0};
+    OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
+    OK(!mkdir("/tmp/old", 0755) && !mkdir("/tmp/usr", 0755));
+    OK(!mount("/", "/tmp/old", 0, MS_BIND | MS_REC, 0) && !mount("/usr", "/tmp/usr", 0, MS_BIND | MS_REC, 0));
+    snprintf(p, sizeof p, "/tmp/old/proc/self/fd/%d", open("/tmp/usr", O_PATH));
+    OK(readlink(p, l, 255) > 0 && !strcmp(l, "/tmp/usr"));
+}
 int main(void) {
     OK(links("/proc/self/task") == 3);
     pthread_t t;
@@ -90,6 +98,7 @@ int main(void) {
     in_child(chroots);
     in_child(in_a_pid_namespace);
     in_child(read_only);
+    in_child(proc_elsewhere);
     puts(fails ? "answers: failed" : "answers: all good");
     return fails != 0;
 }

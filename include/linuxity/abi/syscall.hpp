@@ -4217,8 +4217,14 @@ private:
         UAddr buf = uaddr(r.arg[bi]);
         std::size_t cap = static_cast<std::size_t>(r.arg[bi + 1]);
 
-        if (std::string tgt = proc_symlink_target(abs); !tgt.empty())
-            return write_link(buf, cap, k_.files().as_seen(tgt).value_or(tgt));
+        std::string tgt = proc_symlink_target(abs);
+        // /proc bound to somewhere else, or left behind at an old root:
+        // bwrap asks /oldroot/proc/self/fd/N what it is about to mount over,
+        // and gave up when told the host's name for it.
+        if (tgt.empty())
+            if (const std::string own = kernel::FileNamespace::normalize(k_.files().produced_name(abs)); own != abs && own.starts_with("/proc/"))
+                tgt = proc_symlink_target(bind_proc_self(own));
+        if (!tgt.empty()) return write_link(buf, cap, k_.files().as_seen(tgt).value_or(tgt));
 
         auto pc = k_.files().classify(abs, /*for_write=*/false, /*follow=*/false);
         if (pc.realm == kernel::Realm2::host_backed) {
