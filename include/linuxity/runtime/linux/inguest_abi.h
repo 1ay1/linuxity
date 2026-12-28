@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 13u
+#define LX_IG_VERSION 14u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -42,7 +42,7 @@
 #define LX_IG_TABLE_OFF   0xa0000ULL   /* r--, MAP_SHARED; what is before it is the process's own */
 #define LX_IG_TABLE_SIZE  0x2c0000ULL
 #define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED */
-#define LX_IG_STATS_SIZE  0x40000ULL
+#define LX_IG_STATS_SIZE  0xa0000ULL
 #define LX_IG_VDIRS       4096u   /* (in the shared page) */
 #define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + LX_IG_STATS_SIZE)
 /* The table file: the table, the stats page, then the blob's code, so a
@@ -80,7 +80,7 @@
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    9u
+#define LX_IG_STUB_ABI    10u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -398,6 +398,22 @@ struct lx_ig_name {
 struct lx_ig_vdir {
     uint64_t check, what;
 };
+/* What an lstat in the lower layer of an overlay said (low_stat() in
+   handler.c). Nothing the guest does changes that layer; for what the host may
+   do to it, and the time of the last read, an answer is good for two seconds,
+   as a network file system's are. */
+#define LX_IG_LOWS     2048u
+#define LX_IG_LOWS_NEAR 256u    /* used first, for the same reason as LX_IG_NEAR_PROBES: */
+#define LX_IG_LOWS_TRIES 3u     /* what a program's start looks up fits in one page fault */
+#define LX_IG_LOW_TTL  4096u     /* in lx_ig_ticks() */
+struct lx_ig_low {
+    uint32_t seq;        /* odd: being written; 0: never was */
+    uint32_t when;
+    uint64_t key;        /* of the guest path and the mount */
+    uint32_t len, there; /* there 0: no such name */
+    uint64_t st[18];
+    uint64_t pad[3];
+};
 struct lx_ig_stats {
     uint64_t hits;      /* calls answered in the guest */
     uint32_t evsum;     /* bumped with any ev[] */
@@ -416,6 +432,7 @@ struct lx_ig_stats {
     struct lx_ig_name names[LX_IG_NAMES];
     struct lx_ig_vdir vdirs[LX_IG_VDIRS];
     struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
+    struct lx_ig_low lows[LX_IG_LOWS] __attribute__((aligned(0x10000)));
 };
 
 /* At offset 0 of the blob; offsets are from the blob start. */
@@ -449,15 +466,37 @@ struct lx_ig_header {
 #define LX_IG_CAST(T, x) ((T)(x))
 #endif
 
-/* FNV-1a, never 0 (0 marks an empty slot). */
-static inline uint64_t lx_ig_hash(const char* s, uint32_t n) {
-    uint64_t h = 1469598103934665603ULL;
-    for (uint32_t i = 0; i < n; ++i) {
-        h ^= LX_IG_CAST(unsigned char, s[i]);
-        h *= 1099511628211ULL;
-    }
-    h ^= LX_IG_CAST(uint64_t, n) << 56;
+/* The hash of a path, eight bytes at a step. A walk over a path has the hash of
+   each directory on the way for a step more: lx_ig_mix() what is before the
+   word the directory ends in, lx_ig_finish() with the part of that word that is
+   its own. Never 0 (0 marks an empty slot). */
+#define LX_IG_HASH_INIT 1469598103934665603ULL
+static inline uint64_t lx_ig_mix(uint64_t h, uint64_t w) {
+    h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
+    return h ^ h >> 32;
+}
+static inline uint64_t lx_ig_finish(uint64_t h, uint64_t tail, uint32_t n) {
+    h = lx_ig_mix(lx_ig_mix(h, tail), n);
     return h ? h : 1;
+}
+/* s[0..n) as a word, n < 8 (what is after it is not looked at) */
+static inline uint64_t lx_ig_tail(const char* s, uint32_t n) {
+    uint64_t w = 0;
+    uint32_t k = 0;
+    if (n & 4) { uint32_t x; __builtin_memcpy(&x, s, 4); w = x; k = 4; }
+    if (n & 2) { uint16_t x; __builtin_memcpy(&x, s + k, 2); w |= LX_IG_CAST(uint64_t, x) << (8 * k); k += 2; }
+    if (n & 1) w |= LX_IG_CAST(uint64_t, LX_IG_CAST(unsigned char, s[k])) << (8 * k);
+    return w;
+}
+static inline uint64_t lx_ig_hash(const char* s, uint32_t n) {
+    uint64_t h = LX_IG_HASH_INIT;
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, s + i, 8);
+        h = lx_ig_mix(h, w);
+    }
+    return lx_ig_finish(h, lx_ig_tail(s + i, n - i), n);
 }
 
 /* Where in dirs[] or own[] try number k (below NEAR_PROBES + PROBES) for hash

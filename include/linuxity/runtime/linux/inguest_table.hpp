@@ -42,6 +42,7 @@ static_assert(((LX_IG_TABLE_OFF + offsetof(lx_ig_table, dirs)) & 0xffff) == 0 &&
               ((LX_IG_TABLE_OFF + offsetof(lx_ig_table, own)) & 0xffff) == 0, "near slots in one 64 KB");
 static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
 static_assert(sizeof(lx_ig_stats) <= LX_IG_STATS_SIZE, "the counters");
+static_assert(sizeof(lx_ig_low) == 192, "three cache lines");
 static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABLE_OFF | LX_IG_STATS_OFF |
                 LX_IG_BLOB_FILE_OFF | LX_IG_CODE_MAX) & 0xffff) == 0, "parts start on 64 KB");
 static_assert(sizeof(lx_ig_fd) == 256, "fd map entry");
@@ -49,8 +50,8 @@ static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x10000 <= LX_IG_
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
 static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_TABLE_OFF, "union slots overlap the table");
 // the numbers src/inguest/entry_x86_64.S's start-up code is written with
-static_assert(LX_IG_REGION_SIZE == 0x3a0000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
-              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0x40000 && LX_IG_BLOB_FILE_OFF == 0x300000 &&
+static_assert(LX_IG_REGION_SIZE == 0x400000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
+              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0xa0000 && LX_IG_BLOB_FILE_OFF == 0x360000 &&
               LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 &&
               LX_IG_FDMAP_OFF == 0x20000, "start-up code: region layout");
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&

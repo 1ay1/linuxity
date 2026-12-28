@@ -256,7 +256,8 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     # flags: immutable and append-only, with the handler still at work
     # signals: ones that arrive while the handler is in the middle of a call
     # moved: names given, moved, taken over and removed, and the files under them
-    foreach(t diff change stress union names memexec answers pid_reuse rewritten owners removed made noexec xattrs flags signals moved)
+    # image: files of the image changed right after somebody looked at them
+    foreach(t diff change stress union names memexec answers pid_reuse rewritten owners removed made noexec xattrs flags signals moved image)
         add_test(NAME inguest_${t}
                  COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; u=$(mktemp -d); bash ${CMAKE_CURRENT_SOURCE_DIR}/inguest/${t}.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\" $u; r=$?; rm -rf $u; exit $r")
         set_tests_properties(inguest_${t} PROPERTIES SKIP_RETURN_CODE 77)

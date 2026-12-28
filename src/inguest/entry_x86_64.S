@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 13                                // LX_IG_VERSION
+    .long 14                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -266,10 +266,38 @@ lx_ig_copy:
     xor %eax, %eax
     ret
 // long lx_ig_strcpy(char* dst, const char* src, unsigned long max):
-// the length without the NUL, or max if there is no NUL in max bytes
+// the length without the NUL, or max if there is no NUL in max bytes.
+// Eight at a time while they are on one page (the next may not be there) and
+// have no NUL among them, then one by one.
     .globl lx_ig_strcpy
 lx_ig_strcpy:
     xor %eax, %eax
+    movabs $0x0101010101010101, %r9
+    movabs $0x8080808080808080, %r10
+3:  lea 8(%rax), %r11
+    cmp %rdx, %r11
+    ja 1f
+    lea (%rsi,%rax), %rcx
+    and $4095, %ecx
+    cmp $4088, %ecx
+    ja 4f
+    mov (%rsi,%rax), %rcx
+    mov %rcx, %r8
+    sub %r9, %r8
+    not %rcx
+    and %rcx, %r8
+    not %rcx
+    test %r10, %r8
+    jnz 1f
+    mov %rcx, (%rdi,%rax)
+    mov %r11, %rax
+    jmp 3b
+4:  movb (%rsi,%rax), %cl
+    movb %cl, (%rdi,%rax)
+    test %cl, %cl
+    jz 2f
+    inc %rax
+    jmp 3b
 1:  cmp %rdx, %rax
     jae 2f
     movb (%rsi,%rax), %cl
@@ -279,6 +307,15 @@ lx_ig_strcpy:
     inc %rax
     jmp 1b
 2:  ret
+// long lx_ig_ticks(void): a clock of some 2000 to 4000 a second (the program
+// may have asked for a signal when it is read: in here for that)
+    .globl lx_ig_ticks
+lx_ig_ticks:
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    shr $20, %rax
+    ret
 lx_ig_guard_end:
 lx_ig_fault_ret:
     mov $-14, %rax
@@ -399,7 +436,7 @@ lx_ig_boot_probe:
     // the counters
     mov $9, %eax
     lea 0x360000(%r12), %rdi                // LX_IG_STATS_OFF
-    mov $0x40000, %esi                      // LX_IG_STATS_SIZE
+    mov $0xa0000, %esi                      // LX_IG_STATS_SIZE
     mov $3, %edx
     mov $0x100001, %r10d
     mov %r13, %r8
@@ -415,7 +452,7 @@ lx_ig_boot_probe:
     mov $5, %edx
     mov $0x12, %r10d                        // PRIVATE | FIXED
     mov %r13, %r8
-    mov $0x300000, %r9d                     // LX_IG_BLOB_FILE_OFF
+    mov $0x360000, %r9d                     // LX_IG_BLOB_FILE_OFF
     syscall
     cmp %r12, %rax
     jne 6f

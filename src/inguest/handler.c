@@ -147,6 +147,7 @@ long lx_ig_gate(long nr, long a0, long a1, long a2, long a3, const uint64_t* key
 long lx_ig_wait(long who, long status, long options, long rusage, const uint64_t* key, const uint32_t* no_wait);
 long lx_ig_copy(void* dst, const void* src, unsigned long n);
 long lx_ig_strcpy(char* dst, const char* src, unsigned long max);
+long lx_ig_ticks(void);
 long lx_ig_on_stack(long (*fn)(void*), void* arg, void* top);
 struct lx_fork;
 void lx_ig_vfork(struct lx_fork* v) __attribute__((noreturn));
@@ -219,11 +220,10 @@ void* memset(void* d, int c, unsigned long n) {
     return d;
 }
 
-#define FNV_INIT 1469598103934665603ULL
-static inline uint64_t fnv_step(uint64_t h, unsigned char c) { return (h ^ c) * 1099511628211ULL; }
-static inline uint64_t fnv_finish(uint64_t h, uint32_t n) {
-    h ^= (uint64_t)n << 56;
-    return h ? h : 1;
+/* Which bytes of w are '/': 0x80 in each that is. */
+static inline uint64_t slashes(uint64_t w) {
+    const uint64_t lo = 0x7f7f7f7f7f7f7f7fULL, x = w ^ 0x2f2f2f2f2f2f2f2fULL;
+    return ~(((x & lo) + lo) | x | lo);
 }
 
 struct env {
@@ -332,13 +332,18 @@ static int canonical(const char* p, uint32_t n) {
     if (n == 0 || p[0] != '/') return 0;
     if (n == 1) return 1;
     if (p[n - 1] == '/') return 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (p[i] != '/') continue;
-        const char* c = p + i + 1;
-        const uint32_t left = n - i - 1;
-        if (left == 0 || c[0] == '/') return 0;
-        if (c[0] == '.' && (left == 1 || c[1] == '/')) return 0;
-        if (c[0] == '.' && left >= 2 && c[1] == '.' && (left == 2 || c[2] == '/')) return 0;
+    for (uint32_t at = 0; at < n; at += 8) {
+        uint64_t w;
+        if (at + 8 <= n) __builtin_memcpy(&w, p + at, 8);
+        else w = lx_ig_tail(p + at, n - at);
+        for (uint64_t m = slashes(w); m; m &= m - 1) {
+            const uint32_t i = at + ((uint32_t)__builtin_ctzll(m) >> 3);
+            const char* c = p + i + 1;
+            const uint32_t left = n - i - 1;
+            if (left == 0 || c[0] == '/') return 0;
+            if (c[0] == '.' && (left == 1 || c[1] == '/')) return 0;
+            if (c[0] == '.' && left >= 2 && c[1] == '.' && (left == 2 || c[2] == '/')) return 0;
+        }
     }
     return 1;
 }
@@ -553,6 +558,7 @@ static long self(const struct env* e) {
 struct res {
     uint32_t gn;
     int upn, lon, hn;
+    uint64_t gh;        /* lx_ig_hash(g), once layers() has been over it */
     int plain;          /* g is known to be canonical() */
     int dots;           /* the call's path ended in ".", ".." or a slash: g is a directory, or there is no answer */
     uint32_t dir_check; /* g[0..this) must be the directory that is fst's inode (0: by path) */
@@ -694,6 +700,9 @@ struct lnk { uint32_t end; int hn; char hp[LX_IG_HOST_MAX]; };
 #define IS_LINK (-2)
 #define ABSENT (-3)
 
+static long low_stat(const struct env* e, const struct lx_ig_mount* m, uint64_t gh, uint32_t n,
+                     long dir, const char* name, struct kstat* st);
+
 /* Is guest dir g[0..dn) (in mount m, whose prefix is g[0..skip)) a real
    directory all the way down, as the supervisor's parent walk would find?
    Walks up to the nearest dir it has cached, then checks each step below
@@ -741,7 +750,7 @@ static int dir_verify(const struct env* e, const struct lx_ig_mount* m, const ch
         }
         if (rc != 0) {
             if ((hl = join(hp, m->base, m->base_len, rel, rl)) < 0) return -1;
-            rc = sys(e, NR_newfstatat, AT_FDCWD_, (long)hp, (long)&st, AT_SYMLINK_NOFOLLOW_);
+            rc = low_stat(e, m, lx_ig_hash(g, end), end, AT_FDCWD_, hp, &st);
             if (rc == -ENOENT_ && lk) return ABSENT;
             if (rc != 0) return -1;
         }
@@ -758,22 +767,28 @@ static int dir_verify(const struct env* e, const struct lx_ig_mount* m, const ch
 
 /* Paths the supervisor answers differently: a removed path or one under it,
    a chmod/chown record, a socket placeholder. Also hands back the leaf's
-   parent (position of the last slash, and its hash) for the dir cache.
+   parent (position of the last slash, and its hash) for the dir cache, and
+   the path's own hash.
    0 ok, -1 excepted. */
-static int exc_walk(const struct env* e, const char* g, uint32_t gn, uint32_t* last, uint64_t* last_h) {
-    uint64_t h = FNV_INIT;
+static int exc_walk(const struct env* e, const char* g, uint32_t gn, uint32_t* last, uint64_t* last_h, uint64_t* gh) {
+    uint64_t h = LX_IG_HASH_INIT, w = 0;
     *last = 0;
     *last_h = 0;
-    for (uint32_t i = 0; i < gn; ++i) {
-        if (g[i] == '/' && i > 0) {
-            const uint64_t ph = fnv_finish(h, i);
+    for (uint32_t at = 0; at < gn; at += 8) {
+        const int whole = at + 8 <= gn;
+        if (whole) __builtin_memcpy(&w, g + at, 8);
+        else w = lx_ig_tail(g + at, gn - at);
+        for (uint64_t m = slashes(w); m; m &= m - 1) {
+            const uint32_t bit = (uint32_t)__builtin_ctzll(m) & ~7u, i = at + (bit >> 3);
+            if (i == 0) continue;
+            const uint64_t ph = lx_ig_finish(h, w & ((1ULL << bit) - 1), i);
             if (exc_has(e, ph)) return -1;
             *last = i;
             *last_h = ph;
         }
-        h = fnv_step(h, (unsigned char)g[i]);
+        if (whole) { h = lx_ig_mix(h, w); w = 0; }
     }
-    const uint64_t full = fnv_finish(h, gn);
+    const uint64_t full = *gh = lx_ig_finish(h, w, gn);
     if (exc_has(e, full) || exc_has(e, full ^ LX_IG_LEAF_SALT)) return -1;
     return 0;
 }
@@ -787,7 +802,7 @@ static int layers_quick(const struct env* e, struct res* r) {
     if (!r->plain && !canonical(g, gn)) return -1;
     uint32_t last;
     uint64_t last_h;
-    if (exc_walk(e, g, gn, &last, &last_h) != 0) return -1;
+    if (exc_walk(e, g, gn, &last, &last_h, &r->gh) != 0) return -1;
     const struct lx_ig_mount* m = deepest(e, g, gn);
     if (!m || m->kind == LX_IG_MNT_VIRTUAL) return -1;
     r->m = m;
@@ -828,7 +843,7 @@ static int layers(const struct env* e, struct res* r, struct lnk* lk) {
     if (!r->plain && !canonical(g, gn)) return -1;
     uint32_t last;
     uint64_t last_h;
-    if (exc_walk(e, g, gn, &last, &last_h) != 0) return -1;
+    if (exc_walk(e, g, gn, &last, &last_h, &r->gh) != 0) return -1;
 
     const struct lx_ig_mount* m = deepest(e, g, gn);
     if (!m || m->kind == LX_IG_MNT_VIRTUAL) return -1;
@@ -891,6 +906,48 @@ static int layers(const struct env* e, struct res* r, struct lnk* lk) {
     return 0;
 }
 
+/* -- the image's own files -----------------------------------------------
+
+   The lower layer of an overlay is only ever read: what an lstat of a path in
+   it said once is said again from memory (struct lx_ig_low), "no such name"
+   as well. Only the host's answer is kept. What the guest has changed is in
+   the upper layer, or on record, and that is looked at every time. */
+/* The lstat of the lower layer's file for guest path g[0..n) of hash gh, by
+   the name it has from directory fd `dir`. */
+static long low_stat(const struct env* e, const struct lx_ig_mount* m, uint64_t gh, uint32_t n,
+                     long dir, const char* name, struct kstat* st) {
+    _Static_assert(sizeof(struct kstat) <= sizeof(((struct lx_ig_low*)0)->st), "a stat");
+    const long now = m->kind != LX_IG_MNT_OVERLAY || (e->t->off_ops >> 28 & 1) ? -1 : lx_ig_ticks();
+    if (now < 0) return sys(e, NR_newfstatat, dir, (long)name, (long)st, AT_SYMLINK_NOFOLLOW_);
+    const uint64_t key = lx_ig_mix(gh, lx_ig_hash(m->base, m->base_len));
+    struct lx_ig_low* d;
+    uint32_t s;
+    for (uint32_t k = 0;; ++k) {
+        const int far = k == LX_IG_LOWS_TRIES;
+        d = &e->s->lows[far ? LX_IG_LOWS_NEAR + (key >> 32) % (LX_IG_LOWS - LX_IG_LOWS_NEAR) : (key + k) & (LX_IG_LOWS_NEAR - 1)];
+        s = load_acq(&d->seq);
+        const int good = s && !(s & 1) && (uint32_t)now - d->when < LX_IG_LOW_TTL;
+        if (good && d->key == key && d->len == n) {
+            const uint32_t there = d->there;
+            if (there) move((char*)st, (const char*)d->st, sizeof *st);
+            if (seq_same(&d->seq, s)) return there ? 0 : -ENOENT_;
+        }
+        if (far || !good) break;   /* (nothing goes to a later one while this is free) */
+    }
+    const long rc = sys(e, NR_newfstatat, dir, (long)name, (long)st, AT_SYMLINK_NOFOLLOW_);
+    if ((rc != 0 && rc != -ENOENT_) || (s & 1) ||
+        !__atomic_compare_exchange_n(&d->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return rc;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    d->key = key;
+    d->len = n;
+    d->when = (uint32_t)now;
+    d->there = rc == 0;
+    if (rc == 0) move((char*)d->st, (const char*)st, sizeof *st);
+    __atomic_store_n(&d->seq, s + 2 ? s + 2 : 2, __ATOMIC_RELEASE);
+    return rc;
+}
+
 /* The layer that holds the leaf, as the supervisor's probe picks it (upper
    first), with its lstat. 1: the leaf is in neither layer (its parent is a
    verified real directory, so the supervisor says ENOENT too); 0: found;
@@ -905,7 +962,7 @@ static int pick(const struct env* e, struct res* r) {
         else if (rc != -ENOENT_) return -1;
     }
     if (rc != 0) {
-        rc = sys(e, NR_newfstatat, AT_FDCWD_, (long)r->lo, (long)&r->st, AT_SYMLINK_NOFOLLOW_);
+        rc = low_stat(e, r->m, r->gh, r->gn, AT_FDCWD_, r->lo, &r->st);
         if (rc == -ENOENT_) return 1;
         if (rc != 0) return -1;
     }
@@ -1269,9 +1326,9 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         struct lx_ig_fd ent;
         struct kstat st;
         uint32_t last;
-        uint64_t last_h;
+        uint64_t last_h, gh;
         if (fd_node(e, dirfd, &ent, &st) == 0) {
-            if (exc_walk(e, ent.path, ent.len, &last, &last_h) != 0) return FALLBACK;
+            if (exc_walk(e, ent.path, ent.len, &last, &last_h, &gh) != 0) return FALLBACK;
             guest_meta(e, ent.path, ent.len, &st);
             return table_unchanged(e) && lx_ig_copy((void*)buf, &st, sizeof st) == 0 ? 0 : FALLBACK;
         }
@@ -1304,11 +1361,12 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         if (nl <= 0 || nl >= (long)sizeof nm - 1) return FALLBACK;
         nm[nl] = 0;
         for (long i = 0; i < nl; ++i) if (nm[i] == '/') return FALLBACK;
-        const long rc = sys(e, NR_newfstatat, dirfd, (long)nm, (long)&r.st, AT_SYMLINK_NOFOLLOW_);
+        const long rc = r.upn < 0 ? low_stat(e, r.m, r.gh, r.gn, dirfd, nm, &r.st)
+                                  : sys(e, NR_newfstatat, dirfd, (long)nm, (long)&r.st, AT_SYMLINK_NOFOLLOW_);
         if (rc == -ENOENT_ && r.upn >= 0) {
             /* not in the upper copy: the lower decides (the supervisor's order) */
             r.hp = r.lo; r.hn = r.lon;
-            const long r2 = sys(e, NR_newfstatat, AT_FDCWD_, (long)r.lo, (long)&r.st, AT_SYMLINK_NOFOLLOW_);
+            const long r2 = low_stat(e, r.m, r.gh, r.gn, AT_FDCWD_, r.lo, &r.st);
             if (r2 == -ENOENT_) return table_unchanged(e) ? -ENOENT_ : FALLBACK;
             if (r2 != 0) return FALLBACK;
         } else if (rc == -ENOENT_) {
@@ -1961,8 +2019,8 @@ static int fd_node(const struct env* e, long fd, struct lx_ig_fd* ent, struct ks
 static long open_node(const struct env* e, const struct res* r, uint32_t node, long flags, long tg) {
     if (flags & (O_PATH_ | O_DIRECTORY_ | O_EXCL_)) return FALLBACK;
     uint32_t last;
-    uint64_t last_h;
-    if (exc_walk(e, r->g, r->gn, &last, &last_h) != 0) return FALLBACK;
+    uint64_t last_h, gh;
+    if (exc_walk(e, r->g, r->gn, &last, &last_h, &gh) != 0) return FALLBACK;
     struct evh ev;
     if (!table_unchanged(e) || ev_reserve(e, &ev) != 0) return FALLBACK;
     struct kstat st;
@@ -2376,7 +2434,7 @@ static int emit(struct ucur* c, const char* name, uint64_t ino, uint8_t type) {
 /* Walk the merged listing from where c stands until the buffer is full,
    the target is reached, or the end. 0 ok, -1 fault, -2 can't (fall back). */
 static int union_walk(const struct env* e, struct lx_ig_union* u, long fd, struct ucur* c) {
-    char scratch[4096] __attribute__((aligned(8)));
+    char scratch[16384] __attribute__((aligned(8)));
     int stop = 0;
     while (!stop && c->phase < 4) {
         if (c->phase < 2) {
@@ -2402,30 +2460,69 @@ static int union_walk(const struct env* e, struct lx_ig_union* u, long fd, struc
             }
         }
         int rc = 0;
-        for (;;) {
-            if (sys(e, NR_lseek, dfd, *koff, 0 /*SET*/, 0) < 0) { rc = -2; break; }
-            const long n = sys(e, NR_getdents64, dfd, (long)scratch, sizeof scratch, 0);
+        /* What is handed out of a block is fixed up where it is, and goes to
+           the caller in one piece: scratch[run..run+run_n). */
+        long run = 0, run_n = 0;
+        /* (each read leaves off where the next is to go on) */
+        if (sys(e, NR_lseek, dfd, *koff, 0 /*SET*/, 0) < 0) rc = -2;
+        while (rc == 0) {
+            /* no more than there is room for: an entry is as long there as
+               here, and what doesn't fit would be read again next time */
+            const uint64_t room = c->cap ? c->cap - c->out : sizeof scratch;
+            const long n = sys(e, NR_getdents64, dfd, (long)scratch, (long)(room < sizeof scratch ? room : sizeof scratch), 0);
+            if (n == -EINVAL_ && c->cap) {
+                /* (one the upper has too needs no room: with none handed out yet that matters) */
+                if (c->phase == 3 && c->out == 0) { rc = -2; break; }
+                c->full = 1;
+                stop = 1;
+                break;
+            }
             if (n < 0) { rc = -2; break; }
             if (n == 0) { c->phase++; break; }
             long at = 0;
             while (at < n) {
-                const struct kdirent* d = (const struct kdirent*)(scratch + at);
-                at += d->reclen;
-                if (dot_or_dotdot(d->name) || hidden_name(d->name)) { *koff = d->off; continue; }
-                if (c->phase == 3 && bloom_may(u, d->name)) {
+                struct kdirent* d = (struct kdirent*)(scratch + at);
+                const long here = at;
+                const uint32_t rl = d->reclen;
+                const int64_t next = d->off;
+                at += rl;
+                int skip = d->name[0] == '.' && (dot_or_dotdot(d->name) || hidden_name(d->name));
+                if (!skip && c->phase == 3 && bloom_may(u, d->name)) {
                     struct kstat st;
                     const long r2 = sys(e, NR_newfstatat, fd, (long)d->name, (long)&st, AT_SYMLINK_NOFOLLOW_);
-                    if (r2 == 0) { *koff = d->off; continue; }   /* the upper has it */
-                    if (r2 != -ENOENT_) { rc = -2; goto layer_done; }
+                    if (r2 != 0 && r2 != -ENOENT_) { rc = -2; goto layer_done; }
+                    skip = r2 == 0;   /* the upper has it */
                 }
-                uint64_t ino = d->ino;
-                const uint8_t t = fold_type(e, dfd, d, &ino);
-                const int k = emit(c, d->name, ino, t);
-                if (k < 0) { rc = -1; goto layer_done; }
-                if (k == 0) { stop = 1; goto layer_done; }
-                if (c->phase == 2) bloom_add(u, d->name);
-                *koff = d->off;
+                if (skip) {
+                    if (run_n && lx_ig_copy((void*)(c->buf + c->out), scratch + run, (unsigned long)run_n) != 0) { rc = -1; goto layer_done; }
+                    c->out += (uint64_t)run_n;
+                    run_n = 0;
+                    *koff = next;
+                    continue;
+                }
+                if (!c->cap) {
+                    if (c->cum >= c->target) { stop = 1; goto layer_done; }
+                } else {
+                    uint64_t ino = d->ino;
+                    d->type = fold_type(e, dfd, d, &ino);
+                    d->ino = ino ? ino : c->pos + 1;
+                    d->off = (int64_t)(c->cum + rl);
+                    /* nothing of ours after the name */
+                    char* p = scratch + here;
+                    uint32_t k = rl > 27 ? rl - 8 : 19;
+                    while (k < rl && p[k]) ++k;
+                    while (k < rl) p[k++] = 0;
+                    if (!run_n) run = here;
+                    run_n += rl;
+                }
+                c->cum += rl;
+                c->pos += 1;
+                if (c->phase == 2 && u->lino) bloom_add(u, d->name);
+                *koff = next;
             }
+            if (run_n && lx_ig_copy((void*)(c->buf + c->out), scratch + run, (unsigned long)run_n) != 0) { rc = -1; break; }
+            c->out += (uint64_t)run_n;
+            run_n = 0;
         }
     layer_done:
         if (dfd != fd) {
@@ -2488,7 +2585,7 @@ static void ucur_store(struct lx_ig_union* u, const struct ucur* c) {
 }
 static void ucur_rewind(struct ucur* c, struct lx_ig_union* u) {
     c->phase = 0; c->pos = 0; c->cum = 0; c->ukoff = 0; c->lkoff = 0;
-    zero(u->bloom, sizeof u->bloom);
+    if (u->lino) zero(u->bloom, sizeof u->bloom);   /* (nothing to look up in it without a second layer) */
 }
 
 static long union_getdents(const struct env* e, long fd, const struct lx_ig_fd* ent, uint64_t buf, uint64_t cap) {
@@ -2553,12 +2650,12 @@ static long do_getdents(const struct env* e, uint64_t* f) {
         struct lx_ig_union* u = union_alloc(e, fd);
         if (u) {
             struct ucur c;
-            ucur_rewind(&c, u);
-            ucur_store(u, &c);
             move(u->lower, r.lo, (unsigned long)r.lon + 1);
             u->lolen = (uint32_t)r.lon;
             u->ldev = lst.dev;
             u->lino = lst.ino;
+            ucur_rewind(&c, u);
+            ucur_store(u, &c);
             ent.flags = (uint8_t)((ent.flags | LX_IG_FD_UNION) & ~LX_IG_FD_BYSUP);
             ent.ref = (uint32_t)(u - e->u) + 1;
             (void)fd_write(e, fd, &ent);

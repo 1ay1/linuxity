@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 13                                // LX_IG_VERSION
+    .word 14                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -275,7 +275,29 @@ lx_ig_copy:
     ret
     .globl lx_ig_strcpy
 lx_ig_strcpy:
+    // (as the x86-64 one)
     mov x3, #0
+    mov x9, #0x0101010101010101
+3:  add x5, x3, #8
+    cmp x5, x2
+    b.hi 1f
+    add x6, x1, x3
+    and x6, x6, #4095
+    cmp x6, #4088
+    b.hi 4f
+    ldr x6, [x1, x3]
+    sub x7, x6, x9
+    bic x7, x7, x6
+    tst x7, #0x8080808080808080
+    b.ne 1f
+    str x6, [x0, x3]
+    mov x3, x5
+    b 3b
+4:  ldrb w4, [x1, x3]
+    strb w4, [x0, x3]
+    cbz w4, 2f
+    add x3, x3, #1
+    b 3b
 1:  cmp x3, x2
     b.hs 2f
     ldrb w4, [x1, x3]
@@ -284,6 +306,15 @@ lx_ig_strcpy:
     add x3, x3, #1
     b 1b
 2:  mov x0, x3
+    ret
+// long lx_ig_ticks(void): 2048 a second (see the x86-64 file)
+    .globl lx_ig_ticks
+lx_ig_ticks:
+    mrs x1, cntfrq_el0
+    mrs x0, cntvct_el0
+    lsr x1, x1, #11
+    cbz x1, lx_ig_fault_ret
+    udiv x0, x0, x1
     ret
 lx_ig_guard_end:
 lx_ig_fault_ret:
@@ -419,7 +450,7 @@ lx_ig_boot_probe:
     // the counters
     add x0, x11, #0x360, lsl #12            // LX_IG_STATS_OFF
     mov x9, x0
-    mov x1, #0x40000                        // LX_IG_STATS_SIZE
+    mov x1, #0xa0000                        // LX_IG_STATS_SIZE
     mov x2, #3
     mov x4, x12
     mov x5, #0x2c0000
@@ -432,7 +463,7 @@ lx_ig_boot_probe:
     mov x2, #5
     mov x3, #0x12                           // PRIVATE | FIXED
     mov x4, x12
-    mov x5, #0x300000                       // LX_IG_BLOB_FILE_OFF
+    mov x5, #0x360000                       // LX_IG_BLOB_FILE_OFF
     svc #0
     cmp x0, x11
     b.ne 11f
