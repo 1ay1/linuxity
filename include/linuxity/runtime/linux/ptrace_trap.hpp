@@ -669,7 +669,7 @@ public:
                 // glibc's posix_spawn and subprocess use) reports CLONE too.
                 // And a CLONE_THREAD whose exit signal is SIGCHLD says FORK.
                 const bool is_thread = np && (event == PTRACE_EVENT_CLONE || thread_clone_.erase(w)) &&
-                                       !gone && tgid_of(child) == host_tgid_of(w);
+                                       !gone && in_group(child, host_tgid_of(w));
                 if (np && !gone) colo_.at_fork(w, child, is_thread);
                 if (gone) {
                 } else if (np && !is_thread) {
@@ -1177,7 +1177,7 @@ public:
     // The filters each task has installed, or inherited (guest_filter.hpp).
     std::unordered_map<::pid_t, GuestFilters> filters_;
     void filters_inherit(::pid_t from, ::pid_t to) {
-        if (!sys_actions_.empty() && tgid_of(to) == to) {
+        if (!sys_actions_.empty() && in_group(to, to)) {
             const auto it = sys_actions_.find(host_tgid_of(from));
             if (it != sys_actions_.end()) { const SysAction a = it->second; sys_actions_[to] = a; }
             else sys_actions_.erase(to);
@@ -3522,11 +3522,7 @@ public:
         if (!zombies_.empty()) {
             if (ig_table_ && !ig_table_->take_waited([this](std::int32_t g) { zombies_due_.push_back(g); }))
                 zombie_sweep_at_ = {};
-            const auto gone = [](::pid_t host) {
-                char p[32];
-                std::snprintf(p, sizeof p, "/proc/%d", static_cast<int>(host));
-                return ::access(p, F_OK) != 0;
-            };
+            const auto gone = [](::pid_t host) { return ::kill(host, 0) != 0 && errno == ESRCH; };
             using Clock = std::chrono::steady_clock;
             const auto now = zombies_.size() > 8 ? Clock::now() : Clock::time_point{};
             if (zombies_.size() <= 8 || now >= zombie_sweep_at_) {
@@ -3712,12 +3708,9 @@ public:
         return out;
     }
 
-    // A new thread `child` in the same process as `creator`. A clone that
-    // made a separate process (no CLONE_THREAD) isn't one.
+    // A new thread `child` in the same process as `creator` (in_group() said so).
     void note_thread(::pid_t creator, ::pid_t child) {
         const ::pid_t tg = host_tgid_of(creator);
-        const ::pid_t ctg = tgid_of(child);
-        if (ctg > 0 && ctg != tg) return;
         tgid_cache_[child] = tg;
         ig_bar_wait(tg);
         if (ig_table_) ig_table_->add_thread(child, gpid_of(child));
@@ -4995,7 +4988,7 @@ private:
                 if (np) filters_inherit(w, child);
                 release_newborn(child);
                 const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
-                                       tgid_of(child) == host_tgid_of(w);
+                                       in_group(child, host_tgid_of(w));
                 if (np && !is_thread) {
                     const std::int32_t gppid = gpid_of(host_tgid_of(w));
                     set_parent(gpid_of(child), gppid);
@@ -5214,6 +5207,12 @@ private:
 
     // A host task's thread-group id, from /proc. Returns 0 when unknown.
     [[nodiscard]] static ::pid_t tgid_of(::pid_t tid) { return status_field(tid, "Tgid:"); }
+    // Is it `tgid`? Signal 0 asks the kernel just that, without /proc writing
+    // out a whole status file for one number.
+    [[nodiscard]] static bool in_group(::pid_t tid, ::pid_t tgid) {
+        if (::syscall(SYS_tgkill, tgid, tid, 0) == 0) return true;
+        return errno != ESRCH && tgid_of(tid) == tgid;
+    }
 
     // When a process dies the kernel hands its children to the nearest
     // subreaper, or init. The host already did that (prctl is forwarded),
@@ -5225,7 +5224,8 @@ private:
         for (const std::int32_t child : node.mapped()) {
             if (const auto it = gppid_.find(child); it == gppid_.end() || it->second != dead || child == dead) continue;
             const ::pid_t host = host_tid_of(child);
-            if (host <= 0) continue;
+            // (reaped long ago: a shell leaves one of these per command it ran)
+            if (host <= 0 || (!tasks_.count(host) && !zombies_.count(child))) continue;
             const ::pid_t hp = status_field(host, "PPid:");
             if (hp <= 0) continue;   // gone already
             std::int32_t np = known_gpid_of(hp);

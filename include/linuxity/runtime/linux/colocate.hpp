@@ -156,8 +156,10 @@ public:
             // it spreads out from here: neither stays, whatever the new one was born with
             info_[parent].threaded = true;
             ci.threaded = true;
-            (void)release(parent);
-            if (!ci.own && narrowed(child)) widen(child);
+            // (one of a process that had threads already, and so was not held:
+            // it has everyone's mask, and nothing to ask)
+            const bool held = release(parent);
+            if (!ci.own && (held || !pi.threaded) && narrowed(child)) widen(child);
             return;
         }
         if (ci.own) return;
