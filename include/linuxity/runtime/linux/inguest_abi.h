@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 11u
+#define LX_IG_VERSION 12u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -42,7 +42,7 @@
 #define LX_IG_TABLE_OFF   0xa0000ULL   /* r--, MAP_SHARED; what is before it is the process's own */
 #define LX_IG_TABLE_SIZE  0x2c0000ULL
 #define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED */
-#define LX_IG_STATS_SIZE  0x20000ULL
+#define LX_IG_STATS_SIZE  0x40000ULL
 #define LX_IG_VDIRS       4096u   /* (in the shared page) */
 #define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + LX_IG_STATS_SIZE)
 /* The table file: the table, the stats page, then the blob's code, so a
@@ -80,7 +80,7 @@
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    7u
+#define LX_IG_STUB_ABI    8u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -143,13 +143,15 @@ struct lx_ig_dir {
     uint16_t no_upper;  /* the dir isn't in the upper layer: neither is anything in it */
 };
 
-/* A process's cwd, by host tgid (the blob asks getpid with its key). The
-   supervisor writes it at every trap that may change it. */
+/* A process's cwd, by host tgid (the blob asks getpid with its key), with no
+   link in it. The supervisor makes and drops the slots. The process writes its
+   own at a chdir it does itself, the supervisor at one that trapped and when
+   the directory is renamed; `seq` made odd is the lock between them. */
 struct lx_ig_cwd {
     uint32_t seq;    /* seqlock */
     int32_t  tgid;   /* 0: free */
     uint32_t len;
-    uint32_t pad;
+    uint32_t shared; /* the cwd is another process's too (CLONE_FS): the supervisor's alone, len 0 */
     char path[LX_IG_CWD_MAX];
 };
 
@@ -201,6 +203,7 @@ struct lx_ig_table {
     uint32_t host_nodes; /* bit per file of host_node()'s (handler.c), in its order:
                             the name leads to the host's own file, and an open of
                             it is just that; and LX_IG_NO_SELINUX */
+    uint32_t thread_ok;  /* the host has clone3 and lets anybody call it */
     /* every exc hash sets bit (h & mask) and (h >> 32 & mask): a path no
        exception can match is ruled out without touching exc[] */
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
@@ -208,8 +211,7 @@ struct lx_ig_table {
        long as none of them needn't be hashed to know that it has none */
     uint64_t leaf_lens[8];
     struct lx_ig_mount mounts[LX_IG_MAX_MOUNTS];
-    struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
-    char pad1[15848];   /* dirs, exc and own start on 64 KB */
+    char pad1[19936];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
     struct lx_ig_own own[LX_IG_OWN_SLOTS];
@@ -221,14 +223,14 @@ struct lx_ig_table {
    number by another thread can't be mistaken for it. */
 struct lx_ig_ev {
     uint32_t seq;   /* = index + 1 once the entry is complete */
-    uint8_t  op;    /* OPEN: fd is now path; CLOSE: fd is gone */
+    uint8_t  op;    /* OPEN: fd is now path; CLOSE: fd is gone; CHDIR: see stats.cwds */
     uint8_t  flags; /* the fd map flags it got */
     uint16_t len;
     int32_t  fd;
     uint32_t pad;
     char path[LX_IG_FD_PATH];
 };
-enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 3 };
+enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 3, LX_IG_EV_CHDIR = 4 };
 
 /* One of the stacks. `frame` says whose it is: 0 nobody's, else an address on
    the taker's own stack. No signal handler runs on a thread that has one: one
@@ -403,6 +405,7 @@ struct lx_ig_stats {
     uint32_t names_wr, names_rd;         /* names[]: taken (blob), on record (supervisor) */
     struct lx_ig_name names[LX_IG_NAMES];
     struct lx_ig_vdir vdirs[LX_IG_VDIRS];
+    struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
 };
 
 /* At offset 0 of the blob; offsets are from the blob start. */

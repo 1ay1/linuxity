@@ -76,7 +76,8 @@ enum {
     NR_set_tid_address = 218, NR_getcwd = 79, NR_ioctl = 16, NR_pread64 = 17,
     NR_prlimit64 = 302, NR_wait4 = 61, NR_set_robust_list = 273, NR_rseq = 334, NR_clone = 56, NR_fork = 57, NR_mkdir = 83, NR_mkdirat = 258, NR_unlink = 87, NR_unlinkat = 263,
     NR_fchmod = 91, NR_fchown = 93, NR_statfs = 137, NR_utimensat = 280, NR_fgetxattr = 193, NR_flistxattr = 196,
-    NR_vfork = 58, NR_clone3 = 435, NR_nanosleep = 35,
+    NR_vfork = 58, NR_clone3 = 435, NR_nanosleep = 35, NR_chdir = 80, NR_fchdir = 81,
+    NR_kill = 62, NR_tkill = 200, NR_tgkill = 234,
 };
 struct kstat {
     uint64_t dev, ino, nlink;
@@ -106,7 +107,8 @@ enum {
     NR_set_tid_address = 96, NR_getcwd = 17, NR_ioctl = 29, NR_pread64 = 67,
     NR_prlimit64 = 261, NR_wait4 = 260, NR_set_robust_list = 99, NR_rseq = 293, NR_clone = 220, NR_fork = -10, NR_mkdir = -7, NR_mkdirat = 34, NR_unlink = -9, NR_unlinkat = 35,
     NR_fchmod = 52, NR_fchown = 55, NR_statfs = 43, NR_utimensat = 88, NR_fgetxattr = 10, NR_flistxattr = 13,
-    NR_vfork = -11, NR_clone3 = 435, NR_nanosleep = 101,
+    NR_vfork = -11, NR_clone3 = 435, NR_nanosleep = 101, NR_chdir = 49, NR_fchdir = 50,
+    NR_kill = 129, NR_tkill = 130, NR_tgkill = 131,
 };
 struct kstat {
     uint64_t dev, ino;
@@ -146,6 +148,7 @@ long lx_ig_strcpy(char* dst, const char* src, unsigned long max);
 long lx_ig_on_stack(long (*fn)(void*), void* arg, void* top);
 struct lx_fork;
 void lx_ig_vfork(struct lx_fork* v) __attribute__((noreturn));
+long lx_ig_thread(void* args, unsigned long size, const uint64_t* key);
 
 #define FALLBACK LX_IG_FALLBACK
 
@@ -533,6 +536,8 @@ static long self(const struct env* e) {
 struct res {
     uint32_t gn;
     int upn, lon, hn;
+    int plain;          /* g is known to be canonical() */
+    int dots;           /* the call's path ended in ".", ".." or a slash: g is a directory, or there is no answer */
     uint32_t dir_check; /* g[0..this) must be the directory that is fst's inode (0: by path) */
     int fd_upper;       /* the dirfd is the upper copy of its directory */
     int no_upper;       /* the leaf's parent is not in the upper layer */
@@ -551,6 +556,22 @@ struct res {
 
 static int fd_current(const struct env* e, long fd, struct lx_ig_fd* ent, const struct kstat* fst);
 static int fd_node(const struct env* e, long fd, struct lx_ig_fd* ent, struct kstat* st);
+static int undot(const struct env* e, struct res* r, uint32_t n, uint32_t phys);
+
+/* The calling process's slot of the cwd table, or 0. */
+static struct lx_ig_cwd* cwd_slot(const struct env* e, long tg) {
+    const uint32_t start = (uint32_t)tg & (LX_IG_CWD_SLOTS - 1);
+    for (uint32_t k = 0; k < LX_IG_CWD_SLOTS; ++k) {
+        struct lx_ig_cwd* c = &e->s->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
+        const int32_t t = __atomic_load_n(&c->tgid, __ATOMIC_ACQUIRE);
+        if (t == (int32_t)tg) return c;
+        if (t == 0) break;
+    }
+    return 0;
+}
+static int cwd_same(const struct lx_ig_cwd* cw, uint32_t s1, long tg) {
+    return seq_same(&cw->seq, s1) && __atomic_load_n(&cw->tgid, __ATOMIC_ACQUIRE) == (int32_t)tg;
+}
 
 /* The guest path the call names, made absolute, in r->g. `by_fd` lets an
    empty path mean the fd itself (then r->fst is that fd's stat and the
@@ -558,6 +579,9 @@ static int fd_node(const struct env* e, long fd, struct lx_ig_fd* ent, struct ks
 static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by_fd, struct res* r) {
     char* g = r->g;
     long n = 0;
+    uint32_t phys = 0;
+    r->plain = 0;
+    r->dots = 0;
     r->dir_check = 0;
     r->fd_upper = 0;
     r->fd_copy = 0;
@@ -603,18 +627,13 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
         g[lead - 1] = '/';
         n += lead;
         r->dir_check = dl;
+        r->gn = (uint32_t)n;
+        return 0;
     } else if (g[0] != '/') {
         if (dirfd != AT_FDCWD_) return -1;
         const long tg = self(e);
         if (tg <= 0) return -1;
-        const struct lx_ig_cwd* cw = 0;
-        const uint32_t start = (uint32_t)tg & (LX_IG_CWD_SLOTS - 1);
-        for (uint32_t k = 0; k < LX_IG_CWD_SLOTS; ++k) {
-            const struct lx_ig_cwd* c = &e->t->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
-            const int32_t t = __atomic_load_n(&c->tgid, __ATOMIC_ACQUIRE);
-            if (t == (int32_t)tg) { cw = c; break; }
-            if (t == 0) break;
-        }
+        const struct lx_ig_cwd* const cw = cwd_slot(e, tg);
         if (!cw) return -1;
         const uint32_t s1 = load_acq(&cw->seq);
         const uint32_t cl = cw->len;
@@ -625,10 +644,12 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
         move(g, cw->path, cl);
         g[lead - 1] = '/';
         n += lead;
-        if (!seq_same(&cw->seq, s1) || __atomic_load_n(&cw->tgid, __ATOMIC_ACQUIRE) != (int32_t)tg)
-            return -1;
+        if (!cwd_same(cw, s1, tg)) return -1;
+        phys = cl == 1 ? 0 : cl;
     }
     r->gn = (uint32_t)n;
+    r->plain = 1;
+    if (__builtin_expect(!canonical(g, (uint32_t)n), 0)) return undot(e, r, (uint32_t)n, phys);
     return 0;
 }
 
@@ -746,7 +767,7 @@ static int exc_walk(const struct env* e, const char* g, uint32_t gn, uint32_t* l
 static int layers_quick(const struct env* e, struct res* r) {
     const char* g = r->g;
     const uint32_t gn = r->gn;
-    if (!canonical(g, gn)) return -1;
+    if (!r->plain && !canonical(g, gn)) return -1;
     uint32_t last;
     uint64_t last_h;
     if (exc_walk(e, g, gn, &last, &last_h) != 0) return -1;
@@ -787,7 +808,7 @@ static int layers_quick(const struct env* e, struct res* r) {
 static int layers(const struct env* e, struct res* r, struct lnk* lk) {
     const char* g = r->g;
     const uint32_t gn = r->gn;
-    if (!canonical(g, gn)) return -1;
+    if (!r->plain && !canonical(g, gn)) return -1;
     uint32_t last;
     uint64_t last_h;
     if (exc_walk(e, g, gn, &last, &last_h) != 0) return -1;
@@ -1077,18 +1098,88 @@ static int resolve(const struct env* e, struct res* r, int follow) {
            recorded path has not been checked yet: the supervisor's) */
         if (la == ABSENT) {
             r->dir_gone = 1;
-            if (r->dir_check) return -1;
+            if (r->dir_check || r->dots) return -1;
             return r->unpriv && !caller_may_walk(e, r->g, (uint32_t)r->gn) ? -1 : 1;
         }
         if (la != 0) return -1;
         const int pk = pick(e, r);
         if (pk < 0) return pk;
         if (r->unpriv && !caller_may_walk(e, r->g, (uint32_t)r->gn)) return -1;
+        if (pk > 0 && r->dots) return -1;
         if (pk > 0 || !follow || (r->st.mode & S_IFMT_) != S_IFLNK_) return pk;
         r->leaf_link = 1;
         if (expand(e, r, (uint32_t)r->gn, r->hp, r->hn) != 0) return -1;
     }
     return -1;   /* a long chain (or a loop): the supervisor counts */
+}
+
+static int may_walk(const struct env* e);
+
+/* r->g[0..*o) must be a directory the caller may search: put the place it
+   really is there instead. */
+__attribute__((noinline)) static int settle(const struct env* e, struct res* r, uint32_t* o) {
+    struct res q;
+    q.gn = *o ? *o : 1;
+    q.g[0] = '/';
+    move(q.g, r->g, *o);
+    q.g[q.gn] = 0;
+    q.plain = 1;
+    q.dots = 1;
+    q.dir_check = 0;
+    q.fd_upper = 0;
+    q.fd_copy = 0;
+    q.unpriv = !may_walk(e);
+    if (resolve(e, &q, 1) != 0 || (q.st.mode & S_IFMT_) != S_IFDIR_) return -1;
+    if (q.unpriv) {
+        guest_meta(e, q.g, q.gn, &q.st);
+        if (!caller_may(e, &q.st, 1, 0)) return -1;
+    }
+    *o = q.gn == 1 ? 0 : q.gn;
+    move(r->g, q.g, *o);
+    return 0;
+}
+
+/* r->g[0..n) has a ".", a "..", a double slash or one at its end: make it
+   the plain path to the same thing. ".." is the parent of the directory
+   before it as the kernel's walk finds that one, through any links; of
+   g[0..phys), the cwd, there are none to follow. A "." that more follows
+   says nothing, one at the end that the name is a directory. 0 ok, -1 fall
+   back. */
+__attribute__((noinline)) static int undot(const struct env* e, struct res* r, uint32_t n, uint32_t phys) {
+    char in[LX_IG_PATH_MAX];
+    char* const g = r->g;
+    if (n >= LX_IG_PATH_MAX) return -1;
+    move(in, g, n);
+    const int strict = !may_walk(e);
+    uint32_t o = phys, real = phys, i = phys;   /* g[0..o): so far ("" is the root); g[0..real): no link in it */
+    int dir = 0;
+    while (i < n) {
+        while (i < n && in[i] == '/') ++i;
+        if (i == n) { dir = 1; break; }
+        const uint32_t s = i;
+        while (i < n && in[i] != '/') ++i;
+        const uint32_t l = i - s;
+        if (l == 1 && in[s] == '.') { dir = 1; continue; }
+        if (l == 2 && in[s] == '.' && in[s + 1] == '.') {
+            if ((strict || o != real) && settle(e, r, &o) != 0) return -1;
+            while (o > 0 && g[o - 1] != '/') --o;   /* "/.." is "/" */
+            if (o > 0) --o;
+            real = o;
+            dir = 1;
+            continue;
+        }
+        if (o + 1 + l + 1 >= LX_IG_PATH_MAX) return -1;
+        g[o++] = '/';
+        move(g + o, in + s, l);
+        o += l;
+        dir = 0;
+    }
+    if (dir && o != real && settle(e, r, &o) != 0) return -1;
+    if (o == 0) g[o++] = '/';
+    g[o] = 0;
+    r->gn = o;
+    r->dots = dir;
+    return 0;
 }
 
 /* An fd's recorded path was right when it was written (its gen). Something
@@ -1103,6 +1194,8 @@ static int fd_current(const struct env* e, long fd, struct lx_ig_fd* ent, const 
     move(r.g, ent->path, ent->len);
     r.g[ent->len] = 0;
     r.gn = ent->len;
+    r.plain = 0;
+    r.dots = 0;
     r.dir_check = 0;
     r.fd_upper = 0;
     r.fd_copy = 0;
@@ -2402,14 +2495,7 @@ static long do_getcwd(const struct env* e, uint64_t* f) {
     const uint64_t buf = ARG(f, 0), cap = ARG(f, 1);
     const long tg = self(e);
     if (tg <= 0) return FALLBACK;
-    const struct lx_ig_cwd* cw = 0;
-    const uint32_t start = (uint32_t)tg & (LX_IG_CWD_SLOTS - 1);
-    for (uint32_t k = 0; k < LX_IG_CWD_SLOTS; ++k) {
-        const struct lx_ig_cwd* c = &e->t->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
-        const int32_t t = __atomic_load_n(&c->tgid, __ATOMIC_ACQUIRE);
-        if (t == (int32_t)tg) { cw = c; break; }
-        if (t == 0) break;
-    }
+    const struct lx_ig_cwd* const cw = cwd_slot(e, tg);
     if (!cw) return FALLBACK;
     const uint32_t s1 = load_acq(&cw->seq);
     const uint32_t cl = cw->len;
@@ -2418,10 +2504,12 @@ static long do_getcwd(const struct env* e, uint64_t* f) {
     struct res r;
     move(out, cw->path, cl);
     out[cl] = 0;
-    if (!seq_same(&cw->seq, s1) || __atomic_load_n(&cw->tgid, __ATOMIC_ACQUIRE) != (int32_t)tg) return FALLBACK;
+    if (!cwd_same(cw, s1, tg)) return FALLBACK;
     if (cap < (uint64_t)cl + 1) return table_unchanged(e) ? -ERANGE_ : FALLBACK;
     move(r.g, out, (unsigned long)cl + 1);
     r.gn = cl;
+    r.plain = 0;
+    r.dots = 0;
     r.dir_check = 0;
     r.fd_upper = 0;
     r.fd_copy = 0;
@@ -2432,6 +2520,47 @@ static long do_getcwd(const struct env* e, uint64_t* f) {
     if (!table_unchanged(e)) return FALLBACK;
     if (lx_ig_copy((void*)buf, out, (unsigned long)cl + 1) != 0) return FALLBACK;
     return (long)cl + 1;
+}
+
+/* chdir, fchdir: the process goes there on the host as well, and its slot of
+   the cwd table says so. The supervisor is told to look at the slot; no path
+   goes with the event, so one that is read late or twice says nothing old. */
+static long do_chdir(const struct env* e, uint64_t* f, long nr) {
+    const long tg = owner(e);
+    if (!tg) return FALLBACK;
+    struct res r;
+    const int by_fd = nr == NR_fchdir;
+    if (guest_path(e, by_fd ? (long)(int)ARG(f, 0) : AT_FDCWD_, by_fd ? 0 : ARG(f, 0), by_fd, &r) != (by_fd ? 2 : 0) || r.fd_copy)
+        return FALLBACK;
+    const int root = may_walk(e);
+    r.unpriv = !by_fd && !root;
+    const int rs = resolve(e, &r, 1);
+    if (rs < 0) return FALLBACK;
+    if (rs > 0) return !by_fd && table_unchanged(e) ? -ENOENT_ : FALLBACK;
+    if ((r.st.mode & S_IFMT_) != S_IFDIR_ || r.gn >= LX_IG_CWD_MAX) return FALLBACK;
+    if (by_fd && (r.st.dev != r.fst.dev || r.st.ino != r.fst.ino)) return FALLBACK;
+    if (!root) {
+        struct kstat gs = r.st;
+        guest_meta(e, r.g, r.gn, &gs);
+        if (!caller_may(e, &gs, 1, 0)) return FALLBACK;
+    }
+    struct lx_ig_cwd* const cw = cwd_slot(e, tg);
+    if (!cw || load_acq(&cw->shared)) return FALLBACK;
+    struct evh ev;
+    if (ev_reserve(e, &ev) != 0) return FALLBACK;
+    uint32_t s = load_acq(&cw->seq);
+    int went = 0;
+    /* (odd: another thread is at it) */
+    if (!(s & 1) && __atomic_compare_exchange_n(&cw->seq, &s, s + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        went = sys(e, NR_chdir, (long)r.hp, 0, 0, 0) == 0 && table_unchanged(e);
+        if (went) {
+            cw->len = r.gn;
+            move(cw->path, r.g, r.gn);
+        }
+        __atomic_store_n(&cw->seq, s + 2, __ATOMIC_RELEASE);
+    }
+    ev_commit(e, &ev, tg, went ? LX_IG_EV_CHDIR : LX_IG_EV_NOOP, went ? 0 : -1, 0);
+    return went ? 0 : FALLBACK;   /* (there on the host only: the supervisor does it over) */
 }
 
 /* pread at offset 0 is the supervisor's to see, for a file it writes anew
@@ -2483,18 +2612,20 @@ static long do_ident(const struct env* e, long nr) {
     else if (nr == NR_getuid) r = p->uid;
     else if (nr == NR_geteuid) r = p->euid;
     else if (nr == NR_getgid) r = p->gid;
-    else if (nr == NR_getegid) r = p->egid;
-    else {
-        /* set_tid_address: the supervisor only answers it, with the
-           caller's tid; the first thread's is the pid */
-        if (sys(e, NR_gettid, 0, 0, 0, 0) != tg) return FALLBACK;
-        r = p->pid;
-    }
+    else r = p->egid;
     if (!load_acq(&p->ids_ok)) return FALLBACK;
     return r;
 }
 
 static long do_gettid(const struct env* e);
+/* set_tid_address: the kernel is to know, whichever thread asks: one that is
+   detached has it forget the word (0) before its stack goes, which would be
+   written to when the thread is gone, whoever has that memory by then. */
+static long do_set_tid(const struct env* e, const uint64_t* f) {
+    const long g = do_gettid(e);
+    if (g > 0) (void)sys(e, NR_set_tid_address, (long)ARG(f, 0), 0, 0, 0);
+    return g > 0 ? g : FALLBACK;
+}
 static long work(void* arg) {
     const struct ctx* c = (const struct ctx*)arg;
     const struct env* e = c->e;
@@ -2528,10 +2659,14 @@ static long work(void* arg) {
     else if (nr == NR_lseek)
         r = off & 256 ? FALLBACK : do_lseek(e, c->frame);
     else if (nr == NR_getpid || nr == NR_getuid || nr == NR_geteuid || nr == NR_getgid ||
-             nr == NR_getegid || nr == NR_set_tid_address)
+             nr == NR_getegid)
         r = off & 512 ? FALLBACK : do_ident(e, nr);
+    else if (nr == NR_set_tid_address)
+        r = off & 512 ? FALLBACK : do_set_tid(e, c->frame);
     else if (nr == NR_getcwd)
         r = off & 1024 ? FALLBACK : do_getcwd(e, c->frame);
+    else if (nr == NR_chdir || nr == NR_fchdir)
+        r = off & (1u << 23) ? FALLBACK : do_chdir(e, c->frame, nr);
     else if (nr == NR_ioctl)
         r = off & 2048 ? FALLBACK : do_ioctl(e, c->frame);
     else if (nr == NR_pread64)
@@ -2609,6 +2744,33 @@ static long do_wait4(const struct env* e, const uint64_t* f) {
     return g;
 }
 
+/* A process signalling itself, or one of its threads another: nobody else is
+   concerned and nobody may forbid it. On the caller's stack, like wait4: the
+   signal is there before the call returns. One that stops or continues the
+   process, the supervisor keeps count of. */
+static long do_kill(const struct env* e, const uint64_t* f, long nr) {
+    enum { KILL_ = 9, CONT_ = 18, STOP_ = 19 };
+    if ((e->t->off_ops >> 24) & 1) return FALLBACK;
+    if (load_acq(&e->t->pid_ns) || !load_acq(&e->p->ids_ok)) return FALLBACK;
+    const int32_t me = e->p->pid, sig = (int32_t)ARG(f, nr == NR_tgkill ? 2 : 1);
+    const long tg = owner(e);
+    if (!tg || sig < 0 || sig > 64 || sig == KILL_ || sig == CONT_ || sig == STOP_) return FALLBACK;
+    int32_t to = (int32_t)ARG(f, 0);
+    if (nr != NR_tkill && to != me) return FALLBACK;
+    long r;
+    if (nr == NR_kill) {
+        r = sys(e, NR_kill, tg, sig, 0, 0);
+    } else {
+        if (nr == NR_tgkill) to = (int32_t)ARG(f, 1);
+        const int32_t h = to == me ? (int32_t)tg : pid_find(e->s->gpids, to);
+        if (h <= 0 || (to != me && pid_find(e->s->pids, h) != to)) return FALLBACK;
+        r = sys(e, NR_tgkill, tg, h, sig, 0);   /* (ESRCH: no thread of ours) */
+    }
+    if (r != 0) return FALLBACK;
+    __atomic_fetch_add(&e->s->hits, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
 /* fork, and clone() where it means that. The supervisor hears of the child
    from the kernel, before either of the two goes on: by then the child's
    process page says who it is and the pid map has it, so neither has to
@@ -2616,12 +2778,13 @@ static long do_wait4(const struct env* e, const uint64_t* f) {
    arm64 takes the address for it where our key goes) is done here instead.
    On the caller's stack, like wait4: the child comes back on its copy. */
 enum { VM_ = 0x00000100, VFORK_ = 0x00004000, CHILD_CLEARTID = 0x00200000, CHILD_SETTID = 0x01000000, SIGCHLD_ = 17 };
-static int can_fork(const struct env* e) {
+static int can_clone(const struct env* e) {
     /* RLIMIT_NPROC (6) counts the guest's processes, when it is set */
     const uint32_t own = load_acq(&e->p->own_limits);
-    return load_acq(&e->t->fork_ok) && !load_acq(&e->t->pid_ns) && !load_acq(&e->p->no_wait) && load_acq(&e->p->ids_ok) &&
+    return load_acq(&e->t->fork_ok) && !load_acq(&e->t->pid_ns) && load_acq(&e->p->ids_ok) &&
            (own & LX_IG_LIMITS_KNOWN) && !((own >> 6) & 1) && owner(e);
 }
+static int can_fork(const struct env* e) { return !load_acq(&e->p->no_wait) && can_clone(e); }
 /* The guest's number for the child the kernel calls h. */
 static long child_pid(const struct env* e, long h) {
     const uint64_t none[2] = {0, 0};
@@ -2683,6 +2846,7 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_getdents64 || nr == NR_lseek ||
            nr == NR_getpid || nr == NR_getuid || nr == NR_geteuid || nr == NR_getgid ||
            nr == NR_getegid || nr == NR_set_tid_address || nr == NR_getcwd || nr == NR_wait4 ||
+           nr == NR_chdir || nr == NR_fchdir || nr == NR_kill || nr == NR_tkill || nr == NR_tgkill ||
            nr == NR_mkdir || nr == NR_mkdirat || nr == NR_unlink || nr == NR_unlinkat || nr == NR_fchmod || nr == NR_fchown || nr == NR_statfs || nr == NR_gettid ||
            nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_fork ||
            nr == NR_set_robust_list || nr == NR_rseq;
@@ -2734,9 +2898,9 @@ struct kclone_args {
     uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup;
 };
 #if defined(__x86_64__)
-enum { FRAME_LOW = 1, FRAME_WORDS = 10, FRAME_SKIP = 128, N_CALLEE = 5 };   /* rbx is below the frame we are passed; the red zone */
+enum { FRAME_LOW = 1, FRAME_WORDS = 10, FRAME_RESULT = 7, FRAME_SKIP = 128, N_CALLEE = 5 };   /* rbx is below the frame we are passed; the red zone */
 #else
-enum { FRAME_LOW = 0, FRAME_WORDS = 24, FRAME_SKIP = 0, N_CALLEE = 11 };
+enum { FRAME_LOW = 0, FRAME_WORDS = 24, FRAME_RESULT = 0, FRAME_SKIP = 0, N_CALLEE = 11 };
 #endif
 struct lx_fork {
     uint64_t save[24];      /* the frame: FRAME_WORDS of it */
@@ -2752,6 +2916,37 @@ _Static_assert(__builtin_offsetof(struct lx_fork, callee) == 192 && __builtin_of
                __builtin_offsetof(struct lx_fork, crit) == 344, "entry_*.S");
 _Static_assert(sizeof(struct lx_fork) <= 1024, "at the top of a stack");
 
+/* A thread, by clone or clone3: the kernel makes it as asked, and tells the
+   supervisor before either of the two goes on. That puts the thread in the
+   pid map and its number where the caller wants it (CLONE_PARENT_SETTID).
+   What the thread goes back to its stub with is on its own stack before it
+   is there, below where that starts, and lx_ig_thread takes it off again:
+   nothing is shared from there on. clone's last arguments are where our key
+   goes, so that is a clone3 too. */
+enum { FS_ = 0x200, FILES_ = 0x400, SIGHAND_ = 0x800, THREAD_ = 0x10000, SYSVSEM_ = 0x40000, SETTLS_ = 0x80000,
+       PARENT_SETTID_ = 0x100000, DETACHED_ = 0x400000 };
+static long do_thread(const struct env* e, const uint64_t* frame, const uint64_t* callee, struct kclone_args* ca) {
+    enum { ALL = VM_ | FS_ | FILES_ | SIGHAND_ | THREAD_, MAY = ALL | SYSVSEM_ | SETTLS_ | PARENT_SETTID_ | CHILD_CLEARTID };
+    enum { KEPT = (N_CALLEE + 1) & ~1, ROOM = 4096 };
+    if (((e->t->off_ops >> 25) & 1) || !load_acq(&e->t->thread_ok) || !can_clone(e)) return FALLBACK;
+    const uint64_t top = ca->stack + ca->stack_size;
+    if ((ca->flags & ALL) != ALL || (ca->flags & ~(uint64_t)MAY) || ca->exit_signal || !ca->stack || (top & 15) || top < 2 * ROOM)
+        return FALLBACK;
+    const uint64_t* const low = frame - FRAME_LOW;
+    uint64_t block[KEPT + FRAME_WORDS];
+    for (int k = 0; k < KEPT; ++k) block[k] = k < N_CALLEE ? callee[k] : 0;
+    for (int k = 0; k < FRAME_WORDS; ++k) block[KEPT + k] = low[k];
+    block[KEPT + FRAME_RESULT] = 0;
+    const uint64_t at = top - FRAME_SKIP - sizeof block;
+    if (lx_ig_copy((void*)at, block, sizeof block) != 0) return FALLBACK;
+    ca->stack = at - ROOM;
+    ca->stack_size = ROOM;
+    const long r = lx_ig_thread(ca, sizeof *ca, e->key);
+    if (r <= 0) return FALLBACK;
+    __atomic_fetch_add(&e->s->hits, 1, __ATOMIC_RELAXED);
+    return child_pid(e, r);
+}
+
 long lx_ig_fork(uint64_t* frame, unsigned nr, const uint64_t* callee) {
     struct env e;
     if (!find_env(&e)) return FALLBACK;
@@ -2763,6 +2958,7 @@ long lx_ig_fork(uint64_t* frame, unsigned nr, const uint64_t* callee) {
         if (n < 64 || n > sizeof ca || lx_ig_copy(&ca, (const void*)ARG(frame, 0), n) != 0) return FALLBACK;
         if ((ca.flags & 0xff) || ca.exit_signal > 0xff || ca.set_tid || ca.set_tid_size || ca.cgroup ||
             (ca.stack ? ca.stack_size < 1024 : ca.stack_size != 0)) return FALLBACK;
+        if (ca.flags & THREAD_) return do_thread(&e, frame, callee, &ca);
         flags = (ca.flags & ~0x100000000ULL /*CLEAR_SIGHAND*/) | ca.exit_signal;
         stack = ca.stack + ca.stack_size;
     } else if ((long)(int)nr == NR_vfork) {
@@ -2770,6 +2966,22 @@ long lx_ig_fork(uint64_t* frame, unsigned nr, const uint64_t* callee) {
     } else {
         flags = ARG(frame, 0);
         stack = ARG(frame, 1);
+        if (flags & THREAD_) {
+            zero(&ca, sizeof ca);
+            ca.flags = flags & ~(uint64_t)(0xff | DETACHED_);   /* (that says nothing, and clone3 won't have it) */
+            ca.exit_signal = flags & 0xff;
+            ca.stack = stack - 1;
+            ca.stack_size = 1;
+            ca.parent_tid = ARG(frame, 2);
+#if defined(__aarch64__)
+            ca.tls = ARG(frame, 3);
+            ca.child_tid = ARG(frame, 4);
+#else
+            ca.child_tid = ARG(frame, 3);
+            ca.tls = ARG(frame, 4);
+#endif
+            return do_thread(&e, frame, callee, &ca);
+        }
     }
     if (flags != (VM_ | VFORK_ | SIGCHLD_))
         return (long)(int)nr == NR_clone ? do_fork(&e, frame, NR_clone) : FALLBACK;
@@ -2821,6 +3033,7 @@ static long handle(uint64_t* frame, unsigned nr, unsigned site) {
     if ((long)(int)nr == NR_set_robust_list) return load_acq(&e.t->no_robust_list) ? -ENOSYS_ : FALLBACK;
     if ((long)(int)nr == NR_rseq) return load_acq(&e.t->no_rseq) ? -ENOSYS_ : FALLBACK;
     if ((long)(int)nr == NR_fork) return do_fork(&e, frame, NR_fork);
+    if ((long)(int)nr == NR_kill || (long)(int)nr == NR_tkill || (long)(int)nr == NR_tgkill) return do_kill(&e, frame, (long)(int)nr);
 
     /* No signal masking: the supervisor keeps signals off the private stacks
        (struct lx_ig_crit). A thread that finds none free falls back. A fault

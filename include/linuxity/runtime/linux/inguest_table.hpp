@@ -28,6 +28,7 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <unistd.h>
@@ -48,8 +49,8 @@ static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x10000 <= LX_IG_
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
 static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_TABLE_OFF, "union slots overlap the table");
 // the numbers src/inguest/entry_x86_64.S's start-up code is written with
-static_assert(LX_IG_REGION_SIZE == 0x380000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
-              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0x20000 && LX_IG_BLOB_FILE_OFF == 0x2e0000 &&
+static_assert(LX_IG_REGION_SIZE == 0x3a0000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
+              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0x40000 && LX_IG_BLOB_FILE_OFF == 0x300000 &&
               LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 &&
               LX_IG_FDMAP_OFF == 0x20000, "start-up code: region layout");
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
@@ -215,15 +216,19 @@ public:
         put_pid(stats_->pids, host, guest);
         put_pid(stats_->gpids, guest, host);
     }
-    // A thread's number in the guest, for its gettid. The last few hundred
-    // made: an older one's call is the supervisor's to answer.
+    // A thread's number in the guest, for its gettid and for a signal to it.
+    // The last few hundred made: an older one's call is the supervisor's to
+    // answer.
     void add_thread(int host, int guest) {
         if (!stats_ || host <= 0 || guest <= 0) return;
         put_pid(stats_->pids, host, guest);
+        put_pid(stats_->gpids, guest, host);
         threads_.push_back({host, guest});
         if (threads_.size() <= kThreadsKept) return;
-        drop_pid(stats_->pids, threads_.front().first, threads_.front().second);
+        const auto [h, g] = threads_.front();
         threads_.pop_front();
+        drop_pid(stats_->pids, h, g);
+        drop_pid(stats_->gpids, g, h);
     }
     void pid_gone(int host, int guest) {
         if (!stats_) return;
@@ -284,6 +289,7 @@ public:
     void set_no_robust_list() { if (t_) store(&t_->no_robust_list, 1u); }
     void set_no_rseq() { if (t_) store(&t_->no_rseq, 1u); }
     void set_fork_ok(bool on) { store(&t_->fork_ok, on ? 1u : 0u); }
+    void set_thread_ok(bool on) { store(&t_->thread_ok, on ? 1u : 0u); }
     void set_pid_ns() { store(&t_->pid_ns, 1u); }
 
     void set_enabled(bool on) { store(&t_->enabled, on && !dead_ ? 1u : 0u); }
@@ -438,18 +444,53 @@ public:
         if (!t_ || tgid <= 0) return;
         lx_ig_cwd* slot = find_cwd(tgid, true);
         if (!slot) return;
-        const bool ok = !cwd.empty() && cwd[0] == '/' && cwd.size() < LX_IG_CWD_MAX;
-        store(&slot->seq, slot->seq + 1);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const bool ok = !slot->shared && !cwd.empty() && cwd[0] == '/' && cwd.size() < LX_IG_CWD_MAX;
+        const std::uint32_t s = cwd_lock(*slot);
         slot->len = ok ? static_cast<std::uint32_t>(cwd.size()) : 0u;
         if (ok) std::memcpy(slot->path, cwd.data(), cwd.size());
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        store(&slot->seq, slot->seq + 1);
+        store(&slot->seq, s + 2);
+    }
+    // The cwd is some other process's too: only the supervisor says what it
+    // is, and changes it, from here on.
+    void share_cwd(int tgid) {
+        lx_ig_cwd* slot = t_ && tgid > 0 ? find_cwd(tgid, true) : nullptr;
+        if (!slot) return;
+        const std::uint32_t s = cwd_lock(*slot);
+        slot->shared = 1;
+        slot->len = 0;
+        store(&slot->seq, s + 2);
+    }
+    // Where the process is by its slot. Empty: that doesn't say.
+    [[nodiscard]] std::string cwd_of(int tgid) {
+        lx_ig_cwd* slot = t_ ? find_cwd(tgid, false) : nullptr;
+        if (!slot) return {};
+        const std::uint32_t s = cwd_lock(*slot);
+        std::string out{slot->path, std::min<std::uint32_t>(slot->len, LX_IG_CWD_MAX)};
+        store(&slot->seq, s);
+        return out;
+    }
+    // A directory was renamed: whoever is in it is where it is now. Goes by
+    // the slots, which have what a process did by itself a moment ago.
+    void move_cwds(std::string_view from, std::string_view to) {
+        if (!t_) return;
+        for (lx_ig_cwd& c : stats_->cwds) {
+            if (c.tgid <= 0) continue;
+            const std::uint32_t s = cwd_lock(c);
+            const std::string_view at{c.path, std::min<std::uint32_t>(c.len, LX_IG_CWD_MAX)};
+            if (at.starts_with(from) && (at.size() == from.size() || at[from.size()] == '/')) {
+                const std::string now = std::string{to}.append(at.substr(from.size()));
+                const bool fits = now.size() < LX_IG_CWD_MAX;
+                c.len = fits ? static_cast<std::uint32_t>(now.size()) : 0u;
+                if (fits) std::memcpy(c.path, now.data(), now.size());
+                store(&c.seq, s + 2);
+            } else {
+                store(&c.seq, s);
+            }
+        }
     }
     void copy_cwd(int from, int to) {
-        lx_ig_cwd* src = t_ ? find_cwd(from, false) : nullptr;
-        if (!src) return;
-        set_cwd(to, std::string_view{src->path, src->len});
+        if (!t_ || !find_cwd(from, false)) return;
+        set_cwd(to, cwd_of(from));
     }
     void drop_cwd(int tgid) {
         lx_ig_cwd* slot = t_ ? find_cwd(tgid, false) : nullptr;
@@ -458,15 +499,16 @@ public:
         // the next process. (It used to keep the tgid, and be nobody's: after
         // 256 processes no new one had a slot, and in a long-running
         // environment every relative path trapped from then on.)
-        store(&slot->seq, slot->seq + 1);
+        const std::uint32_t s = cwd_lock(*slot);   // (one that was killed at a chdir never let go)
         slot->len = 0;
+        slot->shared = 0;
         __atomic_store_n(&slot->tgid, -1, __ATOMIC_RELEASE);
-        store(&slot->seq, slot->seq + 1);
+        store(&slot->seq, s + 2);
         // one that ends a chain needn't be there at all
-        std::uint32_t i = static_cast<std::uint32_t>(slot - t_->cwds);
-        if (t_->cwds[(i + 1) & (LX_IG_CWD_SLOTS - 1)].tgid != 0) return;
-        for (std::uint32_t k = 0; k < LX_IG_CWD_SLOTS && t_->cwds[i].tgid == -1; ++k, i = (i - 1) & (LX_IG_CWD_SLOTS - 1))
-            __atomic_store_n(&t_->cwds[i].tgid, 0, __ATOMIC_RELEASE);
+        std::uint32_t i = static_cast<std::uint32_t>(slot - stats_->cwds);
+        if (stats_->cwds[(i + 1) & (LX_IG_CWD_SLOTS - 1)].tgid != 0) return;
+        for (std::uint32_t k = 0; k < LX_IG_CWD_SLOTS && stats_->cwds[i].tgid == -1; ++k, i = (i - 1) & (LX_IG_CWD_SLOTS - 1))
+            __atomic_store_n(&stats_->cwds[i].tgid, 0, __ATOMIC_RELEASE);
     }
 
 private:
@@ -512,11 +554,25 @@ private:
     bool exc_clean_{true};   // exc, exc_bloom and own are as the file was made: zeros
     int depth_{0};
 
+    // Take a slot (its seq odd), and say what seq was: put that back for
+    // nothing changed, 2 more for a change. Its process holds it for a chdir
+    // or two; one that is dead, or off the CPU for long, is not waited for.
+    static std::uint32_t cwd_lock(lx_ig_cwd& c) {
+        for (int i = 0; i < 2000; ++i) {
+            std::uint32_t s = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
+            if (!(s & 1) && __atomic_compare_exchange_n(&c.seq, &s, s + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                return s;
+            }
+            if (i > 100) ::sched_yield();
+        }
+        return (__atomic_load_n(&c.seq, __ATOMIC_ACQUIRE) | 1u) - 1;
+    }
     lx_ig_cwd* find_cwd(int tgid, bool make) {
         const std::uint32_t start = static_cast<std::uint32_t>(tgid) & (LX_IG_CWD_SLOTS - 1);
         lx_ig_cwd* spare = nullptr;
         for (std::uint32_t k = 0; k < LX_IG_CWD_SLOTS; ++k) {
-            lx_ig_cwd& c = t_->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
+            lx_ig_cwd& c = stats_->cwds[(start + k) & (LX_IG_CWD_SLOTS - 1)];
             if (c.tgid == tgid) return &c;
             if (c.tgid <= 0 && !spare) spare = &c;
             if (c.tgid == 0) break;

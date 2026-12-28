@@ -322,6 +322,15 @@ public:
         last_cwd_ = cwds_[cur_pid_];
         for_fs_mates([&](std::int32_t p) { cwds_[p] = last_cwd_; });
     }
+    // Process `pid`, not the current one, went to `c` by itself. False if
+    // nothing is known of it yet (its record will be a copy of its parent's).
+    [[nodiscard]] bool moved_to(std::int32_t pid, const std::string& c) {
+        const auto it = cwds_.find(pid);
+        if (it == cwds_.end()) return false;
+        it->second = c;
+        if (pid == cur_pid_) last_cwd_ = c;
+        return true;
+    }
     // Processes with one root and cwd between them (CLONE_FS without
     // CLONE_THREAD): what one of them changes is changed for all. Chromium's
     // sandbox chroots itself through a helper cloned like that.
@@ -332,6 +341,14 @@ public:
         // (the child may have run already)
         if (const auto r = roots_.find(child); r != roots_.end()) { const std::string v = r->second; roots_[parent] = v; }
         if (const auto c = cwds_.find(child); c != cwds_.end()) { const std::string v = c->second; cwds_[parent] = v; }
+    }
+    // unshare(CLONE_FS), and what implies it: pid's are its own from here on.
+    void unshare_fs(std::int32_t pid) {
+        if (fs_group_.erase(pid) == 0) return;
+        // the others stay together, under a number that is not pid's
+        std::int32_t stands = 0;
+        for (auto& [p, g] : fs_group_)
+            if (g == pid) g = stands ? stands : (stands = p);
     }
     template <class F>
     void for_fs_mates(F&& f) const {
@@ -352,8 +369,8 @@ public:
                 (p.size() == from.size() || p[from.size()] == '/'))
                 p = to + p.substr(from.size());
         };
-        for (auto& [pid, c] : cwds_)
-            if (under(c, from)) { fix(c); ++cwd_moves_; }
+        for (auto& [pid, c] : cwds_) fix(c);
+        if (on_move_) on_move_(from, to);
         for (auto& [pid, c] : roots_) fix(c);
         fix(cur_root_);
         fix(last_cwd_);
@@ -361,8 +378,8 @@ public:
             for (auto& [fd, p] : t.paths) fix(p);
         for (auto& [fd, p] : inherited_fds_.paths) fix(p);
     }
-    // Counts the cwds a rename changed (the in-guest handler has copies).
-    [[nodiscard]] std::uint64_t cwd_moves() const noexcept { return cwd_moves_; }
+    // Told of every such rename (the in-guest handler has cwds of its own).
+    void set_on_move(std::function<void(std::string_view, std::string_view)> f) { on_move_ = std::move(f); }
 
     // How AF_UNIX sockets are named on this host. Filesystem everywhere POSIX
     // lets us create a socket node; abstract where it does not (Android's
@@ -579,7 +596,7 @@ public:
         cwds_.erase(pid);
         roots_.erase(pid);
         fd_tables_.erase(pid);
-        if (!fs_group_.empty()) fs_group_.erase(pid);
+        if (!fs_group_.empty()) unshare_fs(pid);
         if (pid == seeded_pid_) seeded_pid_ = 0;
         sweep_mnt_ns();
         sweep_detached();
@@ -2667,7 +2684,7 @@ private:
     std::unordered_map<std::int32_t, std::int32_t> fs_group_;   // share_fs(): one of each group stands for it
     mutable std::string cur_root_{};
     mutable std::string inherited_root_{};
-    std::uint64_t cwd_moves_{0};
+    std::function<void(std::string_view, std::string_view)> on_move_;
     // The pid whose cwds_ record set_current_pid has already confirmed, so
     // the common "same task as last syscall" case costs one compare. Any
     // path that CLEARS or re-seeds cwds_ must reset this to a pid that can

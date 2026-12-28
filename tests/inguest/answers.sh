@@ -13,6 +13,7 @@ cat > "$d/t.c" <<'EOF'
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@ cat > "$d/t.c" <<'EOF'
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/ucontext.h>
 #include <sys/un.h>
 #include <linux/filter.h>
@@ -426,7 +428,199 @@ static void proc_elsewhere(void) {
     int w;
     OK(waitpid(k, &w, 0) == k && w == 0);
 }
+/* where a process is, and names with dots and slashes in them */
+static int same(const char* a, const char* b);
+static int goes(void* to) { _exit(chdir(to) != 0); }
+static int goes_alone(void* to) { _exit(unshare(CLONE_FS) || chdir(to) || !same("w", "/tmp/w")); }
+static void* goes_too(void* to) { return (void*)(long)chdir(to); }
+static int is_at(const char* p) { char b[256]; return getcwd(b, sizeof b) && !strcmp(b, p); }
+static int same(const char* a, const char* b) {
+    struct stat s, t;
+    return !stat(a, &s) && !stat(b, &t) && s.st_ino == t.st_ino && s.st_dev == t.st_dev;
+}
+static void moves_about(void) {
+    struct stat s;
+    char b[256], p[64];
+    int w, f, go[2], ok[2];
+    void* r;
+    pthread_t t;
+    umask(022);
+    OK(!mkdir("/tmp/w", 0755) && !mkdir("/tmp/w/a", 0755) && !mkdir("/tmp/w/a/b", 0755) && !symlink("a/b", "/tmp/w/l"));
+    close(open("/tmp/w/f", O_CREAT | O_RDWR, 0644));
+    /* the directory, not the link to it; ".." from there */
+    OK(!chdir("/tmp/w/l") && is_at("/tmp/w/a/b") && same("..", "/tmp/w/a") && same(".", "/tmp/w/a/b") && same("../../f", "/tmp/w/f"));
+    OK(!chdir("..") && is_at("/tmp/w/a") && !chdir("./b/.") && is_at("/tmp/w/a/b") && !chdir("../..//") && is_at("/tmp/w"));
+    OK(same("l/..", "a") && same("l/../b", "a/b") && same("a//b/", "a/b") && same("/tmp/w/l/../../f", "f") && same("/../../tmp/./w", "."));
+    OK(!lstat("l", &s) && S_ISLNK(s.st_mode) && !lstat("l/", &s) && S_ISDIR(s.st_mode) && !lstat("l/.", &s) && S_ISDIR(s.st_mode));
+    ERR(stat("f/", &s), ENOTDIR);
+    ERR(stat("f/.", &s), ENOTDIR);
+    ERR(stat("f/..", &s), ENOTDIR);
+    ERR(stat("none/.", &s), ENOENT);
+    ERR(stat("none/../f", &s), ENOENT);
+    ERR(open("none/", O_CREAT | O_RDWR, 0644), EISDIR);
+    ERR(unlink("f/"), ENOTDIR);
+    ERR(unlink("l/"), ENOTDIR);
+    ERR(unlink("a/"), EISDIR);
+    ERR(unlink("none/"), ENOENT);
+    ERR(rename("f/", "g"), ENOTDIR);
+    ERR(rename("f", "g/"), ENOTDIR);
+    OK(!mkdir("n/", 0755) && !stat("n", &s));
+    ERR(mkdir("n/.", 0755), EEXIST);
+    ERR(rmdir("n/."), EINVAL);
+    ERR(readlink("l/", b, sizeof b), EINVAL);
+    ERR(readlink("l/.", b, sizeof b), EINVAL);
+    ERR(readlink("f/", b, sizeof b), ENOTDIR);
+    ERR(readlink("none/", b, sizeof b), ENOENT);
+    ERR(readlink("/proc/self/", b, sizeof b), EINVAL);
+    OK(readlink("a/../l", b, sizeof b) == 3 && !rmdir("n/"));
+    ERR(chdir("none"), ENOENT);
+    ERR(chdir("f"), ENOTDIR);
+    OK(is_at("/tmp/w"));
+    f = open("l", O_RDONLY | O_DIRECTORY);
+    OK(!fchdir(f) && is_at("/tmp/w/a/b") && readlink("/proc/self/cwd", b, sizeof b) == 10 && !memcmp(b, "/tmp/w/a/b", 10));
+    ERR(fchdir(open("/tmp/w/f", O_RDONLY)), ENOTDIR);
+    for (int i = 0; i < 300; i++) if (chdir("..") || !is_at("/tmp/w/a") || chdir("b")) { OK(!"back and forth"); break; }
+    OK(is_at("/tmp/w/a/b"));
+    /* a child is where its parent was, and goes its own way */
+    OK(!pipe(go) && !pipe(ok) && !chdir("../b/.."));
+    pid_t k = fork();
+    if (!k) {
+        if (!is_at("/tmp/w/a") || chdir("b")) _exit(1);
+        if (write(ok[1], "x", 1) != 1 || read(go[0], b, 1) != 1) _exit(2);
+        /* its directory has another name by now */
+        close(open("new", O_CREAT | O_RDWR, 0644));
+        _exit(!is_at("/tmp/w/z/b") || !same("new", "/tmp/w/z/b/new") || !same("../..", "/tmp/w"));
+    }
+    snprintf(p, sizeof p, "/proc/%d/cwd", k);
+    OK(read(ok[0], b, 1) == 1 && is_at("/tmp/w/a") && readlink(p, b, sizeof b) == 10 && !memcmp(b, "/tmp/w/a/b", 10));
+    OK(!rename("/tmp/w/a", "/tmp/w/z") && is_at("/tmp/w/z") && same("b", "/tmp/w/z/b") && write(go[1], "x", 1) == 1);
+    OK(waitpid(k, &w, 0) == k && w == 0);
+    /* one cwd between two: a thread, and a process */
+    OK(!pthread_create(&t, 0, goes_too, "b") && !pthread_join(t, &r) && !r && is_at("/tmp/w/z/b"));
+    char* st = malloc(65536);
+    k = clone(goes, st + 65536, CLONE_FS | SIGCHLD, "/tmp/w");
+    OK(k > 0 && waitpid(k, &w, 0) == k && w == 0 && is_at("/tmp/w") && same("z", "/tmp/w/z") && !chdir("z") && is_at("/tmp/w/z"));
+    /* gone from under it */
+    k = clone(goes_alone, st + 65536, CLONE_FS | SIGCHLD, "/tmp");
+    OK(k > 0 && waitpid(k, &w, 0) == k && w == 0 && is_at("/tmp/w/z") && same("b", "/tmp/w/z/b"));
+    OK(!mkdir("/tmp/w/g", 0755) && !chdir("/tmp/w/g") && !rmdir("/tmp/w/g"));
+    OK(!getcwd(b, sizeof b) && errno == ENOENT);
+    OK(!chdir("..") && is_at("/tmp/w"));
+    /* closed to who asks */
+    OK(!mkdir("shut", 0700) && !mkdir("shut/in", 0755));
+    k = fork();
+    if (!k) {
+        if (setuid(1000)) _exit(1);
+        if (!chdir("shut") || errno != EACCES || !is_at("/tmp/w")) _exit(2);
+        if (!stat("shut/..", &s) || errno != EACCES) _exit(3);
+        if (!stat("shut/in/..", &s) || errno != EACCES) _exit(4);
+        _exit(chdir("z/b") || !is_at("/tmp/w/z/b") || !same("../../f", "/tmp/w/f"));
+    }
+    OK(waitpid(k, &w, 0) == k && w == 0);
+}
+/* a process that signals itself: at once, from itself, and to the thread meant */
+static volatile int got, from, code, whose, by;
+static void take(int s, siginfo_t* i, void* c) { got = s; from = i->si_pid; code = i->si_code; whose = i->si_uid; by = (int)syscall(SYS_gettid); }
+static volatile int stay = 1;
+static void* waits(void* id) { __atomic_store_n((int*)id, (int)syscall(SYS_gettid), __ATOMIC_RELEASE); while (stay) sched_yield(); return 0; }
+static sigjmp_buf out;
+static void leaves(int s) { siglongjmp(out, s); }
+static void to_itself(void) {
+    struct sigaction a = {.sa_sigaction = take, .sa_flags = SA_SIGINFO};
+    const int me = getpid();
+    int w, id = 0;
+    pthread_t t;
+    OK(!sigaction(SIGUSR1, &a, 0) && !sigaction(SIGRTMAX, &a, 0));
+    OK(!kill(me, SIGUSR1) && got == SIGUSR1 && from == me && code == SI_USER && whose == (int)getuid());
+    got = 0;
+    OK(!raise(SIGRTMAX) && got == SIGRTMAX && from == me && code == SI_TKILL && whose == (int)getuid());
+    OK(!kill(me, 0) && !syscall(SYS_tkill, me, 0) && !syscall(SYS_tgkill, me, me, 0));
+    ERR(kill(me, 65), EINVAL);
+    ERR(syscall(SYS_tgkill, me, 1 << 21, SIGUSR1), ESRCH);
+    ERR(syscall(SYS_tgkill, me, getppid(), 0), ESRCH);
+    OK(!pthread_create(&t, 0, waits, &id));
+    while (!__atomic_load_n(&id, __ATOMIC_ACQUIRE)) sched_yield();
+    by = 0;
+    OK(!syscall(SYS_tgkill, me, id, SIGUSR1));
+    for (int i = 0; i < 100000 && !by; i++) sched_yield();
+    OK(by == id && from == me);
+    stay = 0;
+    pthread_join(t, 0);
+    /* blocked, it waits; and a handler may never come back */
+    sigset_t s, p;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    got = 0;
+    OK(!sigprocmask(SIG_BLOCK, &s, 0) && !raise(SIGUSR1) && !got && !sigpending(&p) && sigismember(&p, SIGUSR1));
+    OK(!sigprocmask(SIG_UNBLOCK, &s, 0) && got == SIGUSR1);
+    signal(SIGUSR2, leaves);
+    for (volatile int i = 0; i < 50; i++) { if (!sigsetjmp(out, 1)) { raise(SIGUSR2); OK(!"came back"); } }
+    /* what ends it, ends it as it should */
+    const int with[] = {SIGTERM, SIGKILL, SIGABRT, SIGUSR1};
+    for (int i = 0; i < 4; i++) {
+        signal(SIGUSR1, SIG_DFL);
+        const pid_t k = fork();
+        if (!k) { if (i & 1) kill(getpid(), with[i]); else raise(with[i]); _exit(0); }
+        OK(waitpid(k, &w, 0) == k && WIFSIGNALED(w) && WTERMSIG(w) == with[i]);
+    }
+    const pid_t k = fork();
+    if (!k) { raise(SIGSTOP); _exit(7); }
+    OK(waitpid(k, &w, WUNTRACED) == k && WIFSTOPPED(w) && WSTOPSIG(w) == SIGSTOP && !kill(k, SIGCONT));
+    OK(waitpid(k, &w, 0) == k && WIFEXITED(w) && WEXITSTATUS(w) == 7);
+}
+/* a thread's tid word is cleared when it ends, and not if it took it back */
+static int word[2];
+static int ends(void* keep) {
+    const int me = (int)syscall(SYS_gettid);
+    word[!!keep] = me;
+    if (syscall(SYS_set_tid_address, keep ? 0 : &word[0]) != me) _exit(9);
+    syscall(SYS_exit, 0);
+    return 0;
+}
+static void tid_words(void) {
+    static char st[2][65536] __attribute__((aligned(16)));
+    char p[64];
+    struct stat s;
+    OK(syscall(SYS_set_tid_address, &word[0]) == getpid());
+    for (long k = 0; k < 2; k++) {
+        const int t = clone(ends, st[k] + 65536, CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | (k ? CLONE_CHILD_CLEARTID : 0), (void*)k, 0, 0, &word[1]);
+        snprintf(p, sizeof p, "/proc/self/task/%d", t);
+        for (int i = 0; i < 100000 && !stat(p, &s); i++) sched_yield();
+        OK(t > 0 && word[k] == (k ? t : 0));
+    }
+}
+/* threads made while others end and signals come in, by the first process: each
+   has ended when it is joined, and is known by one number from the start */
+static void on_tick(int s) { }
+static void* is_itself(void* bad) {
+    pthread_mutex_t m = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+    if (pthread_mutex_lock(&m) || pthread_mutex_unlock(&m)) __atomic_fetch_add((int*)bad, 1, __ATOMIC_RELAXED);
+    return bad;
+}
+static void* makes(void* bad) {
+    for (int i = 0; i < 200; i++) {
+        pthread_t t;
+        void* r = 0;
+        if (pthread_create(&t, 0, is_itself, bad) || pthread_join(t, &r) || r != bad) __atomic_fetch_add((int*)bad, 1, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+static void many_threads(void) {
+    struct sigaction a = {.sa_handler = on_tick, .sa_flags = SA_RESTART};
+    struct itimerval it = {{0, 300}, {0, 300}};
+    pthread_t t[8];
+    int bad = 0;
+    OK(!sigaction(SIGALRM, &a, 0) && !setitimer(ITIMER_REAL, &it, 0));
+    for (int n = 0; n < 6; n++) {
+        for (int i = 0; i < 8; i++) pthread_create(&t[i], 0, makes, &bad);
+        for (int i = 0; i < 8; i++) pthread_join(t[i], 0);
+    }
+    memset(&it, 0, sizeof it);
+    OK(!setitimer(ITIMER_REAL, &it, 0) && !bad);
+}
 int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "moves")) { in_child(moves_about); in_child(to_itself); in_child(tid_words); return fails != 0; }
+    if (argc > 1 && !strcmp(argv[1], "threads")) { many_threads(); return fails != 0; }
     if (argc > 1) return strcmp((char*)getauxval(AT_EXECFN), "/fps/t") != 0;
     OK(links("/proc/self/task") == 3);
     pthread_t t;
@@ -457,6 +651,9 @@ int main(int argc, char** argv) {
     in_child(not_followed);
     in_child(crooked_site);
     in_child(answered_here);
+    in_child(moves_about);
+    in_child(to_itself);
+    in_child(tid_words);
     in_child(linked);
     in_child(origin);
     puts(fails ? "answers: failed" : "answers: all good");
@@ -474,5 +671,6 @@ u=$(mktemp -d)
 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t; rc=$?
 LINUXITY_TEST_HOST_REFUSES=1 LINUXITY_NO_DSO_PATCH=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t || rc=1
 LINUXITY_TEST_NO_MEMFD_REOPEN=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t || rc=1
+for i in 1 2 3 4 5; do timeout 20 "$L" --quiet --root "$R" --bind "$d:/fps" /fps/t threads || { echo "FAIL threads: $?"; rc=1; break; }; done
 rm -rf "$d" "$u"
 exit $rc

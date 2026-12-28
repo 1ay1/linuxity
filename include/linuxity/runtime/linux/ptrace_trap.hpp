@@ -639,6 +639,9 @@ public:
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first
                     if (lean_.count(w)) lean_.insert(child);   // the kernel copies the options
                     filters_inherit(w, child);
+                    if (tasks_[w].in_call)
+                        for (CloneTids& c : clone_tids_)
+                            if (c.creator == w && c.child == 0) c.made = child;
                     // (a fork made again as clone: the child starts with the registers the guest had)
                     if (legacy_armed(w)) {
                         legacy_kids_[child] = tasks_[w].legacy.back().args;
@@ -688,12 +691,17 @@ public:
                     proc_events_.push_back({ProcEvent::spawn, gpid, gppid, {}, {}, nsf, tasks_[w].in_call && tasks_[w].clone_fs});
                     cur_ = w;   // (a fork the blob made isn't a call we were handling)
                     ig_inherit(host_tgid_of(w), child, clone_shared_vm(w, event), nsf != 0);
+                    if (ig_table_ && tasks_[w].in_call && tasks_[w].clone_fs) {
+                        ig_own_.share_cwd(host_tgid_of(w));
+                        ig_own_.share_cwd(child);
+                    }
                     if (!rings_.empty()) uring_forked(host_tgid_of(w), child);
                     // The parent forked by itself (do_fork in the blob): what
                     // it did to its fds before that is the child's as well,
                     // what it does from here on is not.
                     if (seccomp_ && on_fork_ && !tasks_[w].in_call) on_fork_(w);
                 } else if (np) {
+                    if (seccomp_ && !tasks_[w].in_call) thread_made(w, child);
                     note_thread(w, child);
                 }
                 // If we're mid-servicing this task's clone/fork (in_call), it
@@ -852,6 +860,7 @@ public:
                     }
                     if (tasks_.try_emplace(w).second) ++live_;
                     settle_clone_tids(w);
+                    if (lean_.count(w) && host_tgid_of(w) != w) exit_stop(w, true);   // (one of thread_made's)
                     if (!legacy_kids_.empty()) legacy_child(w);
                     if (gt_on_new_task(w)) continue;
                     // A guest SIGSTOP sent before the attach stop was taken
@@ -3998,6 +4007,7 @@ public:
         ::pid_t child{0};            // known once the clone has returned
         std::uint64_t ptid{0}, ctid{0};
         bool new_pidns{false};       // the child is pid 1 to itself
+        ::pid_t made{0};             // the same, from the clone's event on
     };
     std::vector<CloneTids> clone_tids_;
 
@@ -4022,6 +4032,19 @@ public:
         clone_tids_.push_back(c);
     }
 
+    // A thread its creator made with no stop at the call (do_thread in the
+    // blob): what translate_entry_args and the call's exit do for the others.
+    // The kernel has written the tid by now, and neither of the two has run.
+    void thread_made(::pid_t w, ::pid_t child) {
+        exit_stop(w, true);
+        Regs r{};
+        if (host_pids_ || !Regs::fetch(w, r) || abi::decode(kTraceeArch, r.nr()) != abi::Sysno::clone3) return;
+        std::array<std::uint64_t, 4> a{};   // flags, pidfd, child_tid, parent_tid
+        ::iovec local{a.data(), sizeof a}, remote{reinterpret_cast<void*>(r.arg(0)), sizeof a};
+        if (::process_vm_readv(w, &local, 1, &remote, 1, 0) != static_cast<::ssize_t>(sizeof a)) return;
+        if (a[0] & 0x00100000 /*CLONE_PARENT_SETTID*/) (void)swap_tid(w, a[3], child, gpid_of(child));
+    }
+
     // Replace the tid at `at` in w's memory if it is `from`. Exactly four
     // bytes: other threads may be writing the ones next to it.
     static bool swap_tid(::pid_t w, std::uint64_t at, ::pid_t from, std::int32_t to) {
@@ -4037,6 +4060,9 @@ public:
 
     // A new task's first stop: it has not run yet.
     void settle_clone_tids(::pid_t child) {
+        // Its own record, where the event has said which that is: the words of
+        // another may hold a guest tid by now, with the same number as child.
+        const bool known = std::ranges::any_of(clone_tids_, [&](const CloneTids& c) { return c.made == child; });
         for (std::size_t i = 0; i < clone_tids_.size();) {
             const CloneTids c = clone_tids_[i];
             // the words hold the host tid, so look before giving out a number
@@ -4046,7 +4072,7 @@ public:
                 const long v = ::ptrace(PTRACE_PEEKDATA, child, reinterpret_cast<void*>(at), 0);
                 return errno == 0 && static_cast<::pid_t>(static_cast<std::uint32_t>(v)) == child;
             };
-            if (holds(c.ptid) || holds(c.ctid)) {
+            if ((!known || c.made == child) && (holds(c.ptid) || holds(c.ctid))) {
                 (void)host_tgid_of(child);   // a thread that exits early is still known as one
                 const std::int32_t g = gpid_of(child);
                 const std::int32_t l = local_pid(gpid_of(host_tgid_of(c.creator)), g);
@@ -4609,12 +4635,16 @@ private:
         });
     }
     // `gone` exited. If it was a newborn itself, drop what we held; a newborn
-    // whose parent isn't one of ours any more has lost its creator.
+    // whose parent isn't one of ours any more has lost its creator. A thread's
+    // was a thread of the same process, whose parent says nothing of it: the
+    // first process's is linuxity, and its threads were let go here before
+    // their creator's event whenever something else ended just then.
     void free_orphans(::pid_t gone) {
         std::erase_if(newborn_, [&](const ReadyStop& n) { return n.tid == gone; });
         std::vector<::pid_t> lost;
         for (const ReadyStop& n : newborn_) {
-            const ::pid_t parent = host_ppid_of(n.tid);
+            const ::pid_t group = tgid_of(n.tid);
+            const ::pid_t parent = group > 0 && group != n.tid ? group : host_ppid_of(n.tid);
             if (parent == gone || !tasks_.count(parent)) lost.push_back(n.tid);
         }
         for (const ::pid_t c : lost) {
@@ -4830,13 +4860,14 @@ private:
                 auto host = static_cast<::pid_t>(static_cast<long long>(r.ret()));
                 if (host > 0) {
                     const std::int32_t g = gpid_of(host);
-                    zombies_due_.push_back(g);   // if it is a wait's
+                    const bool own = abi::decode(kTraceeArch, r.nr()) == abi::Sysno::set_tid_address;
+                    if (!own) zombies_due_.push_back(g);   // if it is a wait's
                     // as the caller's pid namespace numbers it
                     const std::int32_t me = gpid_of(host_tgid_of(w));
                     const std::int32_t l = local_pid(me, g);
                     r.set_ret(static_cast<std::int64_t>(l > 0 ? l : g));
                     (void)r.store(w);
-                    clone_returned(w, host, l > 0 ? l : g);
+                    if (!own) clone_returned(w, host, l > 0 ? l : g);
                 }
             }
             // (the entry translation's pids and flags: the guest had its own there)
@@ -4862,6 +4893,7 @@ private:
             case abi::Sysno::vfork:
             case abi::Sysno::clone3:
             case abi::Sysno::wait4:
+            case abi::Sysno::set_tid_address:
                 return true;
             default:
                 return false;
@@ -5063,7 +5095,8 @@ private:
         if (g <= 0 || g == si.si_pid) return;
         // as the receiver's pid namespace numbers it (0 from outside)
         si.si_pid = local_pid(known_gpid_of(host_tgid_of(w)), g);
-        if (si.si_code == SI_MESGQ && guest_ids_of_) si.si_uid = guest_ids_of_(g, g).first;
+        // (one the blob sent, or mq_notify's: the kernel put the host's uid)
+        if (si.si_code != SI_QUEUE && guest_ids_of_) si.si_uid = guest_ids_of_(g, g).first;
         ::ptrace(PTRACE_SETSIGINFO, w, 0, &si);
     }
 

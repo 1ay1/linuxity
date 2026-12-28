@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 11                                // LX_IG_VERSION
+    .word 12                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -222,6 +222,39 @@ lx_ig_fork_end:
     bl lx_ig_vforked
     b lx_ig_handled
 
+// long lx_ig_thread(void* args, unsigned long size, const uint64_t key[2])
+// (see the x86-64 file)
+    .globl lx_ig_thread
+lx_ig_thread:
+    ldp x4, x5, [x2]
+    mov x2, #0
+    mov x3, #0
+    mov x8, #435
+    svc #0
+    cbz x0, 1f
+    ret
+1:  ldp x19, x20, [sp, #0]                  // .callee, and one to make it even
+    ldp x21, x22, [sp, #16]
+    ldp x23, x24, [sp, #32]
+    ldp x25, x26, [sp, #48]
+    ldp x27, x28, [sp, #64]
+    ldr x29, [sp, #80]
+    add sp, sp, #96
+    mov x16, #1
+    ldp x9, x30, [sp, #144]
+    msr nzcv, x9
+    ldp x17, x18, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #176
+    ret
+
 // Guest memory is touched only in here (see the x86-64 file).
 lx_ig_guard_start:
     .globl lx_ig_copy
@@ -386,7 +419,7 @@ lx_ig_boot_probe:
     // the counters
     add x0, x11, #0x360, lsl #12            // LX_IG_STATS_OFF
     mov x9, x0
-    mov x1, #0x20000                        // LX_IG_STATS_SIZE
+    mov x1, #0x40000                        // LX_IG_STATS_SIZE
     mov x2, #3
     mov x4, x12
     mov x5, #0x2c0000
@@ -399,7 +432,7 @@ lx_ig_boot_probe:
     mov x2, #5
     mov x3, #0x12                           // PRIVATE | FIXED
     mov x4, x12
-    mov x5, #0x2e0000                       // LX_IG_BLOB_FILE_OFF
+    mov x5, #0x300000                       // LX_IG_BLOB_FILE_OFF
     svc #0
     cmp x0, x11
     b.ne 11f

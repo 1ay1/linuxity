@@ -69,6 +69,7 @@ namespace lx::runtime::inguest {
         case S::clone: case S::fork: case S::vfork: case S::clone3: case S::set_robust_list: case S::rseq:
         case S::fchmod: case S::fchown: case S::statfs: case S::gettid:
         case S::utimensat: case S::fgetxattr: case S::flistxattr:
+        case S::chdir: case S::fchdir: case S::kill: case S::tkill: case S::tgkill:
             return true;
         default:
             return false;

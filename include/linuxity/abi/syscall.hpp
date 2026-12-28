@@ -579,13 +579,19 @@ private:
                 return do_getres(r, sc == Sysno::getresuid ? me().uids : me().gids);
 
             // -- benign process-init syscalls libc issues early ----------
-            // set_tid_address carries no host resource; serve it trivially so
-            // _start proceeds (return a plausible tid).
+            // set_tid_address: answered with the caller's tid as its pid
+            // namespace numbers it (like gettid). The kernel has to have the
+            // address all the same: a detached thread takes it back (0) before
+            // it frees its stack, and one that was only told so had the word
+            // cleared when it was gone, in memory that was another's by then.
             case Sysno::set_tid_address: {
-                // the caller's tid, as its pid namespace numbers it (like gettid)
+#if defined(__linux__)
+                return fwd();   // (the trap puts the tid right, see returns_pid)
+#else
                 const auto i = ids();
                 const auto pns = kernel::ProcessTable::pid_ns(k_.procs().ns_of(i.pid));
                 return val(k_.procs().pid_in(pns, i.tid));
+#endif
             }
 
             // -- signal state MUST reach the real host task. rt_sigaction
@@ -4251,6 +4257,17 @@ private:
             e != Errno::ok)
             return eno(e);
 
+        // With a slash or a dot after it the name is what the link leads to,
+        // a directory or nothing at all: never a link.
+        if ((raw0.size() > 1 && raw0.back() == '/') || dot_tail(raw0) != DotTail::none) {
+            const auto pc = k_.files().classify(resolve_arg(r, path_arg, at), false, true);
+            if (pc.realm == kernel::Realm2::absent) return eno(pc.error);
+            struct ::stat st{};
+            if (pc.realm != kernel::Realm2::host_backed) return eno(Errno::einval);
+            if (::stat(pc.host_path.c_str(), &st) != 0) return eno(wire::errno_from_host(errno));
+            return eno(S_ISDIR(st.st_mode) ? Errno::einval : Errno::enotdir);
+        }
+
         // /proc/self and /proc/thread-self ARE symlinks -- to "<pid>" and
         // "<pid>/task/<tid>". readlink must see them as such, but resolve_arg
         // rebinds them to /proc/<pid> first (so every OTHER path syscall
@@ -5038,7 +5055,10 @@ private:
             if (!S_ISDIR(st.st_mode)) return eno(Errno::enotdir);
         }
         // the directory itself, not the symlink it was reached by
-        k_.files().set_cwd(k_.files().canonical(abs));
+        abs = k_.files().canonical(abs);
+        // (the way to it has been checked; to be in it takes the same)
+        if (!privileged() && !guest_may(abs, 1)) return eno(Errno::eacces);
+        k_.files().set_cwd(abs);
         // Move the host cwd too, best effort and answer ignored, so an
         // over-long cwd-relative path can be rebased on it (see
         // rebase_on_dirfd). The guest's answer is the check above.
@@ -5074,13 +5094,15 @@ private:
     // update the tracked cwd. If the fd isn't one we bound, just forward.
     [[nodiscard]] Outcome do_fchdir(const Regs& r) {
         std::string_view gp = k_.files().path_of_fd(static_cast<int>(r.arg[0]));
-        if (!gp.empty()) {
+        struct ::stat st{};
+        // (a file's fd, or one that is closed: the kernel's to refuse, and the
+        // cwd stays)
+        if (!gp.empty() && host_fstat(static_cast<int>(r.arg[0]), st) == Errno::ok && S_ISDIR(st.st_mode)) {
             // entering a directory takes search permission, open or not
-            struct ::stat st{};
-            if (!privileged() && host_fstat(static_cast<int>(r.arg[0]), st) == Errno::ok && S_ISDIR(st.st_mode) &&
-                !guest_may(std::string{gp}, 1))
-                return eno(Errno::eacces);
-            k_.files().set_cwd(std::string{gp});
+            if (!privileged() && !guest_may(std::string{gp}, 1)) return eno(Errno::eacces);
+            // the directory itself, as do_chdir has it: the fd may be on
+            // record by a symlink
+            k_.files().set_cwd(k_.files().canonical(std::string{gp}));
         }
         return fwd();
     }
@@ -6036,6 +6058,13 @@ private:
             }
         }
         std::string abs = resolve_arg(r, path_arg, at);
+        // unlink of a name with a slash after it: a file isn't that, and a
+        // directory isn't unlink's to remove. (Resolved, the slash is gone.)
+        if (wi == Wi::remove && !removedir_flag(r, path_arg, at, rmdir_syscall))
+            if (const std::string raw = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)])); raw.size() > 1 && raw.back() == '/')
+                return eno(!guest_exists(abs) ? Errno::enoent
+                           : host_path_is_dir_nofollow(k_.files().classify(abs, false, /*follow=*/false).host_path) ? Errno::eisdir
+                                                                                                                    : Errno::enotdir);
         if (wi == Wi::remove && k_.files().guest_mounted_at(abs)) return eno(Errno::ebusy);
         if (wi == Wi::remove && k_.files().read_only(abs))      // whether it is there is not looked at
             return eno(k_.files().classify(abs, true, false, wi).error);
@@ -8732,12 +8761,14 @@ private:
         // a multithreaded process can't change its user namespace
         if ((flags & 0x10000000) && !p.threads.empty()) return eno(Errno::einval);
         k_.procs().unshare_ns(p, flags & kernel::kCloneNewMask);
+        // (a new mount or user namespace takes a root and cwd of one's own)
+        if (flags & (0x200 | 0x20000 | 0x10000000)) k_.files().unshare_fs(ids().pid);
         if (flags & 0x10000000) {
             // the creator holds every capability in its new user namespace,
             // and until a map is written its ids read as the overflow id
             p.cap_eff = p.cap_prm = p.cap_bnd = kernel::ProcInfo::kAllCaps;
         }
-        // the non-namespace bits (CLONE_FS, FILES, SYSVSEM) are per-task
+        // the other non-namespace bits (CLONE_FILES, SYSVSEM) are per-task
         // sharing the host already gives an unshared process
         if constexpr (requires { mem_.host_tid(); }) {
             // a network namespace only on paper leaves the guest on the

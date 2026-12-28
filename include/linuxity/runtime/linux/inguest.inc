@@ -14,6 +14,8 @@ public:
         if (!ig_own_.open(host::tmp_base(), code.data(), code.size())) return;
         ig_table_ = &ig_own_;
         ig_own_.set_fork_ok(!sys.processes_limited());
+        // (no arguments: EINVAL from a kernel that has the call)
+        ig_own_.set_thread_ok(!sys.processes_limited() && !host_filters() && ::syscall(435 /*clone3*/, nullptr, 0) == -1 && errno == EINVAL);
         if (!host_pids_) ig_own_.set_pid_top(static_cast<std::uint32_t>(next_gpid_ - 1));
         ig_own_.set_tty_requests(static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets)),
                                  static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets2)),
@@ -23,6 +25,7 @@ public:
         fs.set_on_fd_change([this](std::int32_t pid, int fd, bool held) { ig_fd_held(pid, fd, held); });
         fs.set_whiteout_log(&ig_wo_log_);
         fs.meta().set_change_log(&ig_meta_log_);
+        fs.set_on_move([this](std::string_view from, std::string_view to) { ig_own_.move_cwds(from, to); });
         ig_rebuild(k, sys);
     }
 
@@ -32,11 +35,6 @@ public:
     void ig_sync(K& k, S& sys) {
         if (!ig_table_) return;
         auto& fs = k.files();
-        // a rename moved some process's cwd along with it
-        if (const auto n = fs.cwd_moves(); n != ig_cwd_moves_seen_) {
-            ig_cwd_moves_seen_ = n;
-            for (const auto& [t, reg] : ig_regions_) ig_note_cwd_of(k, t);
-        }
         const char* const why = ig_off_why(fs, sys, false);
         const bool off = why != nullptr;
         ig_own_.set_off_op(kIgOpFutimens, fs.meta().any_flags());
@@ -852,7 +850,6 @@ private:
     std::uint64_t ig_patch_count_{0};
     std::vector<std::string> ig_meta_log_, ig_wo_log_;
     std::uint64_t ig_layout_seen_{~0ull}, ig_links_seen_{~0ull}, ig_dirs_seen_{0};
-    std::uint64_t ig_cwd_moves_seen_{0};
     std::size_t ig_socks_seen_{~std::size_t{0}};
     std::uint32_t ig_evsum_seen_{0};
     bool ig_off_{true}, ig_live_{false};
@@ -1235,8 +1232,13 @@ private:
             lx_ig_ev& ev = ig_evs_[i - rd];
             while (ev.seq != i + 1 && ++spins <= 2000 && ig_get(tg, slot(i), ev)) {}
             if (ev.seq != i + 1) { whole = false; continue; }
+            if (ev.op == LX_IG_EV_CHDIR) {
+                // where it is now, so once more does no harm; a process whose
+                // record is still to be made from its parent's comes later
+                if (const std::string at = ig_own_.cwd_of(tg); !at.empty() && !fs.moved_to(g, at)) whole = false;
+            }
             if (whole) done = i + 1;
-            if (ev.op == LX_IG_EV_NOOP || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
+            if (ev.op == LX_IG_EV_NOOP || ev.op == LX_IG_EV_CHDIR || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
             if (ig_older(reg, ev.fd, i)) continue;   // the dispatcher rebound it since, or it is done
             if (!whole) reg.fd_mark[ev.fd] = i + 1;
             if (ev.op == LX_IG_EV_CLOSE) {

@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 11                                // LX_IG_VERSION
+    .long 12                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -220,6 +220,38 @@ lx_ig_fork_end:
     call lx_ig_vforked
     jmp lx_ig_handled
 
+// long lx_ig_thread(struct kclone_args* a, unsigned long size, const uint64_t key[2]):
+// clone3. The thread it makes finds on its stack what do_thread (handler.c)
+// put there, and goes back to the stub with that.
+    .globl lx_ig_thread
+lx_ig_thread:
+    mov (%rdx), %r8
+    mov 8(%rdx), %r9
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $435, %eax
+    syscall
+    test %rax, %rax
+    jz 1f
+    ret
+1:  pop %rbp                                // .callee, and one to make it even
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    pop %rcx
+    mov $1, %ecx
+    pop %rbx
+    pop %r9
+    pop %r8
+    pop %r10
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    pop %rax
+    popfq
+    ret
+
 // Guest memory is touched only in here. A fault inside makes the supervisor
 // resume at lx_ig_fault_ret, which the C side treats as "fall back".
 // Neither routine touches the stack before its ret.
@@ -367,7 +399,7 @@ lx_ig_boot_probe:
     // the counters
     mov $9, %eax
     lea 0x360000(%r12), %rdi                // LX_IG_STATS_OFF
-    mov $0x20000, %esi                      // LX_IG_STATS_SIZE
+    mov $0x40000, %esi                      // LX_IG_STATS_SIZE
     mov $3, %edx
     mov $0x100001, %r10d
     mov %r13, %r8
@@ -383,7 +415,7 @@ lx_ig_boot_probe:
     mov $5, %edx
     mov $0x12, %r10d                        // PRIVATE | FIXED
     mov %r13, %r8
-    mov $0x2e0000, %r9d                     // LX_IG_BLOB_FILE_OFF
+    mov $0x300000, %r9d                     // LX_IG_BLOB_FILE_OFF
     syscall
     cmp %r12, %rax
     jne 6f
