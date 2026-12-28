@@ -442,7 +442,7 @@ inline bool copy_fd(int in, int out) {
         if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
             data.resize(padded);
             if (padded && !src.read_exact(data.data(), padded)) break;
-            const std::string body{data.data(), ::strnlen(data.data(), size)};
+            const std::string body = size ? std::string{data.data(), ::strnlen(data.data(), size)} : std::string{};
             if (type == 'L') long_name = body;
             else if (type == 'K') long_link = body;
             else if (type == 'x') {

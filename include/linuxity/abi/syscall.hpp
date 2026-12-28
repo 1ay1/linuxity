@@ -6093,6 +6093,13 @@ private:
             // A writable virtual file (comm) accepts content changes, the way
             // the kernel's does.
             if (wi == Wi::copy_leaf && virtual_is_writable(abs)) return val(0);
+            // /proc itself, or a file mounted by itself: what is asked for goes
+            // by the kind of thing it is, and then it is in use
+            if (wi == Wi::remove && privileged() && k_.files().mount_root(abs)) {
+                const auto vf = k_.files().produce(abs);
+                const bool dir = vf && vf->is_dir, as_dir = removedir_flag(r, path_arg, at, rmdir_syscall);
+                return eno(dir == as_dir ? Errno::ebusy : dir ? Errno::eisdir : Errno::enotdir);
+            }
             // remove and copy_leaf share the rule: both need write access to
             // the containing directory before reaching the inode op.
             return eno(virtual_mut_errno(abs, VMut::remove));
@@ -6177,8 +6184,12 @@ private:
             auto& lt = k_.files().links();
             if (!lt.empty() && (lt.backing_of(pc.host_path) != nullptr ||
                                 lt.has_aliases(pc.host_path))) {
-                Outcome lo = unlink_with_links(pc.host_path);
-                if (const auto* v = lo.get_if<Virtualize>(); v && v->ret >= 0) note_removed(abs);
+                std::string heir;
+                Outcome lo = unlink_with_links(pc.host_path, &heir);
+                if (const auto* v = lo.get_if<Virtualize>(); v && v->ret >= 0) {
+                    if (!heir.empty()) fds_to_heir(abs, heir);
+                    note_removed(abs);
+                }
                 return lo;
             }
             if (!removedir_flag(r, path_arg, at, rmdir_syscall) && k_.files().keep_mounted(pc.host_path)) {
@@ -6465,8 +6476,14 @@ private:
     [[nodiscard]] Outcome do_fchmod(const Regs& r) {
         std::string_view gp = k_.files().path_of_fd(static_cast<int>(r.arg[0]));
         std::uint32_t mode = static_cast<std::uint32_t>(r.arg[1]);
-        // (what is there under that name by now is another file)
-        if (!gp.empty() && host_fd_deleted(static_cast<int>(r.arg[0]))) return fwd();
+        // (what is there under that name by now is another file; one with
+        // other names has its mode on record under those)
+        std::string still;
+        if (!gp.empty() && host_fd_deleted(static_cast<int>(r.arg[0]))) {
+            still = other_name_of(std::string{gp}, static_cast<int>(r.arg[0]));
+            if (still.empty()) return fwd();
+            gp = still;
+        }
         if (gp.empty()) {
             // No recorded path for this fd. It may still be a perfectly good
             // host fd (one the guest inherited, or opened before we tracked
@@ -7144,7 +7161,7 @@ private:
     }
 
     // unlink of a name the link table knows.
-    [[nodiscard]] Outcome unlink_with_links(const std::string& name) {
+    [[nodiscard]] Outcome unlink_with_links(const std::string& name, std::string* heir_out = nullptr) {
         auto& lt = k_.files().links();
         if (lt.backing_of(name) != nullptr) {          // an alias: drop the name
             if (::unlink(name.c_str()) != 0) return eno(static_cast<Errno>(errno));
@@ -7156,10 +7173,22 @@ private:
         if (auto heir = lt.promote(name)) {
             if (host::rename(name.c_str(), heir->c_str()) != 0)
                 return eno(static_cast<Errno>(errno));
+            if (heir_out) *heir_out = *heir;
             return val(0);
         }
         if (::unlink(name.c_str()) != 0) return eno(static_cast<Errno>(errno));
         return val(0);
+    }
+    // The file guest path `name` was is at host path `heir` now, which one of
+    // its other names stands for: what has it open goes by that one.
+    void fds_to_heir(const std::string& name, const std::string& heir) {
+        const auto it = link_group_.find(name);
+        if (it == link_group_.end()) return;
+        for (const std::string& p : *it->second)
+            if (p != name && k_.files().classify(p, false, false).host_path == heir) {
+                k_.files().move_fds(name, p, [](std::int32_t, int) { return true; });
+                return;
+            }
     }
 
     // SCM_CREDENTIALS in a message being sent: who the caller says it is has to
@@ -10020,6 +10049,19 @@ public:
     // its other names to it and then sets the mode, through one of them. The
     // others stayed 0200, and GIMP on Fedora aborted at an icon it can't read.
     std::unordered_map<std::string, std::shared_ptr<std::set<std::string>>> link_group_;
+    // The file fd has open lost the name it was opened by: another it has.
+    [[nodiscard]] std::string other_name_of(const std::string& name, int fd) {
+        const auto it = link_group_.find(name);
+        struct ::stat want{}, st{};
+        if (it == link_group_.end() || host_fstat(fd, want) != Errno::ok) return {};
+        for (const std::string& p : *it->second) {
+            const auto pc = k_.files().classify(p, false, false);
+            if (pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty() && ::lstat(pc.host_path.c_str(), &st) == 0 &&
+                st.st_ino == want.st_ino && st.st_dev == want.st_dev)
+                return p;
+        }
+        return {};
+    }
     template <class F> void each_other_name(const std::string& name, F&& f) {
         const auto it = link_group_.find(name);
         if (it == link_group_.end()) return;
@@ -10088,11 +10130,12 @@ public:
     // A rename went through: guest path `from` is now `to`. The kernel ties a
     // landlock rule to the inode, so the rule moves with it; ours are keyed
     // by path, so rewrite them, in rule sets being built and in live domains.
-    void note_moved(const std::string& from, const std::string& to) {
+    // `all`: the fds open on it too (else the caller sees to those).
+    void note_moved(const std::string& from, const std::string& to, bool all = true) {
         namespace ll = kernel::landlock;
         k_.files().meta().rename(from, to);
         links_moved(from, to);
-        k_.files().moved(from, to);
+        if (all) k_.files().moved(from, to);
         // (a file of the image that was renamed stayed where it was as well)
         hide_lower(from);
         if (ll_sets_.empty() && ll_layers_ == 0) return;

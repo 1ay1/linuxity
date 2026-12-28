@@ -40,7 +40,7 @@ static_assert(sizeof(lx_ig_table) <= LX_IG_TABLE_SIZE, "in-guest table outgrew i
 static_assert(sizeof(lx_ig_proc) <= LX_IG_PROC_SIZE, "per-process area");
 static_assert(((LX_IG_TABLE_OFF + offsetof(lx_ig_table, dirs)) & 0xffff) == 0 &&
               ((LX_IG_TABLE_OFF + offsetof(lx_ig_table, own)) & 0xffff) == 0, "near slots in one 64 KB");
-static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE + 0x4000 <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
+static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
 static_assert(sizeof(lx_ig_stats) <= LX_IG_STATS_SIZE, "the counters");
 static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABLE_OFF | LX_IG_STATS_OFF |
                 LX_IG_BLOB_FILE_OFF | LX_IG_CODE_MAX) & 0xffff) == 0, "parts start on 64 KB");
@@ -254,7 +254,8 @@ public:
     // The names the blob made and removed since last time, each given to
     // `fn` (and on record when it returns) before the blob stops minding it.
     // One still being made is left for the next time -- for good only when
-    // its maker was killed over it, so then what is there decides.
+    // its maker was killed over it, so then what is there decides. The two
+    // slots of a rename or a link go to `fn` as one, with the first.
     [[nodiscard]] bool names_waiting() const {
         return stats_ && __atomic_load_n(&stats_->names_wr, __ATOMIC_ACQUIRE) != stats_->names_rd;
     }
@@ -262,6 +263,8 @@ public:
     void take_names(Fn&& fn) {
         if (!stats_) return;
         std::uint32_t rd = stats_->names_rd;
+        // (before the names: a file whose move is counted is in them)
+        moved_seen_ = __atomic_load_n(&stats_->moved, __ATOMIC_ACQUIRE);
         const std::uint32_t wr = __atomic_load_n(&stats_->names_wr, __ATOMIC_ACQUIRE);
         if (rd == wr) return;
         for (std::uint32_t i = rd; i != wr && i - rd < LX_IG_NAMES; ++i) {
@@ -275,8 +278,12 @@ public:
                 else if (now - name_stuck_at_ > std::chrono::seconds{2}) over = true;
             }
             if (!over) continue;
-            if (mine && (s & 3u) != LX_IG_NAME_NOOP && m.len < LX_IG_FD_PATH && !(name_seen_ >> (i & 63u) & 1u))
-                fn(std::string(m.path, m.len), m.op == LX_IG_NAME_MADE, m.uid, m.gid, (s & 3u) == LX_IG_NAME_DONE);
+            if (mine && (s & 3u) != LX_IG_NAME_NOOP && m.len < LX_IG_FD_PATH && !(name_seen_ >> (i & 63u) & 1u)) {
+                const bool pair = m.op == LX_IG_NAME_FROM || m.op == LX_IG_NAME_OF;
+                const lx_ig_name& to = stats_->names[(i + 1) & (LX_IG_NAMES - 1)];
+                if (m.op != LX_IG_NAME_TO && (!pair || (i + 1 != wr && to.op == LX_IG_NAME_TO && to.len < LX_IG_FD_PATH)))
+                    fn(m, pair ? &to : nullptr, (s & 3u) == LX_IG_NAME_DONE);
+            }
             name_seen_ |= std::uint64_t{1} << (i & 63u);
         }
         while (rd != wr && (name_seen_ >> (rd & 63u) & 1u)) {
@@ -437,6 +444,8 @@ public:
     // Every directory answer so far may be wrong (a rename, an rmdir).
     void bump_dirs() { begin(); bump_dirs_locked(); end(); }
     [[nodiscard]] std::uint32_t dir_gen() const { return t_ ? t_->dir_gen : 0; }
+    // What an fd's path is current by, for one that has what take_names gave.
+    [[nodiscard]] std::uint32_t fd_gen() const { return dir_gen() + moved_seen_; }
 
     // The cwd the blob uses for relative paths in host process `tgid`.
     // Unknown, long or full: no slot, and relative paths fall back.
@@ -519,6 +528,7 @@ private:
     std::uint32_t waited_seen_{0};
     std::uint64_t name_seen_{0};         // of names[]: taken, one before it still busy
     std::uint32_t name_stuck_{~0u};
+    std::uint32_t moved_seen_{0};
     std::chrono::steady_clock::time_point name_stuck_at_{};
     static_assert(LX_IG_NAMES == 64);
     static constexpr std::uint64_t kPidDead = 1;   // a slot whose entry went: a probe goes on past it

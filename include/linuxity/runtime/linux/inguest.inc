@@ -26,6 +26,10 @@ public:
         fs.set_whiteout_log(&ig_wo_log_);
         fs.meta().set_change_log(&ig_meta_log_);
         fs.set_on_move([this](std::string_view from, std::string_view to) { ig_own_.move_cwds(from, to); });
+        ig_on_name_ = [&sys](const std::string& from, const std::string& to, bool moved) {
+            if (moved) sys.note_moved(from, to, false);
+            else sys.note_linked(from, to);
+        };
         ig_rebuild(k, sys);
     }
 
@@ -68,28 +72,65 @@ public:
         ig_wo_log_.clear();
     }
 
-    // Put on record what the blob made and removed (lx_ig_name): a new file's
-    // owner, and that a removed one's record is gone.
+    // Put on record what the blob made, removed and renamed (lx_ig_name): a
+    // new file's owner and mode, that a removed one's record is gone, and
+    // whose is another's now.
     template <class K>
     void ig_take_names(K& k) {
         if (!ig_table_ || !ig_own_.names_waiting()) return;
         auto& fs = k.files();
         const kernel::MetaStore::Batch batch{fs.meta()};
-        ig_own_.take_names([&](const std::string& p, bool made, std::uint32_t uid, std::uint32_t gid, bool sure) {
+        ig_own_.take_names([&](const lx_ig_name& m, const lx_ig_name* other, bool sure) {
+            const std::string p(m.path, m.len), to = other ? std::string(other->path, other->len) : std::string{};
+            const bool made = m.op == LX_IG_NAME_MADE, moved = m.op == LX_IG_NAME_FROM;
             if (!sure) {   // killed over it: is it there?
-                const auto pc = fs.classify(p, /*for_write=*/false, /*follow=*/false);
-                struct ::stat st{};
-                if ((!pc.host_path.empty() && ::lstat(pc.host_path.c_str(), &st) == 0) != made) return;
+                const auto there = [&](const std::string& at, struct ::stat& st) {
+                    const auto pc = fs.classify(at, /*for_write=*/false, /*follow=*/false);
+                    return !pc.host_path.empty() && ::lstat(pc.host_path.c_str(), &st) == 0;
+                };
+                struct ::stat st{}, ts{};
+                if (other) {
+                    if (!there(to, ts) || ts.st_ino != other->ino || ts.st_dev != other->dev || there(p, st) == moved) return;
+                } else if (there(p, st) != made) {
+                    return;
+                }
             }
             const std::size_t logged = ig_meta_log_.size();
-            fs.meta().forget(p);
-            if (made && (uid || gid)) fs.meta().set_owner(p, uid, gid);
+            if (other) {
+                ig_on_name_(p, to, moved);
+                if (moved) {
+                    ig_moves_.push_back({p, to, other->dev, other->ino});
+                    fs.name_moved();
+                }
+            } else {
+                fs.meta().forget(p);
+                if (m.op == LX_IG_NAME_NODIR) fs.name_moved();
+                if (made && (m.uid || m.gid)) fs.meta().set_owner(p, m.uid, m.gid);
+                if (made && m.mode != LX_IG_OWN_HOST_MODE) fs.meta().set_mode(p, m.mode);
+            }
             if (!ig_live_) return;
             ig_note_record(fs, p);
+            if (other) ig_note_record(fs, to);
             // (in the table now; and it changes nobody's way to anywhere)
             if (ig_meta_log_.size() > logged) ig_meta_log_.resize(logged);
         });
     }
+    // The fds open on a file the blob renamed have its new name. By now their
+    // tables have what was opened before that, and since: one opened by the
+    // old name after it is another file, so the inode tells.
+    template <class K>
+    void ig_move_fds(K& k) {
+        for (const IgMove& m : std::exchange(ig_moves_, {}))
+            k.files().move_fds(m.from, m.to, [&](std::int32_t pid, int fd) {
+                const ::pid_t host = host_tid_of(pid);
+                struct ::stat st{};
+                return host > 0 && ::stat(("/proc/" + std::to_string(host) + "/fd/" + std::to_string(fd)).c_str(), &st) == 0 &&
+                       st.st_ino == m.ino && st.st_dev == m.dev;
+            });
+    }
+    struct IgMove { std::string from, to; std::uint64_t dev, ino; };
+    std::vector<IgMove> ig_moves_;
+    std::function<void(const std::string&, const std::string&, bool)> ig_on_name_;
 
     // Before the dispatcher looks at a trapped call: apply the fd changes
     // the blob made, in any process, so the dispatcher's fd tables are as
@@ -103,7 +144,7 @@ public:
         ig_take_names(k);
         if (ig_mailed_n_) ig_mail_read(host_tgid_of(cur_));
         const std::uint32_t sum = ig_own_.evsum();
-        if (sum == ig_evsum_seen_) return;
+        if (sum == ig_evsum_seen_) { if (!ig_moves_.empty()) ig_move_fds(k); return; }
         ig_evsum_seen_ = sum;
         for (std::size_t s = 0; s < LX_IG_CWD_SLOTS; ++s) {
             const std::uint32_t n = ig_own_.ev_count(static_cast<int>(s));
@@ -119,6 +160,13 @@ public:
                 ig_drain(k, tg, reg);
             }
         }
+        if (!ig_moves_.empty()) ig_move_fds(k);
+    }
+    // Task w, which has shared memory now, stops as it exits.
+    void ig_exit_told(::pid_t w) {
+        const auto it = ig_regions_.find(host_tgid_of(w));
+        if (it != ig_regions_.end() && it->second.base)
+            (void)ig_put(w, ig_proc_field(it->second.base, offsetof(lx_ig_proc, exit_told)), std::uint32_t{1});
     }
 
     // The current task trapped on a handled syscall. Count the site; at the
@@ -852,6 +900,8 @@ private:
     std::uint64_t ig_layout_seen_{~0ull}, ig_links_seen_{~0ull}, ig_dirs_seen_{0};
     std::size_t ig_socks_seen_{~std::size_t{0}};
     std::uint32_t ig_evsum_seen_{0};
+    std::array<std::uint16_t, LX_IG_FDS> ig_last_{};   // ig_drain's: an fd's last event, + 1
+    std::bitset<LX_IG_FDS> ig_again_;                  // and that it isn't the only one
     bool ig_off_{true}, ig_live_{false};
     const char* ig_why_{nullptr};   // what last turned it off
     // futimens: the blob's only call that changes a file it knows nothing of
@@ -1096,7 +1146,7 @@ private:
             if (!fs.fd_only_named_in(gpid, fd)) return e;
             e.kind = LX_IG_FD_NAMED;
             e.len = static_cast<std::uint16_t>(gp.size());
-            e.gen = ig_own_.dir_gen();
+            e.gen = ig_own_.fd_gen();
             e.dev = static_cast<std::uint64_t>(st.st_dev);
             e.ino = static_cast<std::uint64_t>(st.st_ino);
             std::memcpy(e.path, gp.data(), gp.size());
@@ -1124,7 +1174,7 @@ private:
             if (ds == 2) e.flags |= LX_IG_FD_STREAM;
             else if (ds == 0 && !fs.is_overlay_path(gp)) e.flags |= LX_IG_FD_NATIVE;
         }
-        e.gen = ig_own_.dir_gen();
+        e.gen = ig_own_.fd_gen();
         e.dev = static_cast<std::uint64_t>(st.st_dev);
         e.ino = static_cast<std::uint64_t>(st.st_ino);
         std::memcpy(e.path, gp.data(), gp.size());
@@ -1228,6 +1278,18 @@ private:
         std::uint32_t done = rd;
         bool whole = true;
         int spins = 0;
+        // Of several about one fd only the last says anything, when all are
+        // there: a program that opens and closes has one number for it all.
+        ig_last_.fill(0);
+        ig_again_.reset();
+        bool all = true;
+        for (std::uint32_t i = rd; all && i - rd < n; ++i) all = ig_evs_[i - rd].seq == i + 1;
+        for (std::uint32_t i = rd; all && i - rd < n; ++i)
+            if (const lx_ig_ev& ev = ig_evs_[i - rd]; ev.op != LX_IG_EV_NOOP && ev.op != LX_IG_EV_CHDIR && ev.fd >= 0 && ev.fd < static_cast<int>(LX_IG_FDS)) {
+                auto& last = ig_last_[static_cast<std::size_t>(ev.fd)];
+                if (last) ig_again_.set(static_cast<std::size_t>(ev.fd));
+                last = static_cast<std::uint16_t>(i - rd + 1);
+            }
         for (std::uint32_t i = rd; i - rd < n; ++i) {
             lx_ig_ev& ev = ig_evs_[i - rd];
             while (ev.seq != i + 1 && ++spins <= 2000 && ig_get(tg, slot(i), ev)) {}
@@ -1239,6 +1301,7 @@ private:
             }
             if (whole) done = i + 1;
             if (ev.op == LX_IG_EV_NOOP || ev.op == LX_IG_EV_CHDIR || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
+            if (all && ig_last_[static_cast<std::size_t>(ev.fd)] != i - rd + 1) continue;
             if (ig_older(reg, ev.fd, i)) continue;   // the dispatcher rebound it since, or it is done
             if (!whole) reg.fd_mark[ev.fd] = i + 1;
             if (ev.op == LX_IG_EV_CLOSE) {
@@ -1249,8 +1312,9 @@ private:
             const std::string p(ev.path, ev.len);
             const bool lazy = (ev.flags & LX_IG_FD_DIR) && !(ev.flags & LX_IG_FD_NATIVE);
             // the decision to list natively, for an fd the dispatcher already
-            // has bound to this path: drop just its unbuilt stream
-            const bool same = fs.path_of_fd_in(g, ev.fd) == p &&
+            // has bound to this path: drop just its unbuilt stream (not where
+            // it was closed in between: that is a listing from the start)
+            const bool same = !ig_again_.test(static_cast<std::size_t>(ev.fd)) && fs.path_of_fd_in(g, ev.fd) == p &&
                               (fs.dir_state_in(g, ev.fd) != 0) == lazy;
             if (!same) fs.apply_guest_fd(g, ev.fd, &p, lazy);
         }

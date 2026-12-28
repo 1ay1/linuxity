@@ -65,11 +65,12 @@ namespace lx::runtime::inguest {
         case S::getpgid: case S::getsid:
         case S::set_tid_address: case S::getcwd: case S::ioctl: case S::pread64:
         case S::prlimit64: case S::wait4:
-        case S::mkdir: case S::mkdirat: case S::unlink: case S::unlinkat:
+        case S::mkdir: case S::mkdirat: case S::unlink: case S::unlinkat: case S::rmdir:
         case S::clone: case S::fork: case S::vfork: case S::clone3: case S::set_robust_list: case S::rseq:
         case S::fchmod: case S::fchown: case S::statfs: case S::gettid:
         case S::utimensat: case S::fgetxattr: case S::flistxattr:
         case S::chdir: case S::fchdir: case S::kill: case S::tkill: case S::tgkill:
+        case S::rename: case S::renameat: case S::renameat2: case S::link: case S::linkat: case S::mmap:
             return true;
         default:
             return false;

@@ -53,6 +53,7 @@
 #include <optional>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <climits>
 #include <chrono>
 #include <cstdio>
@@ -786,6 +787,7 @@ public:
                 // when its holder dies. The mapping itself is the host's to make.
                 if (boot_sc == abi::Sysno::mmap) {
                     exit_stop(w, true);
+                    ig_exit_told(w);
                     resume_run(w, 0);
                     continue;
                 }

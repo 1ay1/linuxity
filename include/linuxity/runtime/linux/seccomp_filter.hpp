@@ -426,6 +426,8 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     const auto arg = [](std::size_t i) { return offsetof(seccomp_data, args) + i * 8; };
     const auto arg_hi = [&](std::size_t i) { return arg(i) + 4; };
     constexpr auto num = [](abi::Sysno sc) { return encode(kHostArch, sc); };
+    const auto& key = inguest::key();
+    const auto lo = [](std::uint64_t v) { return static_cast<std::uint32_t>(v); };
 
     load(offsetof(seccomp_data, arch));
     test(BPF_JEQ, kArch, next, enosys);
@@ -536,14 +538,22 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // UNTRAPPED(mmap,9): trapped here by argument, only memory both shared
     // and writable, where a lock can outlive its owner: from then on the
     // task stops as it exits (see exit_stop). Not the counters page every
-    // process maps for the in-guest handler.
-    test(BPF_JEQ, num(abi::Sysno::mmap), next, over(6));
+    // process maps for the in-guest handler, nor one the handler asks for
+    // once the task does stop (do_mmap in handler.c: half the key, where the
+    // kernel doesn't look at prot and flags).
+    test(BPF_JEQ, num(abi::Sysno::mmap), next, over(key.armed ? 10 : 6));
     load(arg(3));
     test(BPF_JSET, 1 /*MAP_SHARED*/, next, allow);
     load(arg(2));
     test(BPF_JSET, 2 /*PROT_WRITE*/, next, allow);
     load(arg(0));
-    test(BPF_JEQ, static_cast<std::uint32_t>(dso::fixed_base() + LX_IG_STATS_OFF), allow, trace);
+    test(BPF_JEQ, static_cast<std::uint32_t>(dso::fixed_base() + LX_IG_STATS_OFF), allow, key.armed ? next : trace);
+    if (key.armed) {
+        load(arg_hi(2));
+        test(BPF_JEQ, lo(key.k[0]), next, trace);
+        load(arg_hi(3));
+        test(BPF_JEQ, lo(key.k[0] >> 32), allow, trace);
+    }
     // UNTRAPPED(ioctl,16): trapped here by argument, all but the requests of
     // type 0x94: FICLONE, FICLONERANGE and FIDEDUPERANGE (and btrfs's own),
     // which act on files the guest already has open and name nothing of its
@@ -568,18 +578,21 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // The in-guest handler's own calls carry a 128-bit key in args 4 and 5
     // (inguest_table.hpp) and run. Only a few read-only calls ever carry it,
     // but checking the key alone is enough: nothing else guesses 128 random
-    // bits.
+    // bits -- or 96, for the two calls whose flags are an int in arg 4, with
+    // the key's other half above it.
     const std::size_t at_trace = f.size();
-    if (const auto& key = inguest::key(); key.armed) {
-        const auto lo = [](std::uint64_t v) { return static_cast<std::uint32_t>(v); };
-        load(arg(4));
-        test(BPF_JEQ, lo(key.k[0]), next, over(7));
+    if (key.armed) {
         load(arg_hi(4));
-        test(BPF_JEQ, lo(key.k[0] >> 32), next, over(5));
+        test(BPF_JEQ, lo(key.k[0] >> 32), next, over(10));
         load(arg(5));
-        test(BPF_JEQ, lo(key.k[1]), next, over(3));
+        test(BPF_JEQ, lo(key.k[1]), next, over(8));
         load(arg_hi(5));
-        test(BPF_JEQ, lo(key.k[1] >> 32), next, over(1));
+        test(BPF_JEQ, lo(key.k[1] >> 32), next, over(6));
+        load(arg(4));
+        test(BPF_JEQ, lo(key.k[0]), over(3), next);
+        load(offsetof(seccomp_data, nr));
+        test(BPF_JEQ, num(abi::Sysno::renameat2), over(1), next);
+        test(BPF_JEQ, num(abi::Sysno::linkat), next, over(1));
         ret(SECCOMP_RET_ALLOW);
     }
     ret(SECCOMP_RET_TRACE);

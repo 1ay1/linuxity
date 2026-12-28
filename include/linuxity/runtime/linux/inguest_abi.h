@@ -22,14 +22,14 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 12u
+#define LX_IG_VERSION 13u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
    those are 16 KB on newer Android phones, up to 64 KB on arm64 servers */
 #define LX_IG_CODE_MAX    0x10000ULL   /* r-x */
 #define LX_IG_PROC_OFF    0x10000ULL   /* rw (with the event ring) */
-#define LX_IG_PROC_SIZE   0x8000ULL
+#define LX_IG_PROC_SIZE   0x10000ULL
 #define LX_IG_FDMAP_OFF   0x20000ULL   /* rw: fd -> what it is, by fd number */
 #define LX_IG_FDS         1024u
 #define LX_IG_FD_PATH     224u
@@ -80,7 +80,7 @@
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    8u
+#define LX_IG_STUB_ABI    9u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -103,7 +103,7 @@
 #define LX_IG_EXC_BLOOM_WORDS 512u   /* 4 KB */
 #define LX_IG_CWD_SLOTS  256u    /* processes whose cwd the blob knows */
 #define LX_IG_CWD_MAX    256u    /* longer cwds: relative paths fall back */
-#define LX_IG_EVENTS     128u    /* fd events a process can hold unapplied */
+#define LX_IG_EVENTS     256u    /* fd events a process can hold unapplied */
 #define LX_IG_SUBSTS     512u    /* files with a rewritten copy (or known to need none) */
 #define LX_IG_SUBST_PATH 160u
 #define LX_IG_PIDS       2048u
@@ -294,7 +294,9 @@ struct lx_ig_proc {
     char     exe[256];
     /* Its wait4 is the supervisor's: it has threads (glibc's cancellation
        looks at the pc a call blocks at), or traces another process. */
-    uint32_t no_wait, pad3;
+    uint32_t no_wait;
+    uint32_t exit_told;  /* each of its tasks stops as it exits: one more shared
+                            mapping changes nothing for the supervisor */
     struct lx_ig_crit crit[LX_IG_STACKS];   /* (on a page every process writes) */
     struct lx_ig_ev ev[LX_IG_EVENTS];
 };
@@ -324,7 +326,7 @@ struct lx_ig_fd {
                            only the supervisor (or nobody) knows */
     uint8_t  flags;
     uint16_t len;
-    uint32_t gen;       /* table.dir_gen when the path was last known right */
+    uint32_t gen;       /* table.dir_gen + stats.moved when the path was last known right */
     uint32_t ref;       /* UNION: which listing slot, + 1. Else the table.seq at which
                            nothing on record made the file at path special, and no
                            link led to it (0: not known); good while that is the seq */
@@ -374,12 +376,18 @@ struct lx_ig_union {
    trapped call; until then a stat finds the owner here, by inode. `state` is
    index << 2 | LX_IG_NAME_*, 0 for a slot nobody has. */
 enum { LX_IG_NAME_BUSY = 1, LX_IG_NAME_DONE = 2, LX_IG_NAME_NOOP = 3 };
-enum { LX_IG_NAME_MADE = 1, LX_IG_NAME_GONE = 2 };
+/* A rename is two of them, one after the other: FROM, with the old name and
+   the inode of the file it replaced (0: none, or it lives on), and TO, with
+   the new name. So is a link: OF, the name there was, and TO. The second is
+   finished first. */
+enum { LX_IG_NAME_MADE = 1, LX_IG_NAME_GONE = 2, LX_IG_NAME_FROM = 3, LX_IG_NAME_OF = 4, LX_IG_NAME_TO = 5,
+       LX_IG_NAME_NODIR = 6 /* GONE, and it was a directory */ };
 struct lx_ig_name {
     uint32_t state;
     uint16_t op, len;
     uint64_t dev, ino;
     uint32_t uid, gid;
+    uint32_t mode, pad;    /* kept on record, or LX_IG_OWN_HOST_MODE */
     char     path[LX_IG_FD_PATH];
 };
 /* A directory some process found good (dir_verify() and caller_may_walk() in
@@ -400,7 +408,9 @@ struct lx_ig_stats {
        (guest << 32 | host), at the pid's own index and on for PROBES slots.
        Written by the supervisor. One that isn't here is asked about. */
     uint64_t pids[LX_IG_PIDS], gpids[LX_IG_PIDS];
-    uint32_t waited_wr, pad2;            /* guest pids the blob's waits returned */
+    uint32_t waited_wr;                  /* guest pids the blob's waits returned */
+    uint32_t moved;                      /* files the blob has renamed */
+    uint32_t dirs_gone, pad2;            /* directories it has removed */
     int32_t  waited[LX_IG_WAITED];
     uint32_t names_wr, names_rd;         /* names[]: taken (blob), on record (supervisor) */
     struct lx_ig_name names[LX_IG_NAMES];

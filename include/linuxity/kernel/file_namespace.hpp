@@ -378,6 +378,15 @@ public:
             for (auto& [fd, p] : t.paths) fix(p);
         for (auto& [fd, p] : inherited_fds_.paths) fix(p);
     }
+    // The same for one file and the fds that `is_it` (pid, fd) says are on it.
+    template <class F>
+    void move_fds(const std::string& from, const std::string& to, F&& is_it) {
+        for (auto& [pid, t] : fd_tables_)
+            for (auto& [fd, p] : t.paths)
+                if (p == from && is_it(pid, fd)) p = to;
+    }
+    // A file has another's name since: what was found out about names is old.
+    void name_moved() { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
     // Told of every such rename (the in-guest handler has cwds of its own).
     void set_on_move(std::function<void(std::string_view, std::string_view)> f) { on_move_ = std::move(f); }
 
@@ -2646,7 +2655,12 @@ public:
         const Mount *x = deepest(a), *y = deepest(b);
         return x != y && x && y && (x->guest || y->guest);
     }
-    // Is something the guest mounted sitting right here?
+    // Is `abs` where something is mounted?
+    [[nodiscard]] bool mount_root(std::string_view abs) const {
+        const Mount* m = deepest(abs);
+        return m && m->prefix == abs;
+    }
+    // By the guest?
     [[nodiscard]] bool guest_mounted_at(std::string_view abs) const {
         const Mount* m = deepest(abs);
         return m && m->guest && m->prefix == abs;
