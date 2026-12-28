@@ -225,6 +225,13 @@ public:
         tasks_[pid];
         colo_.adopt(pid, born_narrow_);
         ++live_;
+        // No fork event will tell of it: known now, or its end would be taken
+        // for that of a child nobody had heard of yet, and the next process
+        // to get its number for that one. Left standing at its first stop, it
+        // hung whoever waited for it: on a phone, with 32768 numbers to go
+        // round, any program of an environment that had been up for a while.
+        announced_.insert(pid);
+        exited_early_.erase(pid);
         bootstrapping_.insert(pid);
         tgid_cache_[pid] = pid;
         const std::int32_t g = gpid_of(pid);
@@ -609,7 +616,9 @@ public:
                 // Already exited: its reap event went out, so announcing it now
                 // would leave a dead row in ps and /proc. The pid can't have
                 // been reused: its parent is stopped right here, unable to reap.
-                const bool gone = np && exited_early_.erase(child);
+                // (one that is there to be seen, and not as a zombie, is another
+                // of the same number: that one's creator died without a word)
+                const bool gone = np && exited_early_.erase(child) && !runs_still(child);
                 // a process the blob made: what is noted of a clone is of an
                 // earlier one that failed
                 if (!tasks_[w].in_call) {
@@ -4414,6 +4423,16 @@ private:
     // First stops of tasks whose creator's clone event isn't in yet.
     std::vector<ReadyStop> newborn_;
     std::unordered_set<::pid_t> orphans_;   // newborns nobody will announce: take them as they are
+    [[nodiscard]] static bool runs_still(::pid_t tid) {
+        const int fd = ::open(("/proc/" + std::to_string(tid) + "/stat").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        char b[128];
+        const ::ssize_t n = ::read(fd, b, sizeof b - 1);
+        ::close(fd);
+        const std::string_view all{b, static_cast<std::size_t>(std::max<::ssize_t>(n, 0))};
+        const auto at = all.rfind(") ");
+        return at != all.npos && at + 2 < all.size() && all[at + 2] != 'Z' && all[at + 2] != 'X';
+    }
     // Serve the held stop of `child` next.
     void release_newborn(::pid_t child) {
         std::erase_if(newborn_, [&](const ReadyStop& n) {
@@ -4739,6 +4758,7 @@ private:
                 legacy_forget(w);
                 ig_late_.erase(w);
                 if (tgid_cache_.count(w) && tgid_cache_[w] == w) ig_reaped(w);
+                announced_.erase(w);
                 const bool counted = tasks_.erase(w) != 0;   // see next()
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -4764,6 +4784,10 @@ private:
                 auto child = static_cast<::pid_t>(np);
                 if (np && tasks_.emplace(child, Task{}).second)
                     ++live_;
+                if (np) {       // (as in next())
+                    announced_.insert(child);
+                    exited_early_.erase(child);
+                }
                 if (lean_.count(w)) lean_.insert(child);
                 release_newborn(child);
                 const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
