@@ -14,6 +14,7 @@ add_library(linuxity_display_core STATIC
     core/desktop.cpp
     core/fd_io.cpp
     core/seat.cpp
+    core/data_device.cpp
     core/scale.cpp
     core/extras.cpp
     core/gestures.cpp

@@ -1,5 +1,4 @@
-// src/display/core/seat.cpp -- wl_seat: pointer, keyboard, and the
-// clipboard (wl_data_device), bridged to the host's.
+// src/display/core/seat.cpp -- wl_seat: pointer, keyboard and touch.
 //
 // The keymap is sent as XKB include statements (RMLVO), not a compiled
 // map: every client compiles it against its own /usr/share/X11/xkb, so the
@@ -30,11 +29,6 @@ constexpr std::uint32_t kShift = 1u << 0, kLock = 1u << 1, kControl = 1u << 2, k
                         kMod2 = 1u << 4, kMod4 = 1u << 6;
 
 constexpr std::uint32_t KEY_LEFTCTRL = 29, KEY_RIGHTCTRL = 97, KEY_LEFTMETA = 125, KEY_RIGHTMETA = 126;
-
-constexpr std::string_view kTextMimes[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"};
-[[nodiscard]] bool is_text_mime(std::string_view m) {
-    return std::find(std::begin(kTextMimes), std::end(kTextMimes), m) != std::end(kTextMimes);
-}
 
 }  // namespace
 
@@ -89,89 +83,6 @@ private:
     Seat* seat_;
 };
 
-class DataSource final : public Object<WlDataSource>, public SelectionSource {
-public:
-    DataSource(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
-    void send_to(std::string_view mime, wire::Fd fd) override { send(WlDataSource::Ev::send, mime, wire::FdArg{fd.get()}); }
-    void cancelled() override { send(WlDataSource::Ev::cancelled); }
-    [[nodiscard]] bool live() const override { return alive(); }
-    [[nodiscard]] Client* from() const override { return &client(); }
-protected:
-    void request(std::uint16_t op, wire::Args& a) override {
-        if (op == WlDataSource::Req::offer) mimes.emplace_back(a.str(0));
-    }
-    void on_destroy() override { seat_->source_gone(this); }
-private:
-    Seat* seat_;
-};
-
-class DataOffer final : public Object<WlDataOffer> {
-public:
-    DataOffer(Client& c, std::uint32_t v, ObjectId id, std::weak_ptr<SelectionSource> src,
-              std::shared_ptr<const std::string> host_text)
-        : Object(c, v, id), source_(std::move(src)), host_text_(std::move(host_text)) {}
-protected:
-    void request(std::uint16_t op, wire::Args& a) override {
-        if (op != WlDataOffer::Req::receive) return;
-        auto fd = a.take_fd(1);
-        if (host_text_) {
-            write_all(client().server().loop(), std::move(fd), *host_text_);
-        } else if (auto s = source_.lock(); s && s->live()) {
-            s->send_to(a.str(0), std::move(fd));
-        }
-    }
-private:
-    std::weak_ptr<SelectionSource> source_;
-    std::shared_ptr<const std::string> host_text_;
-};
-
-class DataDevice final : public Object<WlDataDevice> {
-public:
-    DataDevice(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
-    void offer(const std::shared_ptr<SelectionSource>& src, const std::shared_ptr<const std::string>& host_text,
-               const std::vector<std::string>& mimes) {
-        if (!src && !host_text) { send(WlDataDevice::Ev::selection, wire::Null{}); return; }
-        auto o = client().create_server_side<DataOffer>(version(), src, host_text);
-        send(WlDataDevice::Ev::data_offer, wire::NewId{o->id()});
-        for (const auto& m : mimes) o->send(WlDataOffer::Ev::offer, m);
-        send(WlDataDevice::Ev::selection, wire::Object{o->id()});
-    }
-protected:
-    void request(std::uint16_t op, wire::Args& a) override {
-        switch (op) {
-            case WlDataDevice::Req::set_selection: {
-                auto src = a.obj(0) ? client().get<DataSource>(a.obj(0)) : nullptr;
-                seat_->set_selection(src);
-                break;
-            }
-            case WlDataDevice::Req::start_drag: {
-                // No drag and drop yet: end it before it starts.
-                if (auto src = a.obj(0) ? client().get<DataSource>(a.obj(0)) : nullptr)
-                    src->send(WlDataSource::Ev::cancelled);
-                break;
-            }
-            default: break;
-        }
-    }
-private:
-    Seat* seat_;
-};
-
-class DataDeviceManager final : public Object<WlDataDeviceManager> {
-public:
-    DataDeviceManager(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
-protected:
-    void request(std::uint16_t op, wire::Args& a) override {
-        if (op == WlDataDeviceManager::Req::create_data_source) {
-            (void)client().create<DataSource>(a.new_id(0), version(), *seat_);
-        } else if (op == WlDataDeviceManager::Req::get_data_device) {
-            if (auto d = client().create<DataDevice>(a.new_id(0), version(), *seat_)) seat_->add_data_device(d);
-        }
-    }
-private:
-    Seat* seat_;
-};
-
 // A surface acting as the pointer's image.
 class CursorRole final : public SurfaceRole {
 public:
@@ -187,9 +98,6 @@ private:
 void bind_seat_globals(Compositor& comp);
 void bind_seat_globals(Compositor& comp) {
     comp.server().add_global<WlSeat>(8, [&comp](Client& c, std::uint32_t v, ObjectId id) { comp.seat().bind(c, v, id); });
-    comp.server().add_global<WlDataDeviceManager>(3, [&comp](Client& c, std::uint32_t v, ObjectId id) {
-        (void)c.create<DataDeviceManager>(id, v, comp.seat());
-    });
 }
 
 // -- Seat ----------------------------------------------------------------------
@@ -299,11 +207,6 @@ void Seat::send_keymap() {
     }
 }
 
-void Seat::add_data_device(const std::shared_ptr<DataDevice>& d) {
-    data_devices_.push_back(d);
-    if (auto s = kb_focus_.lock(); s && &s->client() == &d->client()) offer_selection(d->client());
-}
-
 // -- pointer ---------------------------------------------------------------------
 
 void Seat::pointer_frame(Client& c) {
@@ -328,6 +231,7 @@ void Seat::send_pointer_leave() {
 }
 
 void Seat::pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t) {
+    if (dragging()) return drag_motion(win, vx, vy, t);
     auto focus = ptr_focus_.lock();
     double lx = 0, ly = 0;
     if (buttons_down_ && focus && ptr_window_.lock().get() == &win) {
@@ -373,6 +277,10 @@ void Seat::pointer_button(AppWindow& win, PointerButton b, bool pressed, std::ui
     if (pressed && !popups_.empty() && !in_popup_chain(&win)) dismiss_popups();
     if (pressed) ++buttons_down_;
     else if (buttons_down_) --buttons_down_;
+    if (dragging()) {
+        if (!buttons_down_) end_drag(true, t);
+        return;
+    }
     auto s = ptr_focus_.lock();
     if (!s || !s->alive()) return;
     const std::uint32_t serial = comp_->server().next_serial();
@@ -425,8 +333,8 @@ void Seat::touch_down(AppWindow& win, std::int32_t id, double vx, double vy, std
     if (!hit) return;
     win.pointer_comes();
     std::erase_if(fingers_, [id](const Finger& f) { return f.id == id; });
-    fingers_.push_back({id, hit->self(), win.window_self()});
     const std::uint32_t serial = comp_->server().next_serial();
+    fingers_.push_back({id, hit->self(), win.window_self(), serial, vx, vy});
     press_serial_ = serial;
     each_touch(hit->client(), [&](Touch& c) {
         c.send(WlTouch::Ev::down, serial, t, wire::Object{hit->id()}, id, wire::Fixed::from(lx), wire::Fixed::from(ly));
@@ -435,8 +343,11 @@ void Seat::touch_down(AppWindow& win, std::int32_t id, double vx, double vy, std
 }
 
 void Seat::touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t) {
+    if (dragging(id)) return drag_finger(vx, vy, t);
     const auto f = std::ranges::find(fingers_, id, &Finger::id);
     if (f == fingers_.end()) return;
+    f->x = vx;
+    f->y = vy;
     auto s = f->on.lock();
     auto w = f->win.lock();
     if (!s || !s->alive() || !w || !w->window_alive()) return;
@@ -449,6 +360,7 @@ void Seat::touch_motion(std::int32_t id, double vx, double vy, std::uint32_t t) 
 }
 
 void Seat::touch_up(std::int32_t id, std::uint32_t t) {
+    if (dragging(id)) return end_drag(true, t);
     const auto f = std::ranges::find(fingers_, id, &Finger::id);
     if (f == fingers_.end()) return;
     auto s = f->on.lock();
@@ -469,6 +381,7 @@ void Seat::touch_frame() {
 }
 
 void Seat::touch_cancel() {
+    if (drag_ && !dragging()) cancel_drag();
     std::vector<Client*> to;
     for (const Finger& f : std::exchange(fingers_, {}))
         if (auto s = f.on.lock(); s && s->alive()) to.push_back(&s->client());
@@ -480,9 +393,16 @@ void Seat::touch_cancel() {
 
 // -- cursor -------------------------------------------------------------------------
 
-void Seat::set_cursor(Pointer& from, std::uint32_t, std::shared_ptr<Surface> s, Point hotspot) {
+// Whose cursor it is: the client's under the pointer, or, in a drag, the one's
+// that began it.
+bool Seat::has_pointer(const Client& c) const {
+    if (dragging()) return is_drag_source(c);
     auto focus = ptr_focus_.lock();
-    if (!focus || &focus->client() != &from.client()) return;   // only the client under the pointer
+    return focus && &focus->client() == &c;
+}
+
+void Seat::set_cursor(Pointer& from, std::uint32_t, std::shared_ptr<Surface> s, Point hotspot) {
+    if (!has_pointer(from.client())) return;
     if (!s) {
         cursor_surface_.reset();
         comp_->host().set_cursor({});
@@ -507,8 +427,7 @@ void Seat::cursor_committed(Surface& s) {
 }
 
 void Seat::set_cursor_shape(Client& from, CursorShape shape) {
-    auto focus = ptr_focus_.lock();
-    if (!focus || &focus->client() != &from) return;   // only the client under the pointer
+    if (!has_pointer(from)) return;
     cursor_surface_.reset();
     comp_->host().set_cursor_shape(shape);
 }
@@ -591,6 +510,7 @@ void Seat::key(std::uint32_t code, bool pressed, std::uint32_t t) {
         if (code == KEY_LEFTMETA) code = KEY_LEFTCTRL;
         else if (code == KEY_RIGHTMETA) code = KEY_RIGHTCTRL;
     }
+    if (constexpr std::uint32_t KEY_ESC = 1; pressed && code == KEY_ESC && drag_) return cancel_drag();
     if (pressed) {
         if (std::find(keys_down_.begin(), keys_down_.end(), code) != keys_down_.end()) return;   // host auto-repeat
         keys_down_.push_back(code);
@@ -625,6 +545,7 @@ void Seat::modifiers(Modifiers m) {
     if (m == mods_) return;
     mods_ = m;
     send_modifiers();
+    drag_modifiers();
 }
 
 namespace {
@@ -719,100 +640,10 @@ bool Seat::in_popup_chain(const AppWindow* w) const {
     return std::any_of(popups_.begin(), popups_.end(), [w](const auto& p) { return p.lock().get() == w; });
 }
 
-// -- selection --------------------------------------------------------------------------
-
-const std::vector<std::string>& Seat::text_mimes() {
-    static const std::vector<std::string> all{std::begin(kTextMimes), std::end(kTextMimes)};
-    return all;
-}
-
-void Seat::offer_selection(Client& to) {
-    std::erase_if(data_devices_, [](const auto& w) { auto d = w.lock(); return !d || !d->alive(); });
-    auto src = selection_.lock();
-    if (src && !src->live()) src = nullptr;
-    std::shared_ptr<const std::string> host_text;
-    std::vector<std::string> mimes;
-    if (src) {
-        mimes = src->mimes;
-    } else if (selection_from_host_) {
-        if (HostClipboard* hc = comp_->host().clipboard())
-            if (auto t = hc->text()) {
-                host_text = std::make_shared<const std::string>(std::move(*t));
-                mimes = text_mimes();
-            }
-    }
-    for (auto& w : data_devices_) {
-        auto d = w.lock();
-        if (&d->client() != &to) continue;
-        d->offer(src, host_text, mimes);
-    }
-}
-
-std::vector<std::string> Seat::selection_mimes() const {
-    if (auto src = selection_.lock(); src && src->live()) return src->mimes;
-    return selection_from_host_ && comp_->host().clipboard() ? text_mimes() : std::vector<std::string>{};
-}
-
-void Seat::read_selection(std::string_view mime, wire::Fd to) {
-    if (auto src = selection_.lock(); src && src->live()) return src->send_to(mime, std::move(to));
-    HostClipboard* const hc = selection_from_host_ ? comp_->host().clipboard() : nullptr;
-    if (auto t = hc ? hc->text() : std::nullopt) write_all(comp_->server().loop(), std::move(to), std::move(*t));
-}
-
-void Seat::selection_changed() {
-    const auto src = selection_.lock();
-    for (auto& f : selection_listeners_) f(src.get());
-    if (auto f = kb_focus_.lock(); f && f->alive()) offer_selection(f->client());
-}
-
-void Seat::set_selection(std::shared_ptr<SelectionSource> src) {
-    if (auto old = selection_.lock(); old && old != src && old->live()) old->cancelled();
-    selection_ = src;
-    selection_from_host_ = false;
-    // Copy it out to the host clipboard, so the Mac (or Android, or Windows)
-    // can paste what a Linux app copied.
-    if (src) {
-        HostClipboard* hc = comp_->host().clipboard();
-        const auto it = std::find_if(src->mimes.begin(), src->mimes.end(), [](const std::string& m) { return is_text_mime(m); });
-        if (hc && it != src->mimes.end()) {
-            int p[2];
-            if (::pipe(p) == 0) {
-                (void)::fcntl(p[0], F_SETFD, FD_CLOEXEC);
-                (void)::fcntl(p[1], F_SETFD, FD_CLOEXEC);
-                src->send_to(*it, wire::Fd{p[1]});
-                read_all(comp_->server().loop(), wire::Fd{p[0]}, [this, hc](std::string text) {
-                    if (text.empty()) return;
-                    hc->set_text(std::move(text));
-                    host_clip_gen_ = hc->generation();
-                });
-            }
-        }
-    }
-    selection_changed();
-}
-
-void Seat::source_gone(const SelectionSource* src) {
-    if (selection_.lock().get() != src) return;
-    selection_.reset();
-    selection_changed();
-}
-
-void Seat::host_clipboard_check() {
-    HostClipboard* hc = comp_->host().clipboard();
-    if (!hc) return;
-    const std::uint64_t g = hc->generation();
-    if (g == host_clip_gen_) return;
-    host_clip_gen_ = g;
-    // someone outside copied: that is the selection now
-    if (auto old = selection_.lock(); old && old->live()) old->cancelled();
-    selection_.reset();
-    selection_from_host_ = true;
-    selection_changed();
-}
-
 // -- teardown ----------------------------------------------------------------------------
 
 void Seat::unmapped(Surface* s) {
+    drag_forget(s, true);
     auto in_tree = [s](const std::shared_ptr<Surface>& f) { return f && f->root() == s; };
     if (in_tree(ptr_focus_.lock())) { buttons_down_ = 0; send_pointer_leave(); }
     if (in_tree(kb_focus_.lock())) {
@@ -823,6 +654,7 @@ void Seat::unmapped(Surface* s) {
 }
 
 void Seat::forget(Surface* s) {
+    drag_forget(s, false);
     std::erase_if(fingers_, [s](const Finger& f) { auto on = f.on.lock(); return !on || on.get() == s; });
     if (ptr_focus_.lock().get() == s) { ptr_focus_.reset(); buttons_down_ = 0; }
     if (kb_focus_.lock().get() == s) kb_focus_.reset();

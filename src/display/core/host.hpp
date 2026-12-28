@@ -229,6 +229,12 @@ public:
     virtual void begin_resize(std::uint32_t edges) { (void)edges; }
     virtual void move_popup(Point at) { (void)at; }
     virtual void activate() {}
+    // Something is dragged from one window to another, and is at this point of
+    // this one's view (or outside it: the button is down). Which of the core's
+    // windows is there (null: none), and where in its view? nullopt, of a host
+    // that shows one window at a time: this one.
+    struct Under { WindowSink* sink; double x, y; };
+    [[nodiscard]] virtual std::optional<Under> under(double x, double y) const { (void)x; (void)y; return std::nullopt; }
     // Ask for the user's attention without taking focus (the Dock icon
     // bounces, the taskbar entry flashes): a terminal's urgent bell, an
     // app that wanted focus it wasn't entitled to.

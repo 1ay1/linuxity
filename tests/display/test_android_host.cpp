@@ -291,6 +291,11 @@ void test_windows_come_and_go() {
     check(menu->take().empty() && w->take() == "L+L-", "a tap in a menu's shadow is for what is under it");
     f.tap(id, 150, 150); f.run(30ms);
     check(menu->take() == "L+L-" && menu->x == 50, "one in the menu is the menu's");
+    // which of them something dragged is over, wherever it is dragged from
+    auto u = w->host->under(150, 160);
+    check(u && u->sink == menu.get() && std::lround(u->x) == 50 && std::lround(u->y) == 60, "dragged over the menu is in the menu");
+    u = menu->host->under(5, 5);
+    check(u && u->sink == w.get() && std::lround(u->x) == 105, "and off it in the window behind");
 }
 
 // Apps are told to draw in step with the screen, whatever drawing takes them.

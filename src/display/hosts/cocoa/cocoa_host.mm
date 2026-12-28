@@ -294,6 +294,7 @@ public:
     void begin_resize(std::uint32_t edges) override;
     void move_popup(ld::Point at) override;
     void activate() override { [win_ makeKeyAndOrderFront:nil]; }
+    [[nodiscard]] std::optional<Under> under(double x, double y) const override;
     void request_attention() override { [NSApp requestUserAttention:NSInformationalRequest]; }
     void set_text_input(std::optional<ld::Rect> cursor) override;
     [[nodiscard]] ld::Rect work_area() const override;
@@ -788,6 +789,18 @@ void CocoaWindow::mouse(NSEvent* e, bool is_button, bool pressed) {
     else if (!(buttons_ & bit)) return;
     else buttons_ &= ~bit;
     sink_->host_pointer_button(b, pressed, event_ms(e));
+}
+
+// (a mouse that is down belongs to the window it went down in, wherever it is)
+std::optional<HostWindow::Under> CocoaWindow::under(double x, double y) const {
+    const NSPoint at = [win_ convertPointToScreen:[view_ convertPoint:NSMakePoint(x, y) toView:nil]];
+    const NSInteger n = [NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0];
+    for (const auto& [key, w] : host_->windows) {
+        if (w->win_.windowNumber != n) continue;
+        const NSPoint p = [w->view_ convertPoint:[w->win_ convertPointFromScreen:at] fromView:nil];
+        return Under{w->sink_, p.x, p.y};
+    }
+    return Under{nullptr, x, y};
 }
 
 void CocoaWindow::mouse_exited() {

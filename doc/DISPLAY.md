@@ -306,13 +306,13 @@ clipboard.
 | wl_seat, wl_pointer, wl_keyboard | 8 | XKB keymap by RMLVO, repeat info, axis_value120, axis_stop |
 | wp_cursor_shape_v1 | 1 | the platform's own cursors |
 | zwp_text_input_v3 | 1 | the host's input methods: IME composition, dead keys, press-and-hold |
-| wl_data_device_manager | 3 | clipboard both ways with the host; drag and drop not yet |
+| wl_data_device_manager | 3 | clipboard both ways with the host; drag and drop between Wayland apps, by pointer or finger, its picture drawn with the window it is over |
 | zwp_primary_selection_v1 | 1 | select / middle-click paste between guest apps |
 | wl_output, zxdg_output_manager_v1 | 4, 3 | one per screen, scale, refresh, logical geometry |
 | wp_content_type_v1 | 1 | accepted (a hint) |
 
-Next, in order of what apps notice: drag and drop, `xdg_toplevel_icon`,
-`wp_presentation` (frame timing), `linux-dmabuf` (once a GPU path exists).
+Next, in order of what apps notice: drag and drop between X11 and Wayland
+apps, and with the host's own; `linux-dmabuf` (once a GPU path exists).
 
 When an app misbehaves, `LINUXITY_DISPLAY_HIDE=iface,iface` (in the
 server's environment) stops advertising protocols, to find the one it

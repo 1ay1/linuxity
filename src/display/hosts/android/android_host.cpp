@@ -72,6 +72,7 @@ public:
     void minimize() override;
     void move_popup(Point at) override;
     void activate() override;
+    [[nodiscard]] std::optional<Under> under(double x, double y) const override;
     void request_attention() override;
     void set_text_input(std::optional<Rect> cursor) override;
     void text_input_asked() override;
@@ -384,6 +385,17 @@ public:
     void gesture_held() override { app_.haptic(task_now_); }
 
     // -- windows, on the loop --------------------------------------------------------------
+    // the window that is under a point of w's view, and where in its own
+    [[nodiscard]] HostWindow::Under under(const Win& w, double x, double y) const {
+        const Task& k = *w.task_;
+        const double s = scale_of(k);
+        const Point p = w.pos();
+        const double px = k.ox + (x + p.x) * s, py = k.oy + (y + p.y) * s;
+        Win* const at = hit(k, px, py);
+        if (!at) return {nullptr, x, y};
+        const auto [ax, ay] = in_view(*at, px, py);
+        return {at->sink_, ax, ay};
+    }
     [[nodiscard]] int logical(double px) const { return std::max(1, static_cast<int>(std::lround(px / screen_.scale))); }
     [[nodiscard]] double scale_of(const Task& k) const { return screen_.scale * k.fit * k.zoom; }
     [[nodiscard]] static int area_h(const Task& k) { return std::max(1, k.height - k.inset); }
@@ -974,6 +986,7 @@ void Win::move_popup(Point at) {
     at_ = at;
     host_->redraw(*task_);
 }
+std::optional<HostWindow::Under> Win::under(double x, double y) const { return host_->under(*this, x, y); }
 void Win::activate() { host_->app().window_activate(task_->id); }
 void Win::request_attention() { host_->app().window_attention(task_->id); }
 void Win::text_input_asked() { host_->app().text_input_asked(task_->id); }

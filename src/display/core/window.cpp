@@ -60,7 +60,11 @@ void AppWindow::present_now() {
 
 // Hand the scene to the host; its damage is then shown.
 void AppWindow::present_scene() {
+    // (what is dragged over it is shown with it, and no part of it)
+    const auto dragged = comp_->seat().drag_layer(*this);
+    if (dragged) scene_.layers.push_back(*dragged);
     window_->present(scene_);
+    if (dragged) scene_.layers.pop_back();
     for (auto& w : scene_surfaces_)
         if (auto s = w.lock()) s->presented();
 }

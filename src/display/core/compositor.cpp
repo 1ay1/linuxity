@@ -14,6 +14,7 @@ using namespace proto;
 void bind_surface_globals(Compositor& comp);
 void bind_shell_globals(Compositor& comp);
 void bind_seat_globals(Compositor& comp);
+void bind_data_globals(Compositor& comp);
 void bind_scale_globals(Compositor& comp);
 void bind_extra_globals(Compositor& comp);
 void bind_x11_globals(Compositor& comp);
@@ -56,6 +57,7 @@ void Compositor::add_globals() {
     bind_surface_globals(*this);
     bind_shell_globals(*this);
     bind_seat_globals(*this);
+    bind_data_globals(*this);
     bind_scale_globals(*this);
     bind_extra_globals(*this);
     bind_x11_globals(*this);
@@ -209,6 +211,7 @@ void Compositor::host_keyboard_changed() { seat_.keyboard_changed(); }
 
 void Compositor::host_app_active(bool active) {
     if (!active) {
+        seat_.cancel_drag();
         seat_.dismiss_popups();
         seat_.release_all();
     } else {

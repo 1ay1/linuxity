@@ -971,6 +971,169 @@ void test_touch() {
     check(f.c->has("wl_touch", "cancel", touch), "cancel");
 }
 
+// Something dragged from one window to another, with the pointer and with a
+// finger: what both ends hear, and that its picture is on screen meanwhile.
+struct DragFixture : Fixture {
+    ShmBuffer px_a{80, 40, 0x000000ff}, px_b{80, 40, 0x000000ff}, px_i{10, 10, 0x0000ff00};
+    wire::ObjectId a{0}, b{0}, icon{0}, icon_buf{0}, dev{0}, mgr{0}, src{0};
+    WindowSink *wa{nullptr}, *wb{nullptr};
+    explicit DragFixture(bool touch = false) {
+        log.touch = touch;
+        const auto seat = bind(WlSeat::iface, 8);
+        mgr = bind(WlDataDeviceManager::iface, 3);
+        c->req(seat, WlSeat::Req::get_pointer, wire::NewId{c->make(WlPointer::iface)});
+        if (touch) c->req(seat, WlSeat::Req::get_touch, wire::NewId{c->make(WlTouch::iface)});
+        dev = c->make(WlDataDevice::iface);
+        c->req(mgr, WlDataDeviceManager::Req::get_data_device, wire::NewId{dev}, wire::Object{seat});
+        a = toplevel(buffer(px_a, 80, 40), "from")[0];
+        wa = log.window;
+        b = toplevel(buffer(px_b, 80, 40), "to")[0];
+        wb = log.window;
+        icon = surface();
+        icon_buf = buffer(px_i, 10, 10);
+        sync();
+        c->events.clear();
+    }
+    void drag(std::uint32_t serial, bool with_source = true) {
+        if (with_source) {
+            src = c->make(WlDataSource::iface);
+            c->req(mgr, WlDataDeviceManager::Req::create_data_source, wire::NewId{src});
+            c->req(src, WlDataSource::Req::offer, "text/uri-list");
+            c->req(src, WlDataSource::Req::set_actions, 3u);          // copy, move
+        }
+        c->req(dev, WlDataDevice::Req::start_drag, wire::Object{with_source ? src : 0}, wire::Object{a}, wire::Object{icon}, serial);
+        c->req(icon, WlSurface::Req::attach, wire::Object{icon_buf}, 0, 0);
+        c->req(icon, WlSurface::Req::commit);
+        sync();
+    }
+    std::uint32_t press() {
+        wa->host_pointer_motion(5, 5, 1);
+        wa->host_pointer_button(PointerButton::left, true, 2);
+        sync();
+        return static_cast<std::uint32_t>(c->take("wl_pointer", "button")->v[0]);
+    }
+    // the offer that came with an enter of `on`
+    wire::ObjectId entered(wire::ObjectId on) {
+        while (const auto e = c->take("wl_data_device", "enter", dev))
+            if (e->v[1] == on) return static_cast<wire::ObjectId>(e->v[4]);
+        return 0;
+    }
+};
+
+void test_drag_and_drop() {
+    DragFixture f;
+    f.drag(f.press());
+    check(f.c->has("wl_pointer", "leave"), "a drag takes the pointer from the app");
+    check(f.entered(f.a) != 0, "and is over the window it began in");
+    f.wb->host_pointer_motion(30, 20, 3);
+    f.sync();
+    check(f.c->has("wl_data_device", "leave", f.dev), "gone to another window it leaves that");
+    const auto offer = f.entered(f.b);
+    check(offer != 0, "and enters the other, with an offer");
+    const auto acts = f.c->take("wl_data_offer", "source_actions", offer);
+    const auto mime = f.c->take("wl_data_offer", "offer", offer);
+    check(acts && acts->v[0] == 3 && mime && mime->s[0] == "text/uri-list", "of what is dragged and what may be done with it");
+    auto in = ppm_pixel(f.dump_of(2, "to"), 35, 25);
+    auto out = ppm_pixel(f.dump_of(2, "to"), 25, 15);
+    check(in && in->g == 255 && out && out->g == 0, "its picture is at the pointer, on the window it is over");
+    in = ppm_pixel(f.dump_of(1, "from"), 8, 8);
+    check(in && in->g == 0, "and no longer on the one it left");
+    f.c->req(offer, WlDataOffer::Req::accept, 1u, "text/uri-list");
+    f.c->req(offer, WlDataOffer::Req::set_actions, 3u, 1u);
+    f.sync();
+    const auto target = f.c->take("wl_data_source", "target", f.src);
+    check(target && target->s[0] == "text/uri-list", "the source hears what is accepted");
+    auto act = f.c->take("wl_data_source", "action", f.src);
+    check(act && act->v[0] == 1 && f.c->take("wl_data_offer", "action", offer)->v[0] == 1, "and both what is to be done: the preferred, copy");
+    f.log.sink->host_modifiers(Modifiers{.shift = true});
+    f.sync();
+    act = f.c->take("wl_data_source", "action", f.src);
+    check(act && act->v[0] == 2, "Shift makes it a move");
+    f.wb->host_pointer_button(PointerButton::left, false, 4);
+    f.sync();
+    check(f.c->has("wl_data_device", "drop", f.dev) && f.c->has("wl_data_source", "dnd_drop_performed", f.src), "let go, it is dropped");
+    check(!f.c->has("wl_data_source", "cancelled", f.src) && !f.c->has("wl_pointer", "button"), "not cancelled, and no click");
+    check(f.c->has("wl_pointer", "enter"), "the pointer is the app's again");
+    int p[2];
+    assert(::pipe(p) == 0);
+    f.c->req(offer, WlDataOffer::Req::receive, "text/uri-list", wire::FdArg{p[1]});
+    f.sync();
+    ::close(p[0]);
+    ::close(p[1]);
+    check(f.c->has("wl_data_source", "send", f.src), "the data is asked of the source after the drop");
+    f.c->req(offer, WlDataOffer::Req::finish);
+    f.c->req(offer, WlDataOffer::Req::destroy);
+    f.sync();
+    check(f.c->has("wl_data_source", "dnd_finished", f.src) && !f.c->has("wl_data_source", "cancelled", f.src), "and told when that is done");
+    in = ppm_pixel(f.dump_of(2, "to"), 35, 25);
+    check(in && in->g == 0, "its picture is gone");
+}
+
+void test_drag_that_comes_to_nothing() {
+    {
+        DragFixture f;
+        f.drag(f.press());
+        f.wb->host_pointer_motion(30, 20, 3);
+        f.wb->host_pointer_button(PointerButton::left, false, 4);
+        f.sync();
+        check(f.c->has("wl_data_source", "cancelled", f.src) && !f.c->has("wl_data_device", "drop"), "let go where nobody accepts it: cancelled");
+    }
+    {
+        DragFixture f;
+        f.drag(f.press());
+        f.log.sink->host_key(1, true, 3);
+        f.sync();
+        check(f.c->has("wl_data_source", "cancelled", f.src) && f.c->has("wl_data_device", "leave"), "Escape cancels it");
+    }
+    {
+        DragFixture f;
+        f.drag(0);
+        check(f.c->has("wl_data_source", "cancelled", f.src) && !f.c->has("wl_data_device", "enter"), "with nothing held down there is none");
+    }
+    {
+        DragFixture f;
+        f.drag(f.press());
+        f.c->req(f.src, WlDataSource::Req::destroy);
+        f.sync();
+        check(f.c->has("wl_data_device", "leave"), "a source that goes away ends it");
+        f.wb->host_pointer_motion(30, 20, 3);
+        f.sync();
+        check(!f.c->has("wl_error", "error") && !f.entered(f.b), "and nothing is dragged on");
+    }
+    {
+        DragFixture f;
+        f.drag(f.press(), false);
+        f.wb->host_pointer_motion(30, 20, 3);
+        f.sync();
+        const auto first = f.c->take("wl_data_device", "enter", f.dev), then = f.c->take("wl_data_device", "enter", f.dev);
+        check(first && then && then->v[1] == f.b && then->v[4] == 0, "without a source: the app's own windows, and no offer");
+        f.wb->host_pointer_button(PointerButton::left, false, 4);
+        f.sync();
+        check(f.c->has("wl_data_device", "drop", f.dev), "and dropped there");
+    }
+}
+
+void test_drag_by_finger() {
+    DragFixture f{true};
+    f.wa->host_touch_down(7, 5, 5, 1);
+    f.wa->host_touch_frame();
+    f.sync();
+    f.drag(static_cast<std::uint32_t>(f.c->take("wl_touch", "down")->v[0]));
+    f.wa->host_touch_motion(7, 40, 20, 2);
+    f.sync();
+    check(!f.c->has("wl_touch", "motion"), "a finger that drags is not the app's");
+    const auto offer = f.entered(f.a);
+    const auto m = f.c->take("wl_data_device", "motion", f.dev);
+    check(offer && m && m->v[1] == 40 * 256, "but the drag's");
+    f.c->req(offer, WlDataOffer::Req::accept, 1u, "text/uri-list");
+    f.c->req(offer, WlDataOffer::Req::set_actions, 2u, 2u);
+    f.sync();
+    f.wa->host_touch_up(7, 3);
+    f.wa->host_touch_frame();
+    f.sync();
+    check(f.c->has("wl_data_device", "drop", f.dev) && !f.c->has("wl_touch", "up"), "lifted, it drops");
+}
+
 void test_typing() {
     Fixture f;
     const auto seat = f.bind(WlSeat::iface, 8);
@@ -1130,6 +1293,9 @@ void test_hold() {
 
 int main() {
     test_touch();
+    test_drag_and_drop();
+    test_drag_that_comes_to_nothing();
+    test_drag_by_finger();
     test_typing();
     test_typing_into_a_terminal();
     test_dialog_and_hidden_frames();

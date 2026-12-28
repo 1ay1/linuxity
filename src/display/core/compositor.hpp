@@ -4,7 +4,8 @@
 //   surface.cpp   wl_compositor, wl_surface, wl_region, wl_subsurface, wl_shm
 //   shell.cpp     xdg_wm_base, xdg_surface/toplevel/popup/positioner,
 //                 xdg-decoration -- and the bridge to HostWindow
-//   seat.cpp      wl_seat, wl_pointer, wl_keyboard, wl_data_device (clipboard)
+//   seat.cpp      wl_seat, wl_pointer, wl_keyboard, wl_touch
+//   data_device.cpp  wl_data_device: the clipboard, drag and drop
 //   compositor.cpp  globals, wl_output, frame pacing, host events
 #pragma once
 
@@ -469,6 +470,7 @@ class Keyboard;
 class Touch;
 class DataDevice;
 class DataSource;
+class DataOffer;
 class CursorRole;
 
 // Who has the clipboard: a client's wl_data_source, or an X program.
@@ -493,6 +495,14 @@ public:
     void add_keyboard(const std::shared_ptr<Keyboard>& k);
     void add_touch(const std::shared_ptr<Touch>& t);
     void add_data_device(const std::shared_ptr<DataDevice>& d);
+
+    // drag and drop (data_device.cpp)
+    void start_drag(Resource& by, const std::shared_ptr<DataSource>& src, const std::shared_ptr<Surface>& origin,
+                    const std::shared_ptr<Surface>& icon, std::uint32_t serial);
+    void cancel_drag();
+    void drag_repaint();                        // its picture changed
+    // That picture, on top of `w` if that is the window it is over.
+    [[nodiscard]] std::optional<Layer> drag_layer(const AppWindow& w) const;
 
     // pointer, from a window
     void pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t);
@@ -571,10 +581,23 @@ private:
     void send_modifiers(Client* only = nullptr);
     void offer_selection(Client& to);
     void selection_changed();
+    struct Drag;
+    // a drag is on, of this finger, or of the pointer
+    [[nodiscard]] bool dragging(std::optional<std::int32_t> finger = {}) const;
+    [[nodiscard]] bool is_drag_source(const Client& c) const;
+    [[nodiscard]] bool has_pointer(const Client& c) const;
+    void drag_motion(AppWindow& win, double vx, double vy, std::uint32_t t);
+    void drag_finger(double vx, double vy, std::uint32_t t);
+    void drag_leave();
+    void end_drag(bool drop, std::uint32_t t);
+    [[nodiscard]] std::uint32_t drag_wish() const;
+    void drag_modifiers();
+    void drag_forget(const Surface* s, bool whole_tree);
     [[nodiscard]] wire::Fd keymap_fd(std::size_t& size);
     template <class F> void each_pointer(Client& c, F&& f);
     template <class F> void each_keyboard(Client& c, F&& f);
     template <class F> void each_touch(Client& c, F&& f);
+    template <class F> void each_data_device(Client& c, F&& f);
     void send_keymap();
 
     Compositor* comp_;
@@ -583,8 +606,10 @@ private:
     std::vector<std::weak_ptr<Touch>> touches_;
     std::vector<std::weak_ptr<DataDevice>> data_devices_;
 
-    // a finger that is down: its surface, and where that sits in its window
-    struct Finger { std::int32_t id; std::weak_ptr<Surface> on; std::weak_ptr<AppWindow> win; };
+    std::shared_ptr<Drag> drag_;
+
+    // a finger that is down: its surface and window, and where in the latter's view
+    struct Finger { std::int32_t id; std::weak_ptr<Surface> on; std::weak_ptr<AppWindow> win; std::uint32_t serial; double x, y; };
     std::vector<Finger> fingers_;
     std::vector<Client*> touched_;   // whom the next touch frame goes to
 
