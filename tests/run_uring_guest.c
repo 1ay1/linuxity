@@ -184,17 +184,20 @@ int main(int argc, char** argv) {
     where[ln > 0 ? ln : 0] = 0;
     CHECK(ln > 0 && strcmp(where, a) == 0, "the descriptor's name is the guest's path (%s)", where);
 
-    /* a write, then a read of it, and a close, queued together: in order */
+    /* a write; then a read of it and a close, queued together. (Not the write
+       with them: entries that aren't linked may run in any order, and one the
+       kernel hands to a worker, as it does on ext4, runs after the read) */
     const char msg[] = "through the ring";
     char back[64] = {0};
     s = get(&r, &pend); s->opcode = IORING_OP_WRITE; s->fd = fd; s->addr = (uintptr_t)msg; s->len = sizeof msg; s->off = 0; s->user_data = 2;
+    int r2 = -1, r3 = -1, r4 = -1, r5 = -1;
+    submit(&r, &pend, 1); reap(&r, 2, &r2);
     s = get(&r, &pend); s->opcode = IORING_OP_READ; s->fd = fd; s->addr = (uintptr_t)back; s->len = sizeof back; s->off = 0; s->user_data = 3;
     s = get(&r, &pend); s->opcode = IORING_OP_CLOSE; s->fd = fd; s->user_data = 4;
     s = get(&r, &pend); s->opcode = IORING_OP_NOP; s->user_data = 5;
-    long sub = submit(&r, &pend, 4);
-    CHECK(sub == 4, "four entries with a close among them: all four counted (%ld)", sub);
-    int r2 = -1, r3 = -1, r4 = -1, r5 = -1;
-    reap(&r, 2, &r2); reap(&r, 3, &r3); reap(&r, 4, &r4); reap(&r, 5, &r5);
+    long sub = submit(&r, &pend, 3);
+    CHECK(sub == 3, "three entries with a close among them: all three counted (%ld)", sub);
+    reap(&r, 3, &r3); reap(&r, 4, &r4); reap(&r, 5, &r5);
     CHECK(r2 == (int)sizeof msg, "write (%d)", r2);
     CHECK(r3 == (int)sizeof msg && strcmp(back, msg) == 0, "read gets what was written (%d)", r3);
     CHECK(r4 == 0, "close, queued after them, ran after them (%d)", r4);

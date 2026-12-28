@@ -137,10 +137,11 @@ got=$(lx @live -T /bin/w /root/w whole 2>&1) || fail "a backup made while it ran
 got=$(lx @copy -T /bin/w /root/w check 2>&1) || fail "the recovered copy: $got"
 "$L" stop copy >/dev/null 2>&1
 "$L" backup @box - 2>/dev/null | "$L" recover - piped >/dev/null || fail "backup | recover"
+# (not the size of a directory: on ext4 one that had many files stays big)
+listing() { (cd "$1" && find . \( -type d -printf '%p %m\n' -o -printf '%p %m %s %l\n' \) | sort | md5sum); }
 for layer in rootfs upper; do
     diff -r --no-dereference "$LINUXITY_HOME/envs/box/$layer" "$LINUXITY_HOME/envs/piped/$layer" >"$d/diff" 2>&1 || fail "$layer differs after backup | recover: $(head -3 "$d/diff")"
-    [ "$(cd "$LINUXITY_HOME/envs/box/$layer" && find . -printf '%p %m %s %l\n' | sort | md5sum)" = \
-      "$(cd "$LINUXITY_HOME/envs/piped/$layer" && find . -printf '%p %m %s %l\n' | sort | md5sum)" ] || fail "modes or links of $layer differ after backup | recover"
+    [ "$(listing "$LINUXITY_HOME/envs/box/$layer")" = "$(listing "$LINUXITY_HOME/envs/piped/$layer")" ] || fail "modes or links of $layer differ after backup | recover"
 done
 head -c 3000000 "$d/box.lxb" > "$d/cut.lxb"
 "$L" recover "$d/cut.lxb" half >/dev/null 2>&1 && fail "a backup cut short was taken"
