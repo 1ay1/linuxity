@@ -751,7 +751,9 @@ public:
                 sys_actions_.erase(host_tgid_of(w));
                 gt_on_exec(w);
                 // (the exec stub's image is not the program yet: see stub_call)
+                exec_pc_ = stack.pc;
                 if (!stub_started(w) && on_exec_ && !gtr_.count(w)) on_exec_(w);
+                exec_pc_ = 0;
                 resume_run(w, 0);
                 continue;
             }
@@ -1828,6 +1830,7 @@ public:
     struct ExecStack {
         std::uint64_t sp{0};   // 0: nothing was read
         std::string bytes;     // [sp, sp + bytes.size())
+        std::uint64_t pc{0};   // where the image starts
         [[nodiscard]] bool has(std::uint64_t at, std::size_t n) const noexcept {
             return sp && at >= sp && at - sp <= bytes.size() && n <= bytes.size() - (at - sp);
         }
@@ -1845,6 +1848,7 @@ public:
             return std::string_view{s, z};
         }
     };
+    std::uint64_t exec_pc_{0};   // during on_exec_: the new image's first instruction
     // Page by page, so that the read ends where the stack does. Six pages
     // hold the vectors and strings of any ordinary environment; a longer one
     // is asked for piece by piece, as before.
@@ -1862,11 +1866,13 @@ public:
             at += n;
             total += n;
         }
-        s.bytes.resize(total);
-        ::iovec here{s.bytes.data(), total};
-        const ::ssize_t got = ::process_vm_readv(w, &here, 1, there.data(), there.size(), 0);
-        s.bytes.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
-        if (got > 0) s.sp = r.sp();
+        s.bytes.resize_and_overwrite(total, [&](char* to, std::size_t n) {
+            ::iovec here{to, n};
+            const ::ssize_t got = ::process_vm_readv(w, &here, 1, there.data(), there.size(), 0);
+            return got > 0 ? static_cast<std::size_t>(got) : std::size_t{0};
+        });
+        s.pc = r.pc();
+        if (!s.bytes.empty()) s.sp = r.sp();
         return s;
     }
     // AT_EXECFN is the name a program was run by: "/usr/bin/ls". The kernel
@@ -3386,22 +3392,20 @@ public:
     std::string cmdline_from(const std::string& s, std::string* prog) const {
         // Split on the NUL argv separators into individual tokens.
         std::vector<std::string> args;
-        std::string cur;
-        for (char c : s) {
-            if (c == '\0') { if (!cur.empty() || !args.empty()) args.push_back(cur); cur.clear(); }
-            else cur.push_back(c);
+        for (std::size_t at = 0; at < s.size();) {
+            const std::size_t z = std::min(s.find('\0', at), s.size());
+            if (z > at || !args.empty()) args.emplace_back(s, at, z - at);
+            at = z + 1;
         }
-        if (!cur.empty()) args.push_back(cur);
         // the exec stub's own two words (a guest that writes them itself
         // only shortens its own command line)
         if (args.size() >= 2 && args[1] == LX_EXEC_STUB_MARK) args.erase(args.begin(), args.begin() + 2);
         if (args.empty()) return {};
         // De-translate a host path back to the guest view: strip the overlay
         // upper prefix or the --root prefix so the guest sees its own path.
-        auto detranslate = [this](std::string a) -> std::string {
-            if (!root_.empty() && a.size() > root_.size() &&
-                a.compare(0, root_.size(), root_) == 0 && a[root_.size()] == '/')
-                a.erase(0, root_.size());
+        auto detranslate = [this](std::string_view a) {
+            if (!root_.empty() && a.size() > root_.size() && a.starts_with(root_) && a[root_.size()] == '/')
+                a.remove_prefix(root_.size());
             return a;
         };
         if (args.size() >= 4 && args[1] == LX_EXEC_STUB_BOTH) {      // loader, mark, program; then its own argv
@@ -3428,9 +3432,8 @@ public:
         // which was the one scenario still diverging on the device.
         auto is_interp = [](const std::string& a) {
             auto slash = a.find_last_of('/');
-            std::string base = slash == std::string::npos ? a : a.substr(slash + 1);
-            return base.rfind("ld-linux", 0) == 0 || base.rfind("ld-musl", 0) == 0 ||
-                   base.rfind("ld.so", 0) == 0 ||
+            const std::string_view base = std::string_view{a}.substr(slash == std::string::npos ? 0 : slash + 1);
+            return base.starts_with("ld-linux") || base.starts_with("ld-musl") || base.starts_with("ld.so") ||
                    base == "linker64" || base == "linker";
         };
         std::size_t start = (args.size() > 1 && is_interp(args[0])) ? 1 : 0;

@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 14                                // LX_IG_VERSION
+    .long 15                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -352,7 +352,7 @@ lx_ig_boot:
     // clear whole.)
     mov $9, %eax
     mov %r12, %rdi
-    mov $0xa0000, %esi                      // LX_IG_TABLE_OFF
+    mov $0xa0000, %esi                      // LX_IG_PRIV_SIZE
     mov $3, %edx
     mov $0x100022, %r10d                    // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
     mov $-1, %r8
@@ -423,26 +423,26 @@ lx_ig_boot_probe:
     mov %rax, %r13
     // the table
     mov $9, %eax
-    lea 0xa0000(%r12), %rdi                 // LX_IG_TABLE_OFF
-    mov $0x2c0000, %esi                     // LX_IG_TABLE_SIZE
+    lea 0x200000(%r12), %rdi                // LX_IG_TABLE_OFF
+    mov $0x400000, %esi                     // LX_IG_TABLE_SIZE
     mov $1, %edx
     mov $0x100001, %r10d                    // SHARED | FIXED_NOREPLACE
     mov %r13, %r8
     xor %r9d, %r9d
     syscall
-    lea 0xa0000(%r12), %rcx
+    lea 0x200000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the counters
     mov $9, %eax
-    lea 0x360000(%r12), %rdi                // LX_IG_STATS_OFF
-    mov $0xa0000, %esi                      // LX_IG_STATS_SIZE
+    lea 0x600000(%r12), %rdi                // LX_IG_STATS_OFF
+    mov $0x200000, %esi                     // LX_IG_STATS_SIZE
     mov $3, %edx
     mov $0x100001, %r10d
     mov %r13, %r8
-    mov $0x2c0000, %r9d
+    mov $0x400000, %r9d
     syscall
-    lea 0x360000(%r12), %rcx
+    lea 0x600000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the blob's code
@@ -452,7 +452,7 @@ lx_ig_boot_probe:
     mov $5, %edx
     mov $0x12, %r10d                        // PRIVATE | FIXED
     mov %r13, %r8
-    mov $0x360000, %r9d                     // LX_IG_BLOB_FILE_OFF
+    mov $0x600000, %r9d                     // LX_IG_BLOB_FILE_OFF
     syscall
     cmp %r12, %rax
     jne 6f

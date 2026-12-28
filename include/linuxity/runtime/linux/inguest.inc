@@ -759,9 +759,10 @@ public:
             tpath.size() >= sizeof page->boot_table || host_tgid_of(w) != w || ig_barred(w))
             return;
         const auto [entry, state] = dso::Cache::entry_and_state(copy);
-        Regs r{};
-        if (!state || !Regs::fetch(w, r)) return;
-        const std::uint64_t at = (image_pc_ ? image_pc_ : r.pc()) - entry + state;
+        std::uint64_t pc = image_pc_ ? image_pc_ : exec_pc_;
+        if (Regs r{}; !pc && Regs::fetch(w, r)) pc = r.pc();
+        if (!state || !pc) return;
+        const std::uint64_t at = pc - entry + state;
         struct { std::uint32_t state, pad; std::uint64_t magic; } there{};
         if (!ig_get(w, at, there) || there.state != 0 || there.magic != LX_IG_MAIL_MAGIC) return;
         const ::pid_t keep = std::exchange(cur_, w);
@@ -788,6 +789,7 @@ public:
         } else {
             reg.mail = at;
             ++ig_mailed_n_;
+            ig_table_->started();
         }
         cur_ = keep;
     }

@@ -48,10 +48,13 @@ static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABL
 static_assert(sizeof(lx_ig_fd) == 256, "fd map entry");
 static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x10000 <= LX_IG_STACKS_OFF, "fd map overlaps the stacks");
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
-static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_TABLE_OFF, "union slots overlap the table");
+static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_PRIV_SIZE, "union slots overlap what is after them");
+static_assert(((LX_IG_TABLE_OFF | LX_IG_STATS_OFF | LX_IG_TABLE_SIZE | LX_IG_STATS_SIZE) & (LX_IG_HUGE - 1)) == 0,
+              "the shared parts can be 2 MB pages (so are the bases, in inguest_abi.h)");
+static_assert(offsetof(lx_ig_table, own) + LX_IG_OWN_NEAR * sizeof(lx_ig_own) <= LX_IG_HUGE, "the table's busy parts in its first");
 // the numbers src/inguest/entry_x86_64.S's start-up code is written with
-static_assert(LX_IG_REGION_SIZE == 0x400000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
-              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0xa0000 && LX_IG_BLOB_FILE_OFF == 0x360000 &&
+static_assert(LX_IG_PRIV_SIZE == 0xa0000 && LX_IG_TABLE_OFF == 0x200000 && LX_IG_TABLE_SIZE == 0x400000 &&
+              LX_IG_STATS_OFF == 0x600000 && LX_IG_STATS_SIZE == 0x200000 && LX_IG_BLOB_FILE_OFF == 0x600000 &&
               LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 &&
               LX_IG_FDMAP_OFF == 0x20000, "start-up code: region layout");
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
@@ -118,7 +121,7 @@ public:
         has_code_ = code && code_len && code_len <= LX_IG_CODE_MAX &&
                     ::pwrite(fd, code, code_len, static_cast<off_t>(LX_IG_BLOB_FILE_OFF)) ==
                         static_cast<ssize_t>(code_len);
-        void* p = ::mmap(nullptr, kFileSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void* p = map_aligned(fd);
         ::close(fd);
         if (p == MAP_FAILED) { ::unlink(path_.c_str()); path_.clear(); return false; }
         t_ = static_cast<lx_ig_table*>(p);
@@ -143,6 +146,17 @@ public:
     }
 
     [[nodiscard]] bool ok() const noexcept { return t_ != nullptr; }
+    // Another program starts with this table. Once a few have, its busy parts
+    // are made a 2 MB page each, where the file is in memory and the kernel
+    // can: that takes about as long as thirty starts gain by it.
+    void started() {
+#if defined(__linux__)
+        if (!t_ || starts_ == kSettleAfter || ++starts_ != kSettleAfter) return;
+        constexpr int kCollapse = 25;   // MADV_COLLAPSE (6.1)
+        (void)::madvise(t_, LX_IG_HUGE, kCollapse);
+        (void)::madvise(stats_, LX_IG_HUGE, kCollapse);
+#endif
+    }
     [[nodiscard]] const std::string& path() const noexcept { return path_; }
     // the file holds the blob too: a process can map its region by itself
     [[nodiscard]] bool has_code() const noexcept { return has_code_; }
@@ -189,6 +203,21 @@ public:
     }
     // the table, then one page of counters the guests write
     static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + LX_IG_STATS_SIZE;
+    static constexpr std::uint32_t kSettleAfter = 32;
+#if defined(__linux__)
+    // The file, from an address a 2 MB page can start at.
+    static void* map_aligned(int fd) {
+        void* const room = ::mmap(nullptr, kFileSize + LX_IG_HUGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (room == MAP_FAILED) return room;
+        const std::size_t lead = static_cast<std::size_t>(-reinterpret_cast<std::uintptr_t>(room) & (LX_IG_HUGE - 1));
+        char* const at = static_cast<char*>(room) + lead;
+        void* const p = ::mmap(at, kFileSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+        if (p == MAP_FAILED) { ::munmap(room, kFileSize + LX_IG_HUGE); return p; }
+        if (lead) ::munmap(room, lead);
+        if (lead != LX_IG_HUGE) ::munmap(at + kFileSize, LX_IG_HUGE - lead);
+        return p;
+    }
+#endif
     [[nodiscard]] std::uint64_t hits() const {
         return stats_ ? __atomic_load_n(&stats_->hits, __ATOMIC_RELAXED) : 0;
     }
@@ -557,6 +586,7 @@ private:
     bool dead_{false};
     bool has_code_{false};
     std::uint32_t subst_evict_{0};
+    std::uint32_t starts_{0};
     lx_ig_stats* stats_{nullptr};
     std::string path_;
     static constexpr std::uint64_t kExcDead = 1;   // a slot whose entry went; no path hashes to it in practice

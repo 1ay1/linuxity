@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 14                                // LX_IG_VERSION
+    .word 15                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -358,7 +358,7 @@ lx_ig_boot:
     // (Too small for a huge page, which the first write would have the kernel
     // clear whole.)
     mov x0, x11
-    mov x1, #0xa0000                        // LX_IG_TABLE_OFF
+    mov x1, #0xa0000                        // LX_IG_PRIV_SIZE
     mov x2, #3
     mov x3, #0x22                           // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
     movk x3, #0x10, lsl #16
@@ -435,9 +435,9 @@ lx_ig_boot_probe:
     tbnz x0, #63, 6f
     mov x12, x0
     // the table
-    add x0, x11, #0xa0, lsl #12             // LX_IG_TABLE_OFF
+    add x0, x11, #0x200, lsl #12            // LX_IG_TABLE_OFF
     mov x9, x0
-    mov x1, #0x2c0000                       // LX_IG_TABLE_SIZE
+    mov x1, #0x400000                       // LX_IG_TABLE_SIZE
     mov x2, #1
     mov x3, #0x1                            // SHARED | FIXED_NOREPLACE
     movk x3, #0x10, lsl #16
@@ -448,12 +448,12 @@ lx_ig_boot_probe:
     cmp x0, x9
     b.ne 11f
     // the counters
-    add x0, x11, #0x360, lsl #12            // LX_IG_STATS_OFF
+    add x0, x11, #0x600, lsl #12            // LX_IG_STATS_OFF
     mov x9, x0
-    mov x1, #0xa0000                        // LX_IG_STATS_SIZE
+    mov x1, #0x200000                       // LX_IG_STATS_SIZE
     mov x2, #3
     mov x4, x12
-    mov x5, #0x2c0000
+    mov x5, #0x400000
     svc #0
     cmp x0, x9
     b.ne 11f
@@ -463,7 +463,7 @@ lx_ig_boot_probe:
     mov x2, #5
     mov x3, #0x12                           // PRIVATE | FIXED
     mov x4, x12
-    mov x5, #0x360000                       // LX_IG_BLOB_FILE_OFF
+    mov x5, #0x600000                       // LX_IG_BLOB_FILE_OFF
     svc #0
     cmp x0, x11
     b.ne 11f

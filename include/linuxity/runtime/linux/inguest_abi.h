@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 14u
+#define LX_IG_VERSION 15u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -39,10 +39,16 @@
 #define LX_IG_UNION_OFF   0x90000ULL   /* rw: merged-directory listings in progress */
 #define LX_IG_UNIONS      16u
 #define LX_IG_BLOOM_BYTES 2048u
-#define LX_IG_TABLE_OFF   0xa0000ULL   /* r--, MAP_SHARED; what is before it is the process's own */
-#define LX_IG_TABLE_SIZE  0x2c0000ULL
+#define LX_IG_PRIV_SIZE   0xa0000ULL   /* all of it before here is the process's own */
+/* The shared parts lie so that each can be one 2 MB page, in the region as in
+   the file (inguest_table.hpp, started()): what a program touches of them as
+   it starts was eight page faults, a tenth of what the start cost over the
+   host's. The table's busy parts are all in its first 2 MB. */
+#define LX_IG_HUGE        0x200000ULL
+#define LX_IG_TABLE_OFF   0x200000ULL   /* r--, MAP_SHARED */
+#define LX_IG_TABLE_SIZE  0x400000ULL
 #define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED */
-#define LX_IG_STATS_SIZE  0xa0000ULL
+#define LX_IG_STATS_SIZE  0x200000ULL
 #define LX_IG_VDIRS       4096u   /* (in the shared page) */
 #define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + LX_IG_STATS_SIZE)
 /* The table file: the table, the stats page, then the blob's code, so a
@@ -80,7 +86,7 @@
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    10u
+#define LX_IG_STUB_ABI    11u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -214,8 +220,8 @@ struct lx_ig_table {
     char pad1[19936];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
-    struct lx_ig_own own[LX_IG_OWN_SLOTS];
     struct lx_ig_subst subst[LX_IG_SUBSTS];
+    struct lx_ig_own own[LX_IG_OWN_SLOTS] __attribute__((aligned(0x10000)));
 };
 
 /* An fd the blob changed, for the supervisor to replay into its table in
