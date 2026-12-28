@@ -19,6 +19,7 @@
 #include "options.hpp"
 
 #include "linuxity/host/affinity.hpp"
+#include "linuxity/env/gui.hpp"
 #include "linuxity/env/config.hpp"
 #include "linuxity/env/control.hpp"
 #include "linuxity/env/json.hpp"
@@ -867,8 +868,11 @@ private:
 
     void on_signal() {
         ::signalfd_siginfo si{};
-        while (::read(sig_fd_, &si, sizeof si) == static_cast<::ssize_t>(sizeof si)) {}
-        begin_stop();
+        bool stop = false;
+        // (the kernel's own SIGHUP says a terminal is gone, and we have none)
+        while (::read(sig_fd_, &si, sizeof si) == static_cast<::ssize_t>(sizeof si))
+            stop = stop || si.ssi_signo != SIGHUP || si.ssi_code != SI_KERNEL;
+        if (stop) begin_stop();
     }
 
     void begin_stop() {
@@ -942,6 +946,8 @@ private:
                                     static_cast<std::size_t>(lx_x11_blob_end - lx_x11_blob)};
         const std::string helper = bin + "/linuxity-x11";
         if (!env::write_file_atomic(helper, blob) || ::chmod(helper.c_str(), 0755) != 0) return;
+        const std::string gui = bin + "/linuxity-gui";
+        if (!env::write_file_atomic(gui, env::gui_script()) || ::chmod(gui.c_str(), 0755) != 0) return;
         Svc sv;
         sv.cfg.name = kX11;
         sv.cfg.user = "root";       // it installs Xwayland where there is none

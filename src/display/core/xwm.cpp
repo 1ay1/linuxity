@@ -222,7 +222,7 @@ std::size_t XConnection::take() {
 
 #define LX_ATOMS(X)                                                                                                       \
     X(WM_PROTOCOLS) X(WM_DELETE_WINDOW) X(WM_TAKE_FOCUS) X(WM_STATE) X(WM_CHANGE_STATE) X(WM_S0) X(UTF8_STRING) X(TEXT)    \
-    X(CLIPBOARD) X(TARGETS) X(TIMESTAMP) X(INCR) X(WL_SURFACE_SERIAL)                                                      \
+    X(CLIPBOARD) X(TARGETS) X(TIMESTAMP) X(INCR) X(WL_SURFACE_SERIAL) X(WL_SURFACE_ID)                                               \
     X(_NET_SUPPORTED) X(_NET_SUPPORTING_WM_CHECK) X(_NET_WM_CM_S0) X(_NET_WM_NAME) X(_NET_WM_PID) X(_NET_ACTIVE_WINDOW)    \
     X(_NET_CLIENT_LIST) X(_NET_CLOSE_WINDOW) X(_NET_NUMBER_OF_DESKTOPS) X(_NET_CURRENT_DESKTOP) X(_NET_WORKAREA)           \
     X(_NET_DESKTOP_GEOMETRY) X(_NET_DESKTOP_VIEWPORT) X(_NET_WM_MOVERESIZE) X(_NET_FRAME_EXTENTS)                          \
@@ -451,10 +451,10 @@ void Xwm::understood(XWindow& w, std::uint32_t property, const XConnection::Repl
 void Xwm::settled(XWindow& w) {
     if (w.asking) return;
     if (w.wanted) map(w);
-    if (!w.mapped || !w.serial) return;
+    if (!w.mapped) return;
     for (const auto& weak : surfaces_) {
         auto s = weak.lock();
-        if (!s || !s->alive() || s->serial_ != w.serial) continue;
+        if (!s || !s->alive() || !(s->x_ == w.id || (w.serial && s->serial_ == w.serial))) continue;
         s->x_ = w.id;
         if (s->window() || !s->surface() || !s->surface()->mapped_content()) return;
         XSurface* const parent = w.overrides || w.transient_for || w.dialog ? parent_of(w) : nullptr;
@@ -466,7 +466,37 @@ void Xwm::settled(XWindow& w) {
 void Xwm::committed(XSurface& s) {
     std::erase_if(surfaces_, [](const auto& w) { return w.expired(); });
     for (auto& [id, w] : windows_)
-        if (w.serial && w.serial == s.serial_) return settled(w);
+        if (s.x_ ? id == s.x_ : w.serial && w.serial == s.serial_) return settled(w);
+}
+
+// Xwayland 22 and older (Debian 12, Ubuntu 22.04, openEuler): a window names
+// its surface by the object's id. That is said in X, and the surface made in
+// Wayland: which of the two is heard first is anybody's guess.
+void Xwm::adopt(XWindow& w) {
+    const auto s = client_ ? client_->get<Surface>(w.surface) : nullptr;
+    if (!s) {
+        if (++w.looked > 500) { w.surface = 0; return; }
+        if (unmade_) return;
+        unmade_ = comp_->server().loop().every(std::chrono::milliseconds{4}, [this] {
+            const auto once = std::move(unmade_);       // (this call's own)
+            for (auto& [id, x] : windows_) if (x.surface) adopt(x);
+        });
+        return;
+    }
+    w.surface = 0;
+    auto x = std::make_shared<XSurface>(*client_, *comp_, s, weak_from_this(), w.id);
+    if (s->role() || !s->set_role("xwayland_surface", x.get(), *s, 0)) return;
+    adopted_.push_back(x);
+    add(x);
+    settled(w);
+}
+void Xwm::release(XSurface& s) {
+    const auto it = std::ranges::find(adopted_, &s, [](const auto& p) { return p.get(); });
+    if (it == adopted_.end()) return;
+    if (Surface* const of = s.surface()) of->clear_role_impl(&s);
+    // (not from inside a call of its own)
+    comp_->server().loop().defer([keep = std::move(*it)] {});
+    adopted_.erase(it);
 }
 
 // The window on the host's screen that `w` belongs over.
@@ -580,7 +610,7 @@ void Xwm::set_focus(std::uint32_t id) {
 }
 
 void Xwm::gone(std::uint32_t id) {
-    if (XSurface* s = surface(id)) { s->hide(); s->x_ = 0; }
+    if (XSurface* s = surface(id)) { s->hide(); s->x_ = 0; release(*s); }
     std::erase(recent_, id);
     std::erase_if(giving_, [id](const auto& g) { return g.first.first == id; });
     if (focused_ == id) set_focus(0);
@@ -630,6 +660,13 @@ void Xwm::message(std::span<const std::uint8_t> e) {
     XWindow* const w = find(u32(e, 4));
     const std::uint32_t type = u32(e, 8), d0 = u32(e, 12), d1 = u32(e, 16), d2 = u32(e, 20);
     if (!w) return;
+    if (type == atom(aWL_SURFACE_ID)) {
+        w->surface = d0;
+        w->looked = 0;
+        w->mapped = true;
+        adopt(*w);
+        return;
+    }
     if (type == atom(aWL_SURFACE_SERIAL)) {
         w->serial = (std::uint64_t{d1} << 32) | d0;
         w->mapped = true;           // it is, though word of that may still be on its way
@@ -702,6 +739,7 @@ void Xwm::event(std::span<const std::uint8_t> e) {
             gone(w->id);
             w->mapped = w->wanted = false;
             w->serial.reset();
+            w->surface = 0;
             if (!w->overrides) { set(w->id, atom(aWM_STATE), atom(aWM_STATE), {{0 /*withdrawn*/, 0}}); list(); }
         }
         break;
@@ -920,7 +958,7 @@ void XSurface::role_commit() {
     if (!s) return;
     if (!s->mapped_content()) return close_window();
     if (window_) return schedule_present();
-    if (serial_) if (auto wm = wm_.lock()) wm->committed(*this);
+    if (serial_ || x_) if (auto wm = wm_.lock()) wm->committed(*this);
 }
 
 void XSurface::show(const XWindow& w, XSurface* parent) {
@@ -948,6 +986,10 @@ void XSurface::show(const XWindow& w, XSurface* parent) {
 
 void XSurface::moved(Point at) { if (window_) window_->move_popup(at); }
 
+void XSurface::role_surface_gone() {
+    close_window();
+    if (auto wm = wm_.lock()) wm->release(*this);
+}
 void XSurface::pointer_comes() { if (auto wm = wm_.lock()) wm->raise(x_); }
 void XSurface::host_configure(Size size, WindowStates st) { if (auto wm = wm_.lock()) wm->configure(x_, size, st); }
 void XSurface::host_close() { if (auto wm = wm_.lock()) wm->close(x_); }

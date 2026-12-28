@@ -509,9 +509,9 @@ public:
                     if constexpr (runtime::ExecsThroughInterp<T>) {
                         auto er = [&] {
                             if constexpr (requires { trap_.exec_through_interp(0, ei.interp_host, ei.prog_guest, ei.prefix,
-                                                                               ei.extra_args, true); })
+                                                                               ei.extra_args, true, ei.prog_host); })
                                 return trap_.exec_through_interp(ei.path_arg, ei.interp_host, ei.prog_guest, ei.prefix,
-                                                                 ei.extra_args, ei.keep_argv0);
+                                                                 ei.extra_args, ei.keep_argv0, ei.prog_host);
                             else
                                 return trap_.exec_through_interp(ei.path_arg, ei.interp_host, ei.prog_guest, ei.prefix,
                                                                  ei.extra_args);

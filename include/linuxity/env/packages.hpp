@@ -48,6 +48,14 @@ lx_pkg_ready() {
     grep -q '^ParallelDownloads' /etc/pacman.conf 2>/dev/null ||
       sed -i 's/^#[[:space:]]*ParallelDownloads.*/ParallelDownloads = 8/' /etc/pacman.conf 2>/dev/null || true
   fi
+  # Oracle's image knows its base repository alone, and that has next to
+  # nothing anybody installs: no editor with a window, no xterm, no git
+  if [ "$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')" = ol ] && [ ! -e /etc/yum.repos.d/linuxity-appstream.repo ] &&
+      ! dnf -q repolist 2>/dev/null | grep -qi appstream; then
+    v=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"'); v=${v%%.*}
+    printf '[ol%s_appstream]\nname=Oracle Linux %s Application Stream\nbaseurl=https://yum.oracle.com/repo/OracleLinux/OL%s/appstream/$basearch/\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-oracle\ngpgcheck=1\nenabled=1\n' \
+      "$v" "$v" "$v" > /etc/yum.repos.d/linuxity-appstream.repo
+  fi
   return 0
 }
 
@@ -90,7 +98,7 @@ lx_pkg_install() {
     # image's is missing or names versions the mirror has dropped
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ||
       { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; }
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y "$@"
+  elif command -v dnf >/dev/null 2>&1; then lx_pkg_ready; dnf install -y "$@"
   elif command -v microdnf >/dev/null 2>&1; then microdnf install -y "$@"
   elif command -v zypper >/dev/null 2>&1; then zypper -n install "$@"
   elif command -v xbps-install >/dev/null 2>&1; then

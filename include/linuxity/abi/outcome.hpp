@@ -290,6 +290,9 @@ struct ExecInterp {
     // caller gave (a login shell's "-bash", `sh -c`'s $0) and not the path it
     // was found by.
     bool keep_argv0{false};
+    // Where this loader must not be run as a program, but be mapped with the
+    // program (exec_stub_abi.h, LX_EXEC_STUB_BOTH): the program's host path.
+    std::string prog_host{};
 
     ExecInterp(int pa, std::string ih, std::string pg)
         : path_arg{pa}, interp_host{std::move(ih)}, prog_guest{std::move(pg)} {}

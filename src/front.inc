@@ -347,7 +347,7 @@ int dispatch(const lx::cli::Verb& v, int argc, char** argv) {
         const auto env = env_of(w, v.usage);
         if (!env) return 1;
         Conn c;
-        if (!connect_env(*env, c)) return ensure_up(*env, c) ? 0 : 1;
+        if (left_behind(*env) || !connect_env(*env, c)) return ensure_up(*env, c) ? 0 : 1;
         // already up: bring it up to date with env.vibe (hand edits included)
         // (request_up: one that was just stopping is started again)
         const auto r = request_up(c, R"({"op":"reload"})");

@@ -80,21 +80,13 @@ static _Noreturn void die(const char* path, const char* why) {
 
 static int prot_of(uint32_t f) { return (f & PF_R ? P_R : 0) | (f & PF_W ? P_W : 0) | (f & PF_X ? P_X : 0); }
 
-__attribute__((used)) _Noreturn void lx_exec_main(uintptr_t* sp) {
-    const uintptr_t argc = sp[0];
-    char** const argv = (char**)(sp + 1);
-    if (argc < 2) die("linuxity-exec", "runs programs for linuxity, not by itself");
-    const char* const path = argv[0];
-
-    uintptr_t* p = sp + 1 + argc + 1;
-    while (*p) ++p;
-    Elf64_auxv_t* const aux = (Elf64_auxv_t*)(p + 1);
-    uintptr_t page = 4096;
-    for (Elf64_auxv_t* a = aux; a->a_type != AT_NULL; ++a)
-        if (a->a_type == AT_PAGESZ) page = a->a_un.a_val;
 #define DOWN(x) ((uintptr_t)(x) & ~(page - 1))
 #define UP(x) DOWN((uintptr_t)(x) + page - 1)
 
+struct image { uintptr_t bias, entry, phdr, phnum; long fd; };
+
+/* Map `path` as the kernel would. */
+static struct image load(const char* path, uintptr_t page) {
     const long fd = sys6(NR_openat, kAtFdCwd, (long)path, kCloexec, 0, 0, 0);
     if (failed(fd)) die(path, "cannot open");
     union { Elf64_Ehdr eh; char bytes[4096]; } u;
@@ -162,24 +154,66 @@ __attribute__((used)) _Noreturn void lx_exec_main(uintptr_t* sp) {
             die(path, "no memory");
     }
 
-    const uintptr_t entry = bias + eh.e_entry;
+    return (struct image){bias, bias + eh.e_entry, phdr ? bias + phdr : 0, eh.e_phnum, fd};
+}
+
+static int same(const char* a, const char* b) {
+    while (*a && *a == *b) ++a, ++b;
+    return *a == *b;
+}
+
+__attribute__((used)) _Noreturn void lx_exec_main(uintptr_t* sp) {
+    const uintptr_t argc = sp[0];
+    char** const argv = (char**)(sp + 1);
+    if (argc < 2) die("linuxity-exec", "runs programs for linuxity, not by itself");
+    const int both = argc >= 3 && same(argv[1], LX_EXEC_STUB_BOTH);
+
+    uintptr_t* p = sp + 1 + argc + 1;
+    while (*p) ++p;
+    Elf64_auxv_t* aux = (Elf64_auxv_t*)(p + 1);
+    uintptr_t page = 4096;
+    for (Elf64_auxv_t* a = aux; a->a_type != AT_NULL; ++a)
+        if (a->a_type == AT_PAGESZ) page = a->a_un.a_val;
+
+    struct image prog, start;       /* what the vector describes, and what runs first */
+    if (both) {
+        prog = load(argv[2], page);
+        sys6(NR_close, prog.fd, 0, (long)LX_EXEC_STUB_NEXT, 0, 0, 0);
+        start = load(argv[0], page);
+    } else {
+        prog = start = load(argv[0], page);
+    }
+
+    if (both) {
+        /* three arguments go, and the stack has to stay aligned: the rest moves up a word */
+        uintptr_t* end = (uintptr_t*)aux;
+        while (end[0] != AT_NULL) end += 2;
+        end += 2;
+        /* (from the top; what was the vector's last word is written over: it is AT_NULL's) */
+        uintptr_t* const from = sp + 4;
+        for (uintptr_t* w = end - 1; w > from; --w) { w[0] = w[-1]; __asm__ volatile("" : : : "memory"); }
+        aux = (Elf64_auxv_t*)((uintptr_t*)aux + 1);
+        sp += 4;
+        sp[0] = argc - 3;
+    } else {
+        /* our two arguments go; two words, so the stack stays aligned */
+        sp += 2;
+        sp[0] = argc - 2;
+    }
     for (Elf64_auxv_t* a = aux; a->a_type != AT_NULL; ++a) {
         switch (a->a_type) {
-            case AT_PHDR: a->a_un.a_val = phdr ? bias + phdr : 0; break;
+            case AT_PHDR: a->a_un.a_val = prog.phdr; break;
             case AT_PHENT: a->a_un.a_val = sizeof(Elf64_Phdr); break;
-            case AT_PHNUM: a->a_un.a_val = eh.e_phnum; break;
-            case AT_BASE: a->a_un.a_val = 0; break;
-            case AT_ENTRY: a->a_un.a_val = entry; break;
+            case AT_PHNUM: a->a_un.a_val = prog.phnum; break;
+            case AT_BASE: a->a_un.a_val = both ? start.bias : 0; break;
+            case AT_ENTRY: a->a_un.a_val = prog.entry; break;
             /* (AT_EXECFN stays the kernel's: linuxity writes the program's name
              * into the string it points at, which the kernel's own copy of
              * this vector names too) */
             default: break;
         }
     }
-    /* our two arguments go; two words, so the stack stays aligned */
-    sp += 2;
-    sp[0] = argc - 2;
     /* (the stack the program starts with goes along: linuxity names it there, AT_EXECFN) */
-    sys6(NR_close, fd, (long)entry, (long)LX_EXEC_STUB_DONE, (long)sp, 0, 0);
-    enter(entry, (uintptr_t)sp);
+    sys6(NR_close, start.fd, (long)start.entry, (long)LX_EXEC_STUB_DONE, (long)sp, 0, 0);
+    enter(start.entry, (uintptr_t)sp);
 }

@@ -11,11 +11,42 @@ L=$(readlink -f "$1"); S=$(readlink -f "$2"); R=$3
 d=$(mktemp -d "${TMPDIR:-/tmp}/lx-stub.XXXXXX")
 trap 'rm -rf "$d"' EXIT
 rc=0
-for how in "" LINUXITY_NO_DSO_PATCH=1 LINUXITY_TEST_ALL_TRAP=1 "LINUXITY_NO_DSO_PATCH=1 LINUXITY_TEST_HOST_REFUSES=1"; do
+for how in "" LINUXITY_NO_DSO_PATCH=1 LINUXITY_TEST_ALL_TRAP=1 "LINUXITY_NO_DSO_PATCH=1 LINUXITY_TEST_HOST_REFUSES=1" LINUXITY_TEST_STUB_BOTH=1 "LINUXITY_TEST_STUB_BOTH=1 LINUXITY_NO_DSO_PATCH=1"; do
     out=$(env LINUXITY_EXEC_STUB="$S" $how timeout 60 "$L" --quiet --root "$R" /bin/sh -c 'ls / >/dev/null && echo a | cat && (exit 7); echo $?' 2>&1)
     [ "$out" = "a
 7" ] || { echo "exec_stub${how:+ ($how)}: $(echo "$out" | head -n 5)"; rc=1; }
 done
+# a program and its loader both mapped (LX_EXEC_STUB_BOTH, for glibc before 2.36
+# on arm64): what it is told of itself is as if the kernel had started it
+cat > "$d/a.c" <<'EOF'
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <unistd.h>
+extern char __ehdr_start[];
+int main(int argc, char** argv) {
+    char c[256] = {0};
+    FILE* f = fopen("/proc/self/cmdline", "r");
+    const size_t n = f ? fread(c, 1, 255, f) : 0;
+    errno = 0;
+    const int whole = getauxval(AT_PAGESZ) && getauxval(AT_PHDR) > (unsigned long)__ehdr_start && getauxval(AT_BASE) && getauxval(AT_RANDOM) && !errno;
+    printf("%d %s %d %s|%s|%s %zu %s\n", whole, (char*)getauxval(AT_EXECFN), argc, argv[0], argv[1], c, n, ((unsigned long)__builtin_frame_address(0) & 15) ? "crooked" : "straight");
+    return 0;
+}
+EOF
+mkdir -p "$d/b"
+if cc -O1 -o "$d/b/a" "$d/a.c" 2>/dev/null; then
+    for how in A=1 LINUXITY_NO_DSO_PATCH=1; do for args in "x y" "x"; do
+        out=$(env LINUXITY_EXEC_STUB="$S" LINUXITY_TEST_STUB_BOTH=1 $how timeout 60 "$L" --quiet --root "$R" --bind "$d/b:/mnt" /bin/bash -c "exec -a name /mnt/a $args" 2>&1)
+        set -- $args
+        want="1 /mnt/a $(($# + 1)) name|x|name $((5 + 2 * $#)) straight"
+        [ "$out" = "$want" ] || { echo "exec_stub: both ($how): $out, not $want"; rc=1; }
+    done; done
+    printf '#!/mnt/a arg\n' > "$d/b/s"; chmod 755 "$d/b/s"
+    out=$(env LINUXITY_EXEC_STUB="$S" LINUXITY_TEST_STUB_BOTH=1 timeout 60 "$L" --quiet --root "$R" --bind "$d/b:/mnt" /bin/bash -c "/mnt/s; true" 2>&1)
+    case $out in "1 /mnt/"*" 3 /mnt/a|arg|/mnt/a "*) ;; *) echo "exec_stub: both, a script: $out"; rc=1 ;; esac
+fi
 # whatever the image's loader is laid out like: past the end of .bss its page
 # is zeros, not what the file had there (its symbols and section headers)
 # (no libc: its .bss would be larger than what is left of the page)

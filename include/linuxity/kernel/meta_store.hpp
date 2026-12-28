@@ -48,7 +48,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <map>
 #include <vector>
 
 namespace lx::kernel {
@@ -306,24 +306,16 @@ public:
         // contents that had reverted to root -- `rm -rf` then failed.
         std::vector<std::pair<std::string, MetaRecord>> moved;
         const std::string prefix = from + "/";
-        for (auto i = table_.begin(); i != table_.end();) {
-            if (i->first.size() > prefix.size() && i->first.compare(0, prefix.size(), prefix) == 0) {
-                moved.emplace_back(to + i->first.substr(from.size()), i->second);
-                append_tombstone(i->first);
-                i = table_.erase(i);
-            } else {
-                ++i;
-            }
+        for (auto i = table_.lower_bound(prefix); i != table_.end() && i->first.starts_with(prefix);) {
+            moved.emplace_back(to + i->first.substr(from.size()), i->second);
+            append_tombstone(i->first);
+            i = table_.erase(i);
         }
         // whatever was under the destination is gone (it was replaced)
         const std::string to_prefix = to + "/";
-        for (auto i = table_.begin(); i != table_.end();) {
-            if (i->first.compare(0, to_prefix.size(), to_prefix) == 0) {
-                append_tombstone(i->first);
-                i = table_.erase(i);
-            } else {
-                ++i;
-            }
+        for (auto i = table_.lower_bound(to_prefix); i != table_.end() && i->first.starts_with(to_prefix);) {
+            append_tombstone(i->first);
+            i = table_.erase(i);
         }
         for (auto& [p, r] : moved) { table_[p] = r; append(p, r); }
         auto it = table_.find(from);
@@ -353,8 +345,7 @@ public:
         catch_up();
         const std::string pre = dir + "/";
         std::vector<std::string> gone;
-        for (const auto& [p, r] : table_)
-            if (p.starts_with(pre)) gone.push_back(p);
+        for (auto i = table_.lower_bound(pre); i != table_.end() && i->first.starts_with(pre); ++i) gone.push_back(i->first);
         if (gone.empty()) return;
         const Batch all{*this};
         for (const std::string& p : gone) drop(p);
@@ -526,7 +517,10 @@ private:
     std::string journal_path_;
     // A cache of the journal (see lookup); mutable so a const lookup can
     // catch up on other processes' appends.
-    mutable std::unordered_map<std::string, MetaRecord> table_;
+    // Ordered, so that what is below a directory is found without a look at
+    // all the rest: every rename asks that, and package managers rename each
+    // file they unpack.
+    mutable std::map<std::string, MetaRecord> table_;
     mutable JournalTail tail_;           // how much of the journal table_ holds
     mutable bool flagged_{false};
     std::vector<std::string>* changed_{nullptr};

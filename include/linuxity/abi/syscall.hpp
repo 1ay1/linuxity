@@ -3017,7 +3017,32 @@ private:
                 abs = k_.files().out_of_root(k_.files().absolutize(vf->symlink_target, "/dev"));
             }
         }
-        return expand_proc_links(bind_proc_self(std::move(abs)), follow_leaf);
+        if (abs.starts_with("/dev/fd/")) abs = "/proc/self" + abs.substr(4);       // (a link to there)
+        abs = expand_proc_links(bind_proc_self(std::move(abs)), follow_leaf);
+        // below a directory of the caller's own fds: by the directory's name
+        return abs.starts_with(kOwnFds) && abs.find('/', kOwnFds.size()) != std::string::npos ? through_own_fd(std::move(abs)) : abs;
+    }
+
+    // The name of what the caller's fd is open on, links resolved; "" when it
+    // has none any more (unlinked, a pipe).
+    [[nodiscard]] std::string name_of_fd(int fd) {
+        std::string gp{k_.files().path_of_fd(fd)};
+        struct ::stat st{};
+        if (gp.empty() || gp.front() != '/' || host_fd_deleted(fd) || host_fstat(fd, st) != Errno::ok) return {};
+        return S_ISLNK(st.st_mode) ? gp : k_.files().canonical(gp);
+    }
+    static constexpr std::string_view kOwnFds = "/proc/self/fd/";
+    // A resolved path that goes through one of the caller's own fds
+    // (/proc/self/fd/N, /dev/fd/N) by the name of what that is open on. The
+    // host path of such a link is right for the guest to follow, and wrong
+    // for us: fd N of ours is another file. systemd-tmpfiles sets the mode
+    // of all it makes so, and it was /dev/null's that changed.
+    [[nodiscard]] std::string through_own_fd(std::string abs) {
+        if (!abs.starts_with(kOwnFds)) return abs;
+        const auto end = std::min(abs.find('/', kOwnFds.size()), abs.size());
+        const int fd = magic_fd_of(abs.substr(0, end));
+        const std::string name = fd >= 0 ? name_of_fd(fd) : std::string{};
+        return name.empty() ? abs : kernel::FileNamespace::normalize(name + abs.substr(end));
     }
 
     // /proc/self and /proc/thread-self mean "the task making THIS syscall".
@@ -4033,7 +4058,8 @@ private:
         // the normalized form is a directory that exists.
         if (const Errno e = dot_prefix_error(r, path_arg, at); e != Errno::ok)
             return eno(e);
-        std::string abs = resolve_arg(r, path_arg, at);
+        std::string abs = through_own_fd(resolve_arg(r, path_arg, at));
+        if (magic_fd_of(abs) >= 0) return Redirect{PathArg{path_arg, std::move(abs)}};     // (as the guest has it)
         auto pc = k_.files().classify(abs);
         if (pc.realm == kernel::Realm2::host_backed) {
             // access/faccessat answer for the guest's own ids. Root reads
@@ -4606,7 +4632,7 @@ private:
         f.machine = loader::read_elf_machine(host);
         f.interp = loader::read_elf_interp(host);
         f.shebang = loader::read_shebang(host);
-        if (const int fd = ::open(host.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+        if (const int fd = ::open(host.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC); fd >= 0) {
             char b[256];
             const auto n = ::read(fd, b, sizeof b - 1);
             ::close(fd);
@@ -4790,6 +4816,7 @@ private:
                 ei.extra_args = std::move(extra);
 #if defined(__linux__)
                 ei.keep_argv0 = loader_takes_argv0(ei.interp_host);
+                if (loader_loses_auxv(ei.interp_host)) ei.prog_host = pc.host_path;
 #endif
                 return ei;
             }
@@ -4837,6 +4864,9 @@ private:
                 // prog_guest is the script, as a guest path.
                 ExecInterp ei{path_arg, std::move(interp_host), std::move(script)};
                 ei.prefix = std::move(prefix);
+#if defined(__linux__)
+                if (!si_interp.empty() && loader_loses_auxv(ei.interp_host)) ei.prog_host = std::move(si_host);
+#endif
                 return ei;
             }
             if (struct ::stat st{}; needs_stub(pc.host_path) && ::stat(pc.host_path.c_str(), &st) == 0 &&
@@ -4865,28 +4895,41 @@ private:
     // says so in its help text; musl's compares the option's name. Read off
     // the file once (and again if it changes): running it to ask would run
     // the guest's code outside the guest.
-    struct LoaderFacts { std::uint64_t dev, ino, size; std::int64_t mtime; bool argv0; };
+    struct LoaderFacts { std::uint64_t dev, ino, size; std::int64_t mtime; bool argv0, loses_auxv; };
     std::map<std::string, LoaderFacts> loaders_;
-    [[nodiscard]] bool loader_takes_argv0(const std::string& host) {
+    [[nodiscard]] bool loader_takes_argv0(const std::string& host) { return loader_facts(host).argv0; }
+    // glibc's before 2.36, on arm64, run as a program (exec_stub_abi.h).
+    [[nodiscard]] bool loader_loses_auxv(const std::string& host) {
+#if defined(__aarch64__)
+        return needs_stub(host) && loader_facts(host).loses_auxv;
+#else
+        static const bool test = std::getenv("LINUXITY_TEST_STUB_BOTH") != nullptr;
+        return test && needs_stub(host);
+#endif
+    }
+    [[nodiscard]] LoaderFacts loader_facts(const std::string& host) {
         struct ::stat st{};
-        if (kernel::StatOnce::stat(host, st) != 0) return false;
+        if (kernel::StatOnce::stat(host, st) != 0) return {};
         auto& f = loaders_[host];
         if (f.ino == st.st_ino && f.dev == st.st_dev && f.size == static_cast<std::uint64_t>(st.st_size) &&
             f.mtime == st.st_mtime)
-            return f.argv0;
-        f = {st.st_dev, st.st_ino, static_cast<std::uint64_t>(st.st_size), st.st_mtime, false};
+            return f;
+        f = {st.st_dev, st.st_ino, static_cast<std::uint64_t>(st.st_size), st.st_mtime, false, false};
         const auto base = std::string_view{host}.substr(host.rfind('/') + 1);
         const bool musl = base.starts_with("ld-musl");
-        if (!musl && !base.starts_with("ld-linux") && !base.starts_with("ld.so") && !base.starts_with("ld64")) return false;
-        if (st.st_size <= 0 || st.st_size > (32 << 20)) return false;
+        if (!musl && !base.starts_with("ld-linux") && !base.starts_with("ld.so") && !base.starts_with("ld64")) return f;
+        if (st.st_size <= 0 || st.st_size > (32 << 20)) return f;
         std::string all(static_cast<std::size_t>(st.st_size), '\0');
         std::FILE* in = host::fopen_cloexec(host.c_str(), "rb");
-        if (!in) return false;
+        if (!in) return f;
         const std::size_t n = std::fread(all.data(), 1, all.size(), in);
         std::fclose(in);
         all.resize(n);
         f.argv0 = all.find(musl ? std::string_view{"argv0"} : std::string_view{"--argv0"}) != std::string::npos;
-        return f.argv0;
+        constexpr std::string_view kSays = "stable release version 2.";
+        if (const auto at = musl ? std::string::npos : all.find(kSays); at != std::string::npos)
+            f.loses_auxv = std::atoi(all.c_str() + at + kSays.size()) < 36;
+        return f;
     }
 #endif
 
@@ -4894,6 +4937,7 @@ private:
         const std::string old_cwd{k_.files().cwd()};
         std::string abs = k_.files().absolutize(read_cstr(uaddr(r.arg[0])),
                                                 old_cwd);
+        if (abs.starts_with("/proc/") || abs.starts_with("/dev/fd/")) abs = through_own_fd(resolve_arg(r, 0, false));
         auto pc = k_.files().classify(abs);
         if (pc.realm == kernel::Realm2::absent) return eno(pc.error);
         // chdir is fully virtualized (we track cwd and never forward), so we
@@ -5134,6 +5178,7 @@ private:
                                      int path_arg = 0, bool at = false) {
         if (empty_path_arg(r, path_arg)) return eno(Errno::enoent);
         std::string abs = resolve_arg(r, path_arg, at);
+        if (follow) abs = through_own_fd(std::move(abs));
         // A WRITE (set/remove) whose attribute lives in a PRIVILEGED xattr
         // namespace can never be applied by our unprivileged host process:
         //   * security.*  -- LSM/capabilities. security.capability is the file
@@ -5540,7 +5585,7 @@ private:
     void apply_map_writes() {
         for (auto it = map_files_.begin(); it != map_files_.end();) {
             std::string text;
-            if (const int h = ::open(it->host.c_str(), O_RDONLY | O_CLOEXEC); h >= 0) {
+            if (const int h = ::open(it->host.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC); h >= 0) {
                 char buf[4096];
                 const ::ssize_t n = ::read(h, buf, sizeof buf);
                 ::close(h);
@@ -5561,7 +5606,7 @@ private:
                         if constexpr (requires { mem_.host_tid(); }) {
                             const std::string hp = "/proc/" + std::to_string(mem_.host_tid()) + "/oom_score_adj";
                             if (it->pid == ids().pid)
-                                if (const int fd = ::open(hp.c_str(), O_WRONLY | O_CLOEXEC); fd >= 0) {
+                                if (const int fd = ::open(hp.c_str(), O_WRONLY | O_NOCTTY | O_CLOEXEC); fd >= 0) {
                                     const std::string t = std::to_string(v);
                                     if (::write(fd, t.data(), t.size()) < 0 && v < 0) (void)!::write(fd, "0", 1);
                                     ::close(fd);
@@ -5602,7 +5647,7 @@ private:
         apply_map_writes();
         for (auto it = comm_files_.begin(); it != comm_files_.end();) {
             auto& c = *it;
-            const int h = k_.procs().find(c.pid) ? ::open(c.host.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+            const int h = k_.procs().find(c.pid) ? ::open(c.host.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC) : -1;
             if (h < 0) { it = comm_files_.erase(it); continue; }
             char buf[15];   // Linux keeps 15 bytes
             const ssize_t n = ::read(h, buf, sizeof buf);
@@ -6102,7 +6147,7 @@ private:
             // from /etc/group", and no user or group was ever created.
             const int fd = static_cast<int>(r.arg[0]);
             std::string_view gp = k_.files().path_of_fd(fd);
-            if (gp.empty()) {
+            if (gp.empty() || host_fd_deleted(fd)) {
                 // No guest path to record the mode against: set it on the
                 // host inode the fd refers to, which is all we can know.
                 const int sfd = open_tracee_fd(fd);
@@ -6126,7 +6171,11 @@ private:
             // A "."/".." component does not excuse the components before it.
             if (const Errno e = dot_prefix_error(r, path_arg, at); e != Errno::ok)
                 return eno(e);
-            abs = resolve_arg(r, path_arg, at);
+            abs = through_own_fd(resolve_arg(r, path_arg, at));
+            if (const int fd = magic_fd_of(abs); fd >= 0) return chmod_no_path(fd, mode);
+            // an O_PATH|O_NOFOLLOW fd is the link itself, which has no mode
+            if (const auto raw = magic_fd_of(resolve_arg(r, path_arg, at)); raw >= 0)
+                if (struct ::stat st{}; host_fstat(raw, st) == Errno::ok && S_ISLNK(st.st_mode)) return eno(Errno::enotsup);
             // AT_SYMLINK_NOFOLLOW on a SYMLINK is EOPNOTSUPP. Linux has no
             // lchmod: a symlink's own mode is fixed at 0777 and the kernel
             // ignores it, so the request is refused outright rather than applied
@@ -6259,9 +6308,25 @@ private:
     // the shadow store, and report success WITHOUT forwarding — same rationale
     // as do_chmod (the recorded mode is authoritative via scrub_ids, and a
     // forwarded host fchmod on an unprivileged process can EPERM/drop bits).
+    // chmod("/proc/self/fd/N") of what has no name: the host's to do, on the
+    // file itself.
+    [[nodiscard]] Outcome chmod_no_path(int fd, std::uint32_t mode) {
+        struct ::stat st{};
+        if (host_fstat(fd, st) != Errno::ok) return eno(Errno::enoent);
+        if constexpr (requires { mem_.host_tid(); }) {
+            const std::string at = "/proc/" + std::to_string(mem_.host_tid()) + "/fd/" + std::to_string(fd);
+            return ::chmod(at.c_str(), mode & 07777u) == 0 ? val(0) : eno(wire::errno_from_host(errno));
+        } else {
+            (void)mode;
+            return val(0);
+        }
+    }
+
     [[nodiscard]] Outcome do_fchmod(const Regs& r) {
         std::string_view gp = k_.files().path_of_fd(static_cast<int>(r.arg[0]));
         std::uint32_t mode = static_cast<std::uint32_t>(r.arg[1]);
+        // (what is there under that name by now is another file)
+        if (!gp.empty() && host_fd_deleted(static_cast<int>(r.arg[0]))) return fwd();
         if (gp.empty()) {
             // No recorded path for this fd. It may still be a perfectly good
             // host fd (one the guest inherited, or opened before we tracked
@@ -6357,6 +6422,15 @@ private:
         }
         if (empty_path_arg(r, path_arg)) return eno(Errno::enoent);
         std::string abs = resolve_arg(r, path_arg, at);
+        if (follow && magic_fd_of(abs) >= 0) {
+            const int fd = magic_fd_of(abs);
+            struct ::stat st{};
+            if (host_fstat(fd, st) != Errno::ok) return eno(Errno::enoent);
+            abs = through_own_fd(std::move(abs));
+            // one with no name: nobody can ask whose it is but by its fd
+            if (magic_fd_of(abs) >= 0) return creds::capable(me(), creds::kCapChown) ? val(0) : eno(Errno::eperm);
+            follow = !S_ISLNK(st.st_mode);
+        }
         auto pc = k_.files().classify(abs, /*for_write=*/false, follow);
         if (pc.realm == kernel::Realm2::virtual_file) {
             if (virtual_is_writable(abs)) return val(0);
@@ -10294,6 +10368,11 @@ public:
     // O_TMPFILE reachable -- its text renders "/dir/#1234 (deleted)", which
     // no open() would accept, while opening the magic link itself works.
     //
+    // O_NOCTTY, as in every open here of a file the guest chose: an instance's
+    // supervisor leads a session with no terminal, and took the guest's for
+    // its own. When the guest closed it the kernel hung the supervisor up, and
+    // all of the environment went down with it.
+    //
     // Returns -1 when the backend exposes no host tid, or the open fails.
     [[nodiscard]] int open_tracee_fd(int fd) {
         if constexpr (requires { mem_.host_fd_of(fd); } && !requires { mem_.host_tid(); }) {
@@ -10305,7 +10384,7 @@ public:
             char link[64];
             std::snprintf(link, sizeof link, "/proc/%d/fd/%d",
                           mem_.host_tid(), fd);
-            return ::open(link, O_RDONLY | O_CLOEXEC);
+            return ::open(link, O_RDONLY | O_NOCTTY | O_CLOEXEC);
         }
     }
 
@@ -10327,10 +10406,10 @@ public:
             if constexpr (requires { mem_.host_tid(); }) {
                 char link[64];
                 std::snprintf(link, sizeof link, "/proc/%d/fd/%d", mem_.host_tid(), fd);
-                w = ::open(link, O_WRONLY | O_CLOEXEC);
+                w = ::open(link, O_WRONLY | O_NOCTTY | O_CLOEXEC);
             } else {
                 // the guest's fd is OUR host fd: write the temp behind it
-                if (const std::string t = tracee_fd_target(fd); !t.empty()) w = ::open(t.c_str(), O_WRONLY | O_CLOEXEC);
+                if (const std::string t = tracee_fd_target(fd); !t.empty()) w = ::open(t.c_str(), O_WRONLY | O_NOCTTY | O_CLOEXEC);
             }
             if (w < 0) return;
             std::size_t off = 0;

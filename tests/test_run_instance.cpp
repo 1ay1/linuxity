@@ -49,12 +49,16 @@ int run_cli(const std::string& args, std::string* out = nullptr) {
 //   prog code N   exit N
 //   prog ids      print the real and effective uid
 //   prog stats    stat a file 2000 times
+//   prog pty      use a terminal of its own, and close that
 const char* kProbe = R"(
+#define _GNU_SOURCE
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 int main(int argc, char** argv) {
@@ -69,6 +73,21 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "stats")) {
         struct stat st;
         for (int i = 0; i < 2000; ++i) if (stat("/etc/passwd", &st)) return 1;
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "pty")) {
+        char name[64];
+        int m = open("/dev/ptmx", O_RDWR | O_NOCTTY), s;
+        if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name) || (s = open(name, O_RDWR | O_NOCTTY)) < 0) return 1;
+        if (!fork()) {
+            dup2(s, 0), dup2(s, 1), dup2(s, 2);
+            _exit(tcgetpgrp(0) == 0);       /* as every shell asks as it starts */
+        }
+        wait(0);
+        close(s);
+        close(m);
+        usleep(200000);
+        puts("still here");
         return 0;
     }
     printf("pid=%d\n", getpid());
@@ -127,6 +146,9 @@ int main() {
     check(run_cli("lx @box -T ./bin/prog code 7") == 7, "a program named relative to where the session starts");
     check(run_cli("lx @box -T ./nosuchprog") != 0, "one that isn't there fails cleanly");
     check(run_cli("lx @box -T prog stats") == 0, "2000 stats");
+
+    // linuxity took the guest's terminal for its own, and hung up with it
+    check(run_cli("lx @box -T prog pty", &out) == 0 && out == "still here\n", "a terminal a program closes doesn't end the instance");
 
     // two sessions, one kernel: guest pids keep counting up across sessions
     std::string a, b;

@@ -1627,7 +1627,7 @@ public:
     // Processes started through the exec stub (host/exec_stub.hpp), and the
     // host file each was told to map. `live` from the exec until the stub
     // says the program is in place.
-    struct Stubbed { std::string path; bool live{false}; };
+    struct Stubbed { std::string path; bool live{false}; std::string prog{}; };     // (prog: LX_EXEC_STUB_BOTH)
     std::unordered_map<::pid_t, Stubbed> stubbed_;
     std::uint64_t image_pc_{0};   // where that program starts, for ig_mail
     [[nodiscard]] bool in_stub(::pid_t w) const {
@@ -1702,7 +1702,8 @@ public:
     void name_execfn(::pid_t w, std::uint64_t sp, const ExecStack* have = nullptr) {
         const auto it = execfn_arg_.find(host_tgid_of(w));
         if (it == execfn_arg_.end()) return;
-        const std::size_t idx = it->second;
+        const std::size_t idx = it->second.arg;
+        const std::string told = std::move(it->second.name);
         execfn_arg_.erase(it);
         const auto peek = [&](std::uint64_t at, std::uint64_t* to, std::size_t words) {
             if (have && have->words(at, to, words)) return true;
@@ -1710,15 +1711,17 @@ public:
             return ::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(words * 8);
         };
         std::uint64_t argc = 0, prog = 0;
-        if (!peek(sp, &argc, 1) || idx >= argc || argc > (std::uint64_t{1} << 21)) return;
-        if (!peek(sp + 8 * (1 + idx), &prog, 1) || prog == 0) return;
+        if (!peek(sp, &argc, 1) || argc > (std::uint64_t{1} << 21)) return;
+        if (told.empty() && (idx >= argc || !peek(sp + 8 * (1 + idx), &prog, 1) || prog == 0)) return;
         // past the environment to the auxiliary vector, a page's worth at a time
         std::uint64_t at = sp + 8 * (argc + 2);
         std::array<std::uint64_t, 64> buf{};
         for (bool in_env = true;;) {
             std::size_t n = std::min<std::size_t>(buf.size(), (4096 - (at & 4095)) / 8);
             if (n == 0) n = 1;
-            if (!in_env) n &= ~std::size_t{1};
+            // (a pair that lies across two pages: given up on, one start in
+            // fourteen of anything in Ubuntu 26.04 did not know its own name)
+            if (!in_env && (n &= ~std::size_t{1}) == 0) n = 2;
             if (n == 0 || at - sp > (std::uint64_t{64} << 20) || !peek(at, buf.data(), n)) return;
             std::size_t i = 0;
             if (in_env) {
@@ -1755,12 +1758,13 @@ public:
                         }
                         return std::string{};
                     };
-                    const std::string was = text(buf[i + 1]), name = text(prog);
+                    const std::string was = text(buf[i + 1]), name = told.empty() ? text(prog) : told;
                     if (name.empty()) return;
                     if (!was.empty() && name.size() <= was.size()) {
                         ::iovec l{const_cast<char*>(name.c_str()), name.size() + 1}, m{reinterpret_cast<void*>(buf[i + 1]), name.size() + 1};
                         if (::process_vm_writev(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(name.size() + 1)) return;
                     }
+                    if (prog == 0 && (!peek(sp + 8, &prog, 1) || prog == 0)) return;    // (argv[0] is the nearest there is)
                     ::iovec l{&prog, 8}, m{reinterpret_cast<void*>(at + 8 * (i + 1)), 8};
                     (void)::process_vm_writev(w, &l, 1, &m, 1, 0);
                     return;
@@ -1769,7 +1773,9 @@ public:
             at += 8 * n;
         }
     }
-    std::unordered_map<::pid_t, std::size_t> execfn_arg_;
+    // That argument, or where none of them is it, the name.
+    struct ExecName { std::size_t arg{0}; std::string name{}; };
+    std::unordered_map<::pid_t, ExecName> execfn_arg_;
 
     // A trapped call of w: is it one the stub makes, to run as it is? Only
     // the open of the file it was given and its last close are, whatever else
@@ -1778,13 +1784,16 @@ public:
         if (!in_stub(w)) return false;
         const abi::Sysno nr = abi::decode(kTraceeArch, r.nr());
         if (nr == abi::Sysno::openat && reg_arg(r, 2) == O_CLOEXEC) {
-            const std::string& want = stubbed_[w].path;
-            std::string got(want.size() + 1, 'x');
-            ::iovec l{got.data(), got.size()}, m{reinterpret_cast<void*>(reg_arg(r, 1)), got.size()};
-            if (::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(got.size()) &&
-                std::memcmp(got.data(), want.c_str(), got.size()) == 0)
-                return true;
+            for (const std::string& want : {stubbed_[w].path, stubbed_[w].prog}) {
+                if (want.empty()) continue;
+                std::string got(want.size() + 1, 'x');
+                ::iovec l{got.data(), got.size()}, m{reinterpret_cast<void*>(reg_arg(r, 1)), got.size()};
+                if (::process_vm_readv(w, &l, 1, &m, 1, 0) == static_cast<::ssize_t>(got.size()) &&
+                    std::memcmp(got.data(), want.c_str(), got.size()) == 0)
+                    return true;
+            }
         }
+        if (nr == abi::Sysno::close && reg_arg(r, 2) == LX_EXEC_STUB_NEXT && !stubbed_[w].prog.empty()) return true;
         // without a filter to let them by, the calls that need no translation
         using S = abi::Sysno;
         if (!seccomp_ && (nr == S::read || nr == S::pread64 || nr == S::mmap || nr == S::mprotect || nr == S::munmap))
@@ -2957,7 +2966,7 @@ public:
             const std::string& prog_guest,
             const std::vector<std::string>& prefix = {},
             const std::vector<std::string>& extra_args = {},
-            bool keep_argv0 = false) {
+            bool keep_argv0 = false, const std::string& prog_host = {}) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
         // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
@@ -2991,12 +3000,14 @@ public:
         // Layout: interp_host, each prefix token, prog_guest, then the array
         // [ &interp, &prefix..., &prog, orig_argv[1..], NULL ].
         // an empty argv has no argv[0] to keep (the kernel makes one up: "")
-        const bool keep = keep_argv0 && !orig.empty();
+        const bool keep = keep_argv0 && !orig.empty() && prog_host.empty();
         const bool direct = prog_guest.empty();
         execfn_arg_.erase(host_tgid_of(cur_));
         const std::string& stub = host::needs_exec_stub(interp_host) ? host::exec_stub() : std::string{};
-        static const std::string kMark{LX_EXEC_STUB_MARK};
-        if (!stub.empty()) stubbed_[host_tgid_of(cur_)] = {interp_host, false};
+        // the program mapped beside its loader: argv is then the program's own
+        const bool both = !stub.empty() && !prog_host.empty();
+        const std::string kMark{both ? LX_EXEC_STUB_BOTH : LX_EXEC_STUB_MARK};
+        if (!stub.empty()) stubbed_[host_tgid_of(cur_)] = {interp_host, false, both ? prog_host : std::string{}};
         static const std::string kArgv0{kArgv0Opt};
         std::size_t nprefix = prefix.size();
         std::size_t narg = 2 + nprefix + (keep ? 2 : 0) +
@@ -3007,6 +3018,7 @@ public:
         for (const auto& s : extra_args) strbytes += s.size() + 1;
         if (!stub.empty()) { narg += 2; arr_bytes += 16; strbytes += stub.size() + 1 + kMark.size() + 1; }
         if (direct && !orig.empty()) { ++narg; arr_bytes += 8; }
+        if (both) { ++narg; arr_bytes += 8; strbytes += prog_host.size() + 1; }
         std::size_t block = strbytes + arr_bytes + 64;
         std::uint64_t base = (t.regs.sp() - 512 - block) & ~std::uint64_t{15};
 
@@ -3025,11 +3037,20 @@ public:
         for (const auto& s : extra_args) p_extra.push_back(put(s));
         const std::uint64_t p_stub = stub.empty() ? 0 : put(stub);
         const std::uint64_t p_mark = stub.empty() ? 0 : put(kMark);
+        const std::uint64_t p_host = both ? put(prog_host) : 0;
 
         std::uint64_t arr = (cursor + 15) & ~std::uint64_t{15};
         std::vector<std::uint64_t> ptrs;
         if (p_stub) { ptrs.push_back(p_interp); ptrs.push_back(p_mark); }
-        if (!direct) {
+        if (both) {
+            ptrs.push_back(p_host);
+            // a script: its interpreter, that one's argument, the script
+            for (auto p : p_prefix) ptrs.push_back(p);
+            if (!p_prefix.empty()) ptrs.push_back(p_prog);
+            else ptrs.push_back(orig.empty() ? p_prog : orig[0]);
+            for (auto p : p_extra) ptrs.push_back(p);
+            execfn_arg_[host_tgid_of(cur_)] = {0, prog_guest};
+        } else if (!direct) {
             ptrs.push_back(p_interp);          // argv[0] = interpreter
             if (keep) {                        // the name the program is to see
                 ptrs.push_back(p_opt);
@@ -3038,7 +3059,7 @@ public:
             for (auto p : p_prefix) ptrs.push_back(p);  // shebang arg / sh host path
             // (which argument of the new image it is: what AT_EXECFN is to
             // name, see name_execfn; the stub takes its own two off first)
-            execfn_arg_[host_tgid_of(cur_)] = ptrs.size() - (p_stub ? 2 : 0);
+            execfn_arg_[host_tgid_of(cur_)] = {ptrs.size() - (p_stub ? 2 : 0), {}};
             ptrs.push_back(p_prog);            // the program (guest path)
             // --overwrite "*" goes before the guest's own arguments: yay ends its
             // with "--", and anything after that is a package name to pacman
@@ -3060,6 +3081,7 @@ public:
         lay(p_prog, prog_guest);
         for (std::size_t i = 0; i < extra_args.size(); ++i) lay(p_extra[i], extra_args[i]);
         if (p_stub) { lay(p_stub, stub); lay(p_mark, kMark); }
+        if (both) lay(p_host, prog_host);
         std::memcpy(all.data() + (arr - base), ptrs.data(), ptrs.size() * 8);
         if (!put_scratch(base, all)) return err<std::int64_t>(Errno::efault);
 
@@ -3135,7 +3157,7 @@ public:
 
     static std::string host_comm_of(::pid_t tid) {
         std::string path = "/proc/" + std::to_string(tid) + "/comm";
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = ::open(path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
         if (fd < 0) return {};
         char buf[256]; auto n = ::read(fd, buf, sizeof buf - 1); ::close(fd);
         if (n <= 0) return {};
@@ -3157,7 +3179,7 @@ public:
     // (`ld.so --argv0 NAME /bin/prog ...`), for comm.
     std::string cmdline_of(::pid_t tid, std::string* prog = nullptr) const {
         std::string path = "/proc/" + std::to_string(tid) + "/cmdline";
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = ::open(path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
         if (fd < 0) return {};
         std::string s; char buf[512]; ssize_t n;
         while ((n = ::read(fd, buf, sizeof buf)) > 0)
@@ -3201,6 +3223,15 @@ public:
                 a.erase(0, root_.size());
             return a;
         };
+        if (args.size() >= 4 && args[1] == LX_EXEC_STUB_BOTH) {      // loader, mark, program; then its own argv
+            if (prog) *prog = detranslate(args[2]);
+            std::string out = args[3];
+            for (std::size_t i = 4; i < args.size(); ++i) {
+                out.push_back('\0');
+                out += detranslate(args[i]);
+            }
+            return out;
+        }
         // Drop a leading ELF interpreter token: it's how linuxity launches a
         // dynamic binary, not the guest command.
         //

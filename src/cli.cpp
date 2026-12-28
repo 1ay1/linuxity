@@ -22,6 +22,9 @@
 #include "linuxity/env/store.hpp"
 #include "linuxity/env/vibe_edit.hpp"
 #include "linuxity/host/pipe.hpp"
+#if defined(__linux__)
+#include "linuxity/host/exec_stub.hpp"
+#endif
 #include "linuxity/host/self_exe.hpp"
 #include "linuxity/kernel/meta_store.hpp"
 
@@ -176,6 +179,28 @@ bool connect_env(const std::string& name, Conn& c) {
     return true;
 }
 
+std::optional<std::string> live_status(const std::string& name);
+bool stop_instance(const std::string& name, bool* refused = nullptr);
+
+// An Android app that is updated has its files moved, and an instance that
+// was running keeps running, without the program it starts all others with
+// (host/exec_stub.hpp): not a shell opened in it any more, till somebody
+// thought of stopping it. There is nothing left in it to spare.
+bool left_behind(const std::string& name) {
+#if defined(__linux__)
+    if (lx::host::exec_stub().empty()) return false;
+    const auto live = live_status(name);
+    const auto r = live ? parse_json(*live) : std::nullopt;
+    if (!r) return false;
+    const std::string id = r->str("binary");        // path:size:time
+    const auto cut = id.rfind(':', id.rfind(':') - 1);
+    return cut != std::string::npos && cut > 0 && ::access(id.substr(0, cut).c_str(), F_OK) != 0;
+#else
+    (void)name;
+    return false;
+#endif
+}
+
 // Somewhere to run a session in `name`: its live instance (started as
 // `linuxity up` if need be), or -- on a host without background instances
 // -- a foreground run of it. Every session verb goes through here.
@@ -185,7 +210,12 @@ bool ensure_up(const std::string& name, Conn& c) {
         c.foreground_env = name;
         return true;
     }
-    if (connect_env(name, c)) return true;
+    if (connect_env(name, c)) {
+        if (!left_behind(name)) return true;
+        ::close(c.fd);
+        c.fd = -1;
+        (void)stop_instance(name, nullptr);
+    }
     Store s;
     if (!s.has(name)) return false;
     const std::string exe = self_exe();
@@ -581,7 +611,7 @@ int cmd_svc(int argc, char** argv) {
 }
 
 // Stop a running environment and wait until it is gone. False: it wasn't running.
-bool stop_instance(const std::string& name, bool* refused = nullptr) {
+bool stop_instance(const std::string& name, bool* refused) {
     Conn c;
     if (!connect_env(name, c)) return false;
     const bool no = print_reply(request(c, R"({"op":"down"})"));

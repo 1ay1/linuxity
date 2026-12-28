@@ -108,7 +108,7 @@
         if (::lstat(pc.host_path.c_str(), &st) != 0) return eno(wire::errno_from_host(errno));
         // opening a FIFO or a device to ask would do something to it
         const int fd = S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)
-                           ? ::open(pc.host_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1;
+                           ? ::open(pc.host_path.c_str(), O_RDONLY | O_NOFOLLOW | O_NOCTTY | O_CLOEXEC | O_NONBLOCK) : -1;
         if (fd < 0) return eno(Errno::enotsup);
         struct Close { int fd; ~Close() { ::close(fd); } } done{fd};
         const auto host = [&](unsigned long req, Fsxattr& a) {

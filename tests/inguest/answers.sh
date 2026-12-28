@@ -17,6 +17,7 @@ cat > "$d/t.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -74,6 +75,39 @@ static void read_only(void) {
     OK(!access("/usr/bin/env", X_OK));
     OK(!mount("/etc/passwd", "/tmp/usr/bin/env", 0, MS_BIND, 0));
 }
+/* what a program was run as (AT_EXECFN), wherever on a page its stack begins */
+static void own_name(void) {
+    char pad[4200] = "PAD=";
+    for (int i = 0; i < 300; i++) {
+        int w;
+        memset(pad + 4, 'x', i * 14);
+        pad[4 + i * 14] = 0;
+        fflush(stdout);
+        pid_t p = vfork();
+        if (!p) { execle("/fps/t", "another", "name", (char*)0, (char*[]){pad, 0}); _exit(9); }
+        if (waitpid(p, &w, 0) != p || w != 0) { OK(!"a program's own name"); return; }
+    }
+}
+/* a file by a descriptor of it: the caller's, and no other file */
+static void by_fd(void) {
+    char p[64];
+    struct stat s, n;
+    OK(!mkdir("/tmp/dir", 0755) || errno == EEXIST);
+    for (int i = 0; i < 6; i++) {
+        const int fd = open("/tmp/dir", i & 1 ? O_PATH : O_RDONLY);
+        snprintf(p, sizeof p, i & 2 ? "/dev/fd/%d" : "/proc/self/fd/%d", fd);
+        OK(!chmod(p, 0700 + i) && !fstat(fd, &s) && (s.st_mode & 07777) == 0700 + i);
+        OK(!chown(p, 40 + i, 50) && !fstat(fd, &s) && s.st_uid == 40 + (uid_t)i);
+        OK(!access(p, R_OK) && !stat("/dev/null", &n) && (n.st_mode & 07777) == 0666 && n.st_uid == 0);
+        snprintf(p, sizeof p, "/proc/self/fd/%d/below", fd);
+        OK(!mkdir(p, 0755) && !chmod(p, 0711) && !rename(p, "/tmp/dir/moved") && !stat("/tmp/dir/moved", &s) && (s.st_mode & 0777) == 0711 && !rmdir("/tmp/dir/moved"));
+    }
+    const int gone = open("/tmp/twin", O_CREAT | O_RDWR, 0644);
+    unlink("/tmp/twin");
+    close(open("/tmp/twin", O_CREAT | O_RDWR, 0600));
+    snprintf(p, sizeof p, "/proc/self/fd/%d", gone);
+    OK(!chmod(p, 0755) && !stat("/tmp/twin", &s) && (s.st_mode & 0777) == 0600 && !fstat(gone, &s) && (s.st_mode & 0777) == 0755);
+}
 static void proc_elsewhere(void) {
     char p[64], l[256] = {0};
     OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
@@ -82,7 +116,8 @@ static void proc_elsewhere(void) {
     snprintf(p, sizeof p, "/tmp/old/proc/self/fd/%d", open("/tmp/usr", O_PATH));
     OK(readlink(p, l, 255) > 0 && !strcmp(l, "/tmp/usr"));
 }
-int main(void) {
+int main(int argc, char** argv) {
+    if (argc > 1) return strcmp((char*)getauxval(AT_EXECFN), "/fps/t") != 0;
     OK(links("/proc/self/task") == 3);
     pthread_t t;
     pthread_create(&t, 0, rest, 0);
@@ -99,6 +134,8 @@ int main(void) {
     in_child(in_a_pid_namespace);
     in_child(read_only);
     in_child(proc_elsewhere);
+    in_child(own_name);
+    in_child(by_fd);
     puts(fails ? "answers: failed" : "answers: all good");
     return fails != 0;
 }

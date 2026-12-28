@@ -161,21 +161,16 @@ static int have_xwayland(void) {
     return 0;
 }
 
-/* With what the distribution has, and nothing it doesn't: a package manager in
- * use is waited for, and lists of packages are fetched only if the ones there
- * no longer do. */
-static const char kInstall[] =
-    "PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin; export DEBIAN_FRONTEND=noninteractive; exec </dev/null\n"
-    "if command -v pacman; then i=0; while [ -e /var/lib/pacman/db.lck ] && [ $i -lt 180 ]; do sleep 1; i=$((i+1)); done\n"
-    "  p='pacman --noconfirm --needed'; $p -S xorg-xwayland || $p -Sy xorg-xwayland\n"
-    "elif command -v apk; then apk add --wait 180 xwayland xkeyboard-config || apk add -U xwayland xkeyboard-config\n"
-    "elif command -v apt-get; then a='apt-get -y -o DPkg::Lock::Timeout=180 --no-install-recommends install xwayland xkb-data x11-xkb-utils'\n"
-    "  $a || { apt-get update; $a; }\n"
-    "elif command -v dnf; then dnf -y install xorg-x11-server-Xwayland\n"
-    "elif command -v zypper; then zypper -n install xwayland\n"
-    "elif command -v xbps-install; then xbps-install -Sy xorg-server-xwayland\n"
-    "elif command -v emerge; then emerge -q x11-base/xwayland\n"
-    "else exit 3; fi 1>&2\n";
+/* How that is done here is linuxity-gui's to know (include/linuxity/env/gui.hpp), next to this. */
+static void run_gui(const char* what) {
+    char me[256];
+    const ssize_t n = readlink("/proc/self/exe", me, sizeof me - 16);
+    char* const end = n > 0 ? (me[n] = 0, strrchr(me, '/')) : 0;
+    if (!end) _exit(127);
+    strcpy(end, "/linuxity-gui");
+    (void)dup2(2, 1);
+    execl("/bin/sh", "sh", me, what, (char*)0);
+}
 
 static int install(void) {
     static time_t failed;
@@ -183,7 +178,7 @@ static int install(void) {
     if (failed && time(0) - failed < 60) return -1;
     notice("Installing X11 support for this program. It opens when that is done.");
     const pid_t p = fork();
-    if (p == 0) { execl("/bin/sh", "sh", "-c", kInstall, (char*)0); _exit(127); }
+    if (p == 0) { run_gui("xwayland"); _exit(127); }
     while (p > 0 && waitpid(p, &st, 0) < 0 && errno == EINTR) {}
     if (p > 0 && have_xwayland()) { failed = 0; return 0; }
     failed = time(0);

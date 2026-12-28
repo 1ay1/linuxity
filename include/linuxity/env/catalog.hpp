@@ -109,7 +109,12 @@ inline constexpr std::string_view kChimeraSetup =
 // something: no index to fetch ahead (Fedora's is 80 MB), only what the rest
 // of the making wants.
 inline constexpr std::string_view kOnDemandSetup =
-    "[ -z \"$LX_WITH\" ] || lx_pkg_install $LX_WITH || lx_offline \"install $LX_WITH\"";
+    "[ -z \"$LX_WITH\" ] || lx_pkg_install $LX_WITH || lx_offline \"install $LX_WITH\"\n"
+    // (Fedora and RHEL have a session bus only systemd can start, and RHEL 10
+    // a GTK that ends without this library: small, and no program says so)
+    "command -v dnf >/dev/null 2>&1 || exit 0\n"
+    "command -v dbus-daemon >/dev/null 2>&1 || lx_pkg_install dbus-daemon || true\n"
+    "ls /usr/lib64/libGLESv2.so.2 >/dev/null 2>&1 || lx_pkg_install libglvnd-gles || true";
 // Void: an index to fetch, and xbps itself first when the repository has a
 // newer one (it refuses to install anything else before that).
 inline constexpr std::string_view kVoidSetup =

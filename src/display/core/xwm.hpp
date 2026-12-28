@@ -91,6 +91,8 @@ struct XWindow {
     bool mapped{false};
     Rect at;
     std::optional<std::uint64_t> serial;                    // its surface's
+    std::uint32_t surface{0};                               // or that by its id (Xwayland before 23.1)
+    int looked{0};                                          // for it, so often
     std::string title, app_id;
     std::uint32_t transient_for{0}, pid{0};
     Size min, max;
@@ -105,6 +107,10 @@ class XSurface final : public Object<proto::XwaylandSurfaceV1>, public AppWindow
 public:
     XSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s, std::weak_ptr<Xwm> wm)
         : Object(c, v, id), AppWindow(comp, std::move(s)), wm_(std::move(wm)) {}
+    // Of an Xwayland that knows no xwayland_shell_v1: the window says which
+    // surface is its (WL_SURFACE_ID), and this is no object of the client's.
+    XSurface(Client& c, Compositor& comp, std::shared_ptr<Surface> s, std::weak_ptr<Xwm> wm, std::uint32_t x)
+        : Object(c, 1, 0), AppWindow(comp, std::move(s)), wm_(std::move(wm)), x_(x) {}
 
     [[nodiscard]] std::optional<std::uint64_t> serial() const noexcept { return serial_; }
     [[nodiscard]] std::uint32_t x_id() const noexcept { return x_; }
@@ -118,7 +124,7 @@ public:
     [[nodiscard]] std::string_view app_name() const override { return app_id_; }
     void pointer_comes() override;
     void role_commit() override;
-    void role_surface_gone() override { close_window(); }
+    void role_surface_gone() override;
     void host_configure(Size size, WindowStates states) override;
     void host_close() override;
     void host_focus(bool focused) override;
@@ -175,6 +181,8 @@ private:
     void appeared(std::uint32_t id, bool overrides, Rect at);
     void gone(std::uint32_t id);
     void settled(XWindow& w);
+    void adopt(XWindow& w);
+    void release(XSurface& s);
     void map(XWindow& w);
     void place(XWindow& w, Rect to);
     void say_geometry(const XWindow& w);
@@ -209,7 +217,9 @@ private:
     std::map<std::uint32_t, XWindow> windows_;
     std::vector<std::uint32_t> recent_;                     // main windows, the last focused at the end
     std::vector<std::weak_ptr<XSurface>> surfaces_;
+    std::vector<std::shared_ptr<XSurface>> adopted_;        // those with no object of the client's to hold them
     std::unique_ptr<EventLoop::Source> idle_;
+    std::unique_ptr<EventLoop::Source> unmade_;             // runs while a window's surface is not there yet
     std::uint32_t none_{0};                                 // clients there are with no program
     int quiet_{0};
 
