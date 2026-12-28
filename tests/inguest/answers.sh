@@ -290,6 +290,48 @@ static void other_root(void) {
     close(hold[1]);
     OK(waitpid(k, &w, 0) == k && w == 0);
 }
+/* a namespace's file: what it is, and mounted, by this /proc or another */
+static void ns_files(void) {
+    struct stat n, s;
+    char l[64] = {0};
+    OK(!unshare(CLONE_NEWNS | CLONE_NEWUTS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
+    OK(!mkdir("/tmp/old", 0755) && !mount("/", "/tmp/old", 0, MS_BIND | MS_REC, 0));
+    close(open("/tmp/a", O_CREAT | O_RDWR, 0644));
+    close(open("/tmp/b", O_CREAT | O_RDWR, 0644));
+    OK(readlink("/proc/self/ns/uts", l, 63) > 0 && !stat("/proc/self/ns/uts", &n) && n.st_ino == strtoul(l + 5, 0, 10));
+    OK(!mount("/proc/self/ns/uts", "/tmp/a", 0, MS_BIND, 0) && !stat("/tmp/a", &s) && s.st_ino == n.st_ino && S_ISREG(s.st_mode));
+    OK(!mount("/tmp/old/proc/self/ns/uts", "/tmp/b", 0, MS_BIND, 0) && !stat("/tmp/b", &s) && s.st_ino == n.st_ino);
+    OK(!sethostname("inner", 5) && !unshare(CLONE_NEWUTS) && !sethostname("other", 5));
+    const int f = open("/tmp/a", O_RDONLY);
+    OK(f >= 0 && !setns(f, CLONE_NEWUTS) && !gethostname(l, 63) && !strcmp(l, "inner"));
+    OK(!umount2("/tmp/a", 0) && !stat("/tmp/a", &s) && s.st_ino != n.st_ino);
+}
+/* a link, opened without following it */
+static void not_followed(void) {
+    OK(!mkdir("/tmp/nf", 0755) && !chdir("/tmp/nf") && !mkdir("dir", 0755) && !symlink("dir", "todir") && !symlink("none", "dangling"));
+    ERR(open("todir", O_NOFOLLOW), ELOOP);
+    ERR(open("todir", O_NOFOLLOW | O_DIRECTORY), ENOTDIR);
+    ERR(open("dangling", O_NOFOLLOW | O_DIRECTORY), ENOTDIR);
+    ERR(open("todir", O_NOFOLLOW | O_DIRECTORY | O_PATH), ENOTDIR);
+    OK(open("todir", O_NOFOLLOW | O_PATH) >= 0 && open("dir", O_NOFOLLOW | O_DIRECTORY) >= 0);
+}
+/* a call site that can't be patched while another thread runs (its five bytes
+   lie across two words): each call is answered all the same */
+static void crooked_site(void) {
+#if defined(__x86_64__)
+    char b[256];
+    pthread_t t;
+    long first = 0;
+    OK(!pthread_create(&t, 0, rest, 0));
+    for (int i = 0; i < 80; i++) {
+        long r = SYS_readlink;
+        __asm__ volatile(".balign 8\n nop\n nop\n nop\n nop\n nop\n movl $255, %%edx\n syscall"
+                         : "+a"(r) : "D"("/proc/self/exe"), "S"(b) : "rdx", "rcx", "r11", "memory");
+        if (!i) first = r;
+        if (r <= 0 || r != first) { errno = -r; OK(!"a call from a crooked site"); return; }
+    }
+#endif
+}
 /* a socket through a link to where it is mounted, as in Flatpak's sandbox */
 static void linked_socket(void) {
     struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/tmp/real"}, l = {.sun_family = AF_UNIX, .sun_path = "/tmp/run/user/s"};
@@ -368,6 +410,9 @@ int main(int argc, char** argv) {
     in_child(own_filter);
     in_child(keeps_handler);
     in_child(other_root);
+    in_child(ns_files);
+    in_child(not_followed);
+    in_child(crooked_site);
     in_child(linked);
     in_child(origin);
     puts(fails ? "answers: failed" : "answers: all good");

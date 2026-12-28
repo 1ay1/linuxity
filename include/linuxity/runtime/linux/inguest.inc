@@ -1603,7 +1603,17 @@ private:
         }
         (void)entry.store(cur_);
         (void)entry.commit_nr(cur_);
-        return true;
+        return calls.empty() || !seccomp_ || step_to_filter(cur_);
+    }
+    // From a call's entry stop on to the stop our filter makes of it, where the
+    // task was found. The kernel asks the filter after the entry stop: a call
+    // answered there (its number made -1, see resume()) was judged as call -1,
+    // and that is ENOSYS. A site that could not be patched after all ended so:
+    // GIMP on Void read an empty directory and found none of its formats.
+    bool step_to_filter(::pid_t w) {
+        siginfo_t si{};
+        if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == (SIGTRAP | (PTRACE_EVENT_SECCOMP << 8))) return true;
+        return step_to_entry(w);
     }
 
     // A stub slot within branch range of `site`, mapping a page if needed.

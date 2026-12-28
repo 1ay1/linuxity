@@ -79,7 +79,7 @@ struct Origin {
 
 // Which calls rewrite() finds and what it makes of them: raise it when
 // either changes, so copies made before are not used.
-inline constexpr std::uint64_t kRewriter = 2;
+inline constexpr std::uint64_t kRewriter = 4;
 
 // Where a process maps its region.
 [[nodiscard]] inline std::uint64_t fixed_base() {
@@ -392,6 +392,15 @@ struct Rewritten {
         if (!bss_to_file(image, ph)) return false;
         eh.shoff = 0;   // the section table may have stood where the zeros are now
         eh.shnum = eh.shstrndx = 0;
+        // What no segment maps (symbols, debug information) goes. The new
+        // segments come after the end of the file, so 3 MB of it in Void's
+        // musl left a hole as large in the loader's span of memory. The kernel
+        // unmaps that, other libraries were mapped there, and musl's dladdr()
+        // takes an address in it for nobody's: LibreOffice did not start.
+        std::uint64_t used = 0;
+        for (const Phdr& p : ph)
+            if (p.filesz) used = std::max(used, p.offset + (p.type == kLoad ? up(p.vaddr + p.filesz, kAlign) - p.vaddr : p.filesz));
+        if (used < image.size()) image.resize(used);
     }
 
     // the new segments: [program headers][start-up code][stubs], then one
@@ -735,7 +744,8 @@ private:
         Rewritten rw;
         // musl's libc is its loader, whichever name it goes by
         const std::string_view name = base_of(path);
-        const bool by_kernel = loader || name.starts_with("ld") || name.find("musl") != std::string_view::npos;
+        // (Void's is plain libc.so; glibc's of that name is a linker script)
+        const bool by_kernel = loader || name.starts_with("ld") || name == "libc.so" || name.find("musl") != std::string_view::npos;
         if (!rewrite(image, boot, loader, wants_, rw, by_kernel)) return true;   // not ours to rewrite: use it as it is
         if (rw.sites == 0) {
             const int fd = ::open((dir + ".none").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);

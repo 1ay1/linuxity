@@ -142,6 +142,12 @@ flathub() {
   lx_say "$(os PRETTY_NAME) has no $2: installing Flathub's"
   flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo &&
     flatpak install --system -y --noninteractive flathub "$1" || return 1
+  # (openEuler's flatpak refuses the runtimes Flathub has now)
+  if ! said=$(flatpak run --command=true "$1" 2>&1); then
+    lx_say "Flathub's $2 can't be run by this distro's flatpak: $(printf '%s\n' "$said" | tail -n 1)"
+    flatpak uninstall --system -y --noninteractive "$1" >/dev/null 2>&1
+    return 1
+  fi
   mkdir -p /usr/local/bin
   printf '#!/bin/sh\nexec flatpak run %s "$@"\n' "$1" > "/usr/local/bin/$2" && chmod 755 "/usr/local/bin/$2"
 }

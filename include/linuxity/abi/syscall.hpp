@@ -3518,7 +3518,9 @@ private:
                 if (::lstat(named.host_path.c_str(), &lst) == 0 &&
                     S_ISLNK(lst.st_mode)) {
                     if (!wire::has_for(arch_, flags, wire::OpenFlag::path))
-                        return eno(Errno::eloop);
+                        // (asked for a directory it is just not one: Flatpak
+                        // on openEuler goes on at that, and gave up at ELOOP)
+                        return eno(wire::has_for(arch_, flags, wire::OpenFlag::directory) ? Errno::enotdir : Errno::eloop);
                     // O_PATH|O_NOFOLLOW: hand the LINK to the host.
                     pending_open_ = abs;
                     pending_flags_ = 0;   // O_PATH never acquires a ctty
@@ -3939,6 +3941,8 @@ private:
             return eno(e);
 
         std::string abs = resolve_raw(r, raw, at, follow);
+        if (follow && abs.find("/ns/") != std::string::npos)
+            if (const auto ns = ns_at(abs)) return write_statbuf(uaddr(r.arg[static_cast<std::size_t>(path_arg) + 1]), ns_hstat(*ns));
         auto pc = k_.files().classify(abs, /*for_write=*/false, follow);
         if (pc.realm == kernel::Realm2::host_backed) abs = record_name(std::move(abs), pc.host_path);
 
@@ -4035,6 +4039,8 @@ private:
         if (const Errno e = dot_prefix_error(r, 1, /*at=*/true); e != Errno::ok)
             return eno(e);
         std::string abs = resolve_arg(r, 1, true, /*follow_leaf=*/!nofollow);
+        if (!nofollow && abs.find("/ns/") != std::string::npos)
+            if (const auto ns = ns_at(abs)) return write_statx(uaddr(r.arg[4]), ns_hstat(*ns));
         // Honor AT_SYMLINK_NOFOLLOW (0x100): coreutils `stat`/`ls -la` statx a
         // symlink with this flag and expect S_IFLNK; following it reported the
         // target's type ("regular file") and made git's symlink probe fail.
@@ -5849,7 +5855,36 @@ private:
     // the namespace ioctls), bound to the namespace it names NOW. An fd is
     // passed to a child or outlives the process; the path alone would mean
     // whatever that pid is in later.
-    [[nodiscard]] std::optional<Outcome> open_ns_file(const std::string& abs, std::uint64_t flags, int path_arg) {
+    [[nodiscard]] std::optional<Outcome> open_ns_file(const std::string& name, std::uint64_t flags, int path_arg) {
+        const auto ns = ns_at(name);
+        if (!ns) return std::nullopt;
+        if ((flags & 3) != 0) return eno(Errno::eperm);
+        const ::pid_t host = mem_.host_tid_of(ns->of);
+        if (host <= 0) return std::nullopt;
+        // (one that is mounted has the name of the place, to who looks for it
+        // in the mount table; the namespace is what the rest go by)
+        pending_open_ = wire::has_for(arch_, flags, wire::OpenFlag::path) && !name.starts_with("/proc/") ? name : ns->text();
+        pending_flags_ = flags;
+        return Redirect{PathArg{path_arg, "/proc/" + std::to_string(host) + "/ns/" + ns->kind}};
+    }
+
+    // The namespace a file stands for: /proc/<pid>/ns/<kind>, by whatever /proc
+    // it is reached, or what such a one was mounted on (`ip netns`, bwrap).
+    static constexpr std::string_view kNsMounts = "/.linuxity-ns/";
+    struct NsAt {
+        std::string kind;
+        std::uint64_t id{0};
+        std::int32_t of{0};         // a process whose host file of that kind will do
+        [[nodiscard]] std::string text() const { return kind + ":[" + std::to_string(id) + "]"; }
+    };
+    [[nodiscard]] std::optional<NsAt> ns_at(const std::string& name) {
+        std::string abs = kernel::FileNamespace::normalize(k_.files().produced_name(name));
+        if (abs.starts_with(kNsMounts)) {
+            const auto cut = abs.find(":[");
+            if (cut == std::string::npos) return std::nullopt;
+            return NsAt{abs.substr(kNsMounts.size(), cut - kNsMounts.size()), std::strtoull(abs.c_str() + cut + 2, nullptr, 10), ids().pid};
+        }
+        if (abs != name) abs = bind_proc_self(std::move(abs));
         if (!abs.starts_with("/proc/")) return std::nullopt;
         const auto at = abs.find("/ns/");
         if (at == std::string::npos) return std::nullopt;
@@ -5863,18 +5898,17 @@ private:
             if (g > 0 && !k_.procs().find(g)) g = k_.procs().thread_group_of(g);
         }
         if (g <= 0 || !k_.procs().find(g)) return std::nullopt;
-        if ((flags & 3) != 0) return eno(Errno::eperm);
         const auto set = k_.procs().ns_of(g);
         const auto& reg = k_.procs().ns();
         std::uint64_t id = reg.resolve(set, leaf->kind);
         if (leaf->for_children)
             if (const auto c = leaf->kind == kernel::NsKind::pid ? set.pid_for_children : set.time_for_children) id = c;
-        const std::string kind{kernel::kNsName[kernel::ns_index(leaf->kind)]};
-        const ::pid_t host = mem_.host_tid_of(g);
-        if (host <= 0) return std::nullopt;
-        pending_open_ = kind + ":[" + std::to_string(id) + "]";
-        pending_flags_ = flags;
-        return Redirect{PathArg{path_arg, "/proc/" + std::to_string(host) + "/ns/" + kind}};
+        return NsAt{std::string{kernel::kNsName[kernel::ns_index(leaf->kind)]}, id, g};
+    }
+    [[nodiscard]] wire::StatFields ns_hstat(const NsAt& ns) {
+        auto h = synth_hstat(false, 0, false);
+        h.ino = ns.id;
+        return h;
     }
 
     // utimes/utimensat with a NULL path. That is not a missing argument -- it
@@ -7802,6 +7836,7 @@ private:
         // threads there are, and Chromium's sandbox counts them by it.
         if (vf.is_dir)
             h.nlink += static_cast<decltype(h.nlink)>(std::ranges::count(vf.entries, kernel::DType::dir, &kernel::VirtualDirent::type));
+        if (vf.ino) h.ino = vf.ino;
         if (vf.refused) h.mode = wire::bits(wire::FileType::regular) | 0400u;
         if (vf.chr) {
             h.mode = wire::bits(wire::FileType::chr) | 0666u;

@@ -140,6 +140,9 @@ struct VirtualFile {
     // stat shows the device, 0666, and what an open gives is the
     // dispatcher's to say. (/dev/full where the host keeps its own from us.)
     std::uint32_t chr{0};
+
+    // Its inode number, where that says what it is (a mounted namespace).
+    std::uint64_t ino{0};
 };
 
 // The filesystem namespace. Backends register two kinds of mounts:

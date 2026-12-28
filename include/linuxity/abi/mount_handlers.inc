@@ -163,6 +163,25 @@ private:
         }
         return ok(std::move(abs));
     }
+    // A namespace's file, to be mounted: it stands for that namespace from
+    // then on, whatever becomes of the process. Empty: it is no such file.
+    [[nodiscard]] kernel::FileNamespace::Tree ns_tree(const Regs& r, std::uint64_t dirfd, std::uint64_t ptr) {
+        const std::string raw = ptr ? read_cstr(uaddr(ptr)) : std::string{};
+        if (raw.empty()) return {};
+        Regs at = r;
+        at.arg[0] = dirfd;
+        const std::string abs = resolve_raw(at, raw, /*at=*/true, true);
+        if (abs.find("/ns/") == std::string::npos) return {};
+        const auto ns = ns_at(abs);
+        if (!ns) return {};
+        return k_.files().new_produced(
+            [id = ns->id](std::string_view) -> Result<kernel::VirtualFile> {
+                kernel::VirtualFile vf;
+                vf.ino = id;
+                return ok(std::move(vf));
+            },
+            std::string{kNsMounts} + ns->text(), "nsfs", "nsfs");
+    }
     [[nodiscard]] bool mount_path_is_dir(const std::string& abs) {
         const auto pc = k_.files().classify(abs);
         if (pc.realm == kernel::Realm2::host_backed) {
@@ -222,6 +241,9 @@ private:
                                                     : kind == kPrivate ? P::priv : P::unbindable, f & kRec));
         }
         if (f & (kBind | kMove)) {
+            if (f & kBind)
+                if (auto ns = ns_tree(r, static_cast<std::uint64_t>(wire::kAtFdCwd), r.arg[0]); !ns.empty())
+                    return mount_path_is_dir(*tgt) ? eno(Errno::enotdir) : eno_or_ok(fs.attach_tree(std::move(ns), *tgt));
             const auto src = mount_path(r, static_cast<std::uint64_t>(wire::kAtFdCwd), r.arg[0], true, false);
             if (!src) return eno(src.error() == Errno::efault ? Errno::einval : src.error());
             if (mount_path_is_dir(*src) != mount_path_is_dir(*tgt)) return eno(Errno::enotdir);
@@ -343,6 +365,11 @@ private:
         if (f & ~(kClone | kCloexec | kNofollow | kNoAuto | kEmpty | kRecursive)) return eno(Errno::einval);
         if ((f & (kRecursive | kClone)) == kRecursive) return eno(Errno::einval);
         if ((f & kClone) && !may_mount()) return eno(Errno::eperm);
+        if ((f & kClone) && !(f & kNofollow))
+            if (auto ns = ns_tree(r, r.arg[0], r.arg[1]); !ns.empty()) {
+                last_tree_ = k_.files().keep_detached(std::move(ns));
+                return give_path_fd(last_tree_, f & kCloexec);
+            }
         auto path = mount_path(r, r.arg[0], r.arg[1], !(f & kNofollow), f & kEmpty);
         if (!path) return eno(path.error());
         if (f & kClone) {
