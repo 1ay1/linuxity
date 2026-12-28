@@ -27,7 +27,7 @@ namespace lx::env {
 inline constexpr std::string_view kGuiScript = R"SH(
 PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 has() { command -v "$1" >/dev/null 2>&1; }
-os() { sed -n "s/^$1=//p" /etc/os-release /usr/lib/os-release 2>/dev/null | head -n 1 | tr -d '"'; }
+os() { sed -n "s/^$1=//p" /etc/os-release /usr/lib/os-release 2>/dev/null | head -n 1 | tr -d "\"'"; }     # (Gentoo's are in single quotes)
 
 if [ "$(id -u)" != 0 ]; then
   if has sudo; then exec sudo "$0" "$@"; elif has doas; then exec doas "$0" "$@"; fi
