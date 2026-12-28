@@ -67,7 +67,8 @@ namespace lx::runtime::inguest {
         case S::prlimit64: case S::wait4:
         case S::mkdir: case S::mkdirat: case S::unlink: case S::unlinkat:
         case S::clone: case S::fork: case S::vfork: case S::clone3: case S::set_robust_list: case S::rseq:
-        case S::fchmod: case S::utimensat: case S::fgetxattr: case S::flistxattr:
+        case S::fchmod: case S::fchown: case S::statfs: case S::gettid:
+        case S::utimensat: case S::fgetxattr: case S::flistxattr:
             return true;
         default:
             return false;

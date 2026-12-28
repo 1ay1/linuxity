@@ -332,6 +332,49 @@ static void crooked_site(void) {
     }
 #endif
 }
+/* what the in-guest handler says by itself, where it must still say what the
+   kernel would */
+static void* number(void* seen) {
+    char p[64];
+    struct stat s;
+    const int t = (int)syscall(SYS_gettid);
+    snprintf(p, sizeof p, "/proc/self/task/%d", t);
+    if (t == getpid() || stat(p, &s)) __atomic_fetch_add((int*)seen, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+static void answered_here(void) {
+    struct stat s;
+    char b[256], c[256];
+    int wrong = 0, p[2];
+    pthread_t t;
+    /* threads by their numbers, more of them than are kept */
+    for (int i = 0; i < 600; i++) if (!pthread_create(&t, 0, number, &wrong)) pthread_join(t, 0);
+    OK(!wrong && syscall(SYS_gettid) == getpid());
+    ERR(syscall(SYS_statfs, "/sys/fs/selinux", b), ENOENT);
+    ERR(syscall(SYS_statfs, "/etc/passwd/no", b), ENOTDIR);
+    OK(!syscall(SYS_statfs, "/", b));
+    /* an owner given, and given again */
+    int f = open("/fps/own", O_CREAT | O_EXCL | O_RDWR, 0644);
+    OK(f >= 0 && !fchown(f, 0, 0) && !fchown(f, 5, 6) && !fchown(f, -1, -1) && !fstat(f, &s) && s.st_uid == 5 && s.st_gid == 6);
+    OK(!fchmod(f, 04755) && !fchown(f, 5, 6) && !fstat(f, &s) && (s.st_mode & 07777) == 0755);
+    ERR(fchown(open("/fps/own", O_PATH), 5, 6), EBADF);
+    /* a file whose name has gone to a link, then to nobody */
+    OK(write(f, "abc", 3) == 3 && !unlink("/fps/own") && !symlink("/etc/passwd", "/fps/own"));
+    OK(!fstat(f, &s) && S_ISREG(s.st_mode) && s.st_size == 3 && !unlink("/fps/own"));
+    OK(!mkfifo("/fps/own", 0600) && !fstat(f, &s) && S_ISREG(s.st_mode) && s.st_size == 3 && !unlink("/fps/own"));
+    /* in a mount's own root, and the root itself */
+    OK(!chdir("/fps") && getcwd(b, sizeof b) && !strcmp(b, "/fps") && !stat("/fps", &s) && S_ISDIR(s.st_mode));
+    f = open("/proc/filesystems", O_RDONLY);
+    OK(f >= 0 && read(f, b, 64) == 64 && !lseek(f, 0, SEEK_SET) && read(f, c, 64) == 64 && !memcmp(b, c, 64));
+    OK(!fstat(f, &s) && S_ISREG(s.st_mode) && !s.st_uid && open("/proc/filesystems", O_WRONLY) < 0);
+    OK(!pipe(p) && !fstat(p[0], &s) && S_ISFIFO(s.st_mode) && !s.st_uid && !s.st_gid);
+    /* a file that is mounted somewhere is not to be removed */
+    close(open("/fps/kept", O_CREAT | O_RDWR, 0644));
+    close(open("/tmp/on", O_CREAT | O_RDWR, 0644));
+    OK(!mount("/fps/kept", "/tmp/on", 0, MS_BIND, 0));
+    ERR(unlink("/tmp/on"), EBUSY);
+    OK(!umount2("/tmp/on", 0) && !unlink("/tmp/on") && !unlink("/fps/kept"));
+}
 /* a socket through a link to where it is mounted, as in Flatpak's sandbox */
 static void linked_socket(void) {
     struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/tmp/real"}, l = {.sun_family = AF_UNIX, .sun_path = "/tmp/run/user/s"};
@@ -413,6 +456,7 @@ int main(int argc, char** argv) {
     in_child(ns_files);
     in_child(not_followed);
     in_child(crooked_site);
+    in_child(answered_here);
     in_child(linked);
     in_child(origin);
     puts(fails ? "answers: failed" : "answers: all good");

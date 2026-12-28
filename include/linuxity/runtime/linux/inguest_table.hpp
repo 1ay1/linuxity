@@ -42,17 +42,16 @@ static_assert(((LX_IG_TABLE_OFF + offsetof(lx_ig_table, dirs)) & 0xffff) == 0 &&
 static_assert(LX_IG_PROC_OFF + LX_IG_PROC_SIZE + 0x4000 <= LX_IG_FDMAP_OFF, "proc area overlaps the fd map");
 static_assert(sizeof(lx_ig_stats) <= LX_IG_STATS_SIZE, "the counters");
 static_assert(((LX_IG_PROC_OFF | LX_IG_FDMAP_OFF | LX_IG_STACKS_OFF | LX_IG_TABLE_OFF | LX_IG_STATS_OFF |
-                LX_IG_BLOB_FILE_OFF | LX_IG_CODE_MAX | LX_IG_GUARD_SIZE) & 0xffff) == 0, "parts start on 64 KB");
+                LX_IG_BLOB_FILE_OFF | LX_IG_CODE_MAX) & 0xffff) == 0, "parts start on 64 KB");
 static_assert(sizeof(lx_ig_fd) == 256, "fd map entry");
-static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + LX_IG_GUARD_SIZE <= LX_IG_STACKS_OFF, "fd map overlaps the stacks");
+static_assert(LX_IG_FDMAP_OFF + LX_IG_FDS * sizeof(lx_ig_fd) + 0x10000 <= LX_IG_STACKS_OFF, "fd map overlaps the stacks");
 static_assert(LX_IG_STACKS_OFF + LX_IG_STACKS * LX_IG_STACK_SIZE <= LX_IG_UNION_OFF, "stacks overlap the union slots");
-static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_VDIR_OFF, "union slots overlap the dir cache");
-static_assert(LX_IG_VDIR_OFF + LX_IG_VDIRS * sizeof(lx_ig_dir) <= LX_IG_TABLE_OFF, "dir cache overlaps the table");
+static_assert(LX_IG_UNION_OFF + LX_IG_UNIONS * sizeof(lx_ig_union) <= LX_IG_TABLE_OFF, "union slots overlap the table");
 // the numbers src/inguest/entry_x86_64.S's start-up code is written with
-static_assert(LX_IG_REGION_SIZE == 0x380000 && LX_IG_TABLE_OFF == 0xb0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
-              LX_IG_STATS_OFF == 0x370000 && LX_IG_STATS_SIZE == 0x10000 && LX_IG_BLOB_FILE_OFF == 0x2d0000 &&
-              LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 && LX_IG_PROC_OFF + LX_IG_PROC_SIZE == 0x18000 &&
-              LX_IG_FDMAP_OFF == 0x20000 && LX_IG_STACKS_OFF == 0x70000 && LX_IG_GUARD_SIZE == 0x10000, "start-up code: region layout");
+static_assert(LX_IG_REGION_SIZE == 0x380000 && LX_IG_TABLE_OFF == 0xa0000 && LX_IG_TABLE_SIZE == 0x2c0000 &&
+              LX_IG_STATS_OFF == 0x360000 && LX_IG_STATS_SIZE == 0x20000 && LX_IG_BLOB_FILE_OFF == 0x2e0000 &&
+              LX_IG_CODE_MAX == 0x10000 && LX_IG_PROC_OFF == 0x10000 &&
+              LX_IG_FDMAP_OFF == 0x20000, "start-up code: region layout");
 static_assert(offsetof(lx_ig_proc, ready) == 0x28 && offsetof(lx_ig_proc, boot_key) == 0x30 &&
               offsetof(lx_ig_proc, boot_table) == 0x40, "start-up code: process page");
 
@@ -216,6 +215,16 @@ public:
         put_pid(stats_->pids, host, guest);
         put_pid(stats_->gpids, guest, host);
     }
+    // A thread's number in the guest, for its gettid. The last few hundred
+    // made: an older one's call is the supervisor's to answer.
+    void add_thread(int host, int guest) {
+        if (!stats_ || host <= 0 || guest <= 0) return;
+        put_pid(stats_->pids, host, guest);
+        threads_.push_back({host, guest});
+        if (threads_.size() <= kThreadsKept) return;
+        drop_pid(stats_->pids, threads_.front().first, threads_.front().second);
+        threads_.pop_front();
+    }
     void pid_gone(int host, int guest) {
         if (!stats_) return;
         pids_gone_.push_back({host, guest});
@@ -280,6 +289,7 @@ public:
     void set_enabled(bool on) { store(&t_->enabled, on && !dead_ ? 1u : 0u); }
     [[nodiscard]] bool enabled() const { return t_ && t_->enabled != 0; }
     void set_host_owners(bool on) { store(&t_->host_owners, on ? 1u : 0u); }
+    void set_host_nodes(std::uint32_t bits) { if (t_) store(&t_->host_nodes, bits); }
     // An op the blob must leave to the trap from now on (or may take again).
     void set_off_op(std::uint32_t bit, bool off) {
         if (!t_) return;
@@ -338,8 +348,16 @@ public:
             return;
         }
     }
+    // This host path is mounted somewhere.
+    void add_mounted(std::string_view path) { add_exc(lx_ig_hash(path.data(), len(path)) ^ LX_IG_MNT_SALT); }
     // Exactly this guest path, or this host path.
-    void add_leaf(std::string_view path) { add_exc(lx_ig_hash(path.data(), len(path)) ^ LX_IG_LEAF_SALT); }
+    void add_leaf(std::string_view path) {
+        if (!t_) return;
+        // the length first, as the bloom before the entry (add_exc)
+        const std::uint32_t n = len(path) & 511u;
+        __atomic_fetch_or(&t_->leaf_lens[n / 64], std::uint64_t{1} << (n % 64), __ATOMIC_RELEASE);
+        add_exc(lx_ig_hash(path.data(), len(path)) ^ LX_IG_LEAF_SALT);
+    }
 
     // The owner (and mode, or LX_IG_OWN_HOST_MODE) on record for a guest
     // path. False when there is no room: the path must be a leaf then.
@@ -382,6 +400,7 @@ public:
         if (!exc_clean_) {
             std::memset(t_->exc, 0, sizeof t_->exc);
             std::memset(t_->exc_bloom, 0, sizeof t_->exc_bloom);
+            std::memset(t_->leaf_lens, 0, sizeof t_->leaf_lens);
             std::memset(t_->own, 0, sizeof t_->own);
         }
         exc_clean_ = true;
@@ -453,6 +472,8 @@ public:
 private:
     static constexpr std::size_t kPidsKept = 512;
     std::deque<std::pair<int, int>> pids_gone_;
+    static constexpr std::size_t kThreadsKept = 512;
+    std::deque<std::pair<int, int>> threads_;
     std::uint32_t waited_seen_{0};
     std::uint64_t name_seen_{0};         // of names[]: taken, one before it still busy
     std::uint32_t name_stuck_{~0u};

@@ -3709,6 +3709,7 @@ public:
         if (ctg > 0 && ctg != tg) return;
         tgid_cache_[child] = tg;
         ig_bar_wait(tg);
+        if (ig_table_) ig_table_->add_thread(child, gpid_of(child));
         proc_events_.push_back({ProcEvent::thread, gpid_of(child), gpid_of(tg), {}, {}});
     }
 

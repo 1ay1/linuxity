@@ -495,9 +495,13 @@ public:
                     who[1] = static_cast<std::uint32_t>(gpid_of(child_tg));
                 else
                     who = {};
-                // nor which fd numbers the supervisor holds anything for:
-                // its table is made (from its parent's) at its first call
-                const std::uint32_t held_ok = 0;
+                // Which fd numbers the supervisor holds something for is a copy
+                // of what its parent's page said when it forked, and right for
+                // the child: what the parent had done to its fds and not been
+                // looked at yet is in the fd map, which the blob goes by first,
+                // or shows as held still. (Its table is made, from its parent's,
+                // at its first call, and the page then written from that.)
+                const std::uint32_t held_ok = it->second.held_ok ? 1 : 0;
                 // the child's ring is a copy of the parent's: anything the
                 // parent logged but we hadn't applied was applied to the
                 // parent's table, which the child's table copies at its
@@ -1292,6 +1296,26 @@ private:
         }
     }
 
+    // Which of host_node()'s files (src/inguest/handler.c, in its order) are
+    // the host's own under their usual names.
+    template <class F>
+    [[nodiscard]] static std::uint32_t ig_host_nodes(F& fs) {
+        static constexpr std::array<std::pair<const char*, unsigned>, LX_IG_HOST_NODES> kNodes{
+            {{"/dev/null", 3}, {"/dev/zero", 5}, {"/dev/random", 8}, {"/dev/urandom", 9}, {"/proc/filesystems", 0}}};
+        std::uint32_t bits = 0;
+        for (std::size_t i = 0; i < kNodes.size(); ++i) {
+            const auto pc = fs.classify(kNodes[i].first);
+            struct ::stat st{};
+            if (pc.realm == kernel::Realm2::host_backed && pc.host_path == kNodes[i].first &&
+                ::lstat(pc.host_path.c_str(), &st) == 0 &&
+                (kNodes[i].second ? S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, kNodes[i].second) : S_ISREG(st.st_mode)))
+                bits |= 1u << i;
+        }
+        if (const auto pc = fs.classify("/sys/fs/selinux"); pc.realm == kernel::Realm2::absent && pc.error == Errno::enoent)
+            bits |= LX_IG_NO_SELINUX;
+        return bits;
+    }
+
     // Everything from scratch: mounts, exceptions, dirs.
     template <class K, class S>
     void ig_rebuild(K& k, S& sys) {
@@ -1308,13 +1332,14 @@ private:
         if (!describable) ms.clear();
         ig_own_.set_mounts(ms);
         ig_own_.set_host_owners(fs.host_owners());
+        ig_own_.set_host_nodes(ig_host_nodes(fs));
         ig_own_.clear_exc_begin();
         ig_flagged_.clear();
         fs.meta().for_each_path([&](const std::string& p) { ig_note_record(fs, p); });
         fs.for_each_whiteout([&](const std::string& p) { ig_own_.add_whiteout(p); });
         fs.links().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
         // (a file that is mounted somewhere is not the blob's to remove: keep_mounted)
-        for (const auto& m : ms) if (!m.base.empty()) ig_own_.add_leaf(m.base);
+        for (const auto& m : ms) if (!m.base.empty()) ig_own_.add_mounted(m.base);
         sys.for_each_sock_placeholder([&](const std::string& p) { ig_own_.add_leaf(p); });
         ig_own_.clear_exc_end();
         ig_meta_log_.clear();
@@ -1525,13 +1550,7 @@ private:
             good = ::process_vm_writev(cur_, &l, 1, &r, 1, 0) == static_cast<ssize_t>(blob.size()) ||
                    ig_poke(cur_, base, blob.data(), blob.size());
         }
-        if (good) {
-            // code r-x; guard pages after the proc page and below the stacks
-            good = ig_run1(Sn::mprotect, {base, LX_IG_CODE_MAX, PROT_READ | PROT_EXEC, 0, 0, 0}) == 0 &&
-                   ig_run1(Sn::mprotect, {base + LX_IG_PROC_OFF + LX_IG_PROC_SIZE,
-                                          LX_IG_FDMAP_OFF - LX_IG_PROC_OFF - LX_IG_PROC_SIZE, PROT_NONE, 0, 0, 0}) == 0 &&
-                   ig_run1(Sn::mprotect, {base + LX_IG_STACKS_OFF - LX_IG_GUARD_SIZE, LX_IG_GUARD_SIZE, PROT_NONE, 0, 0, 0}) == 0;
-        }
+        if (good) good = ig_run1(Sn::mprotect, {base, LX_IG_CODE_MAX, PROT_READ | PROT_EXEC, 0, 0, 0}) == 0;
         if (!good) {
             (void)ig_run1(Sn::munmap, {base, sz, 0, 0, 0, 0});
             reg.failed = true;

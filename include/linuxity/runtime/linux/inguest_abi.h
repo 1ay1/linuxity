@@ -22,30 +22,28 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 10u
+#define LX_IG_VERSION 11u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
    those are 16 KB on newer Android phones, up to 64 KB on arm64 servers */
 #define LX_IG_CODE_MAX    0x10000ULL   /* r-x */
-#define LX_IG_PROC_OFF    0x10000ULL   /* rw (with the event ring); then a guard */
+#define LX_IG_PROC_OFF    0x10000ULL   /* rw (with the event ring) */
 #define LX_IG_PROC_SIZE   0x8000ULL
 #define LX_IG_FDMAP_OFF   0x20000ULL   /* rw: fd -> what it is, by fd number */
 #define LX_IG_FDS         1024u
 #define LX_IG_FD_PATH     224u
-#define LX_IG_STACKS_OFF  0x70000ULL   /* rw; GUARD_SIZE before it is no access */
-#define LX_IG_GUARD_SIZE  0x10000ULL
+#define LX_IG_STACKS_OFF  0x70000ULL   /* rw; the 64 KB before it is nobody's */
 #define LX_IG_STACKS      4u
 #define LX_IG_STACK_SIZE  0x8000ULL
 #define LX_IG_UNION_OFF   0x90000ULL   /* rw: merged-directory listings in progress */
 #define LX_IG_UNIONS      16u
 #define LX_IG_BLOOM_BYTES 2048u
-#define LX_IG_VDIR_OFF    0xa0000ULL   /* rw: dirs this process verified itself */
-#define LX_IG_VDIRS       1024u
-#define LX_IG_TABLE_OFF   0xb0000ULL   /* r--, MAP_SHARED */
+#define LX_IG_TABLE_OFF   0xa0000ULL   /* r--, MAP_SHARED; what is before it is the process's own */
 #define LX_IG_TABLE_SIZE  0x2c0000ULL
 #define LX_IG_STATS_OFF   (LX_IG_TABLE_OFF + LX_IG_TABLE_SIZE)   /* rw-, MAP_SHARED */
-#define LX_IG_STATS_SIZE  0x10000ULL
+#define LX_IG_STATS_SIZE  0x20000ULL
+#define LX_IG_VDIRS       4096u   /* (in the shared page) */
 #define LX_IG_REGION_SIZE (LX_IG_STATS_OFF + LX_IG_STATS_SIZE)
 /* The table file: the table, the stats page, then the blob's code, so a
    process can map all three itself. */
@@ -82,7 +80,7 @@
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */
-#define LX_IG_STUB_ABI    6u
+#define LX_IG_STUB_ABI    7u
 
 /* Stubs live in a region near the patched library (branch range). */
 #define LX_IG_NEAR_SIZE  0x10000ULL
@@ -111,14 +109,18 @@
 #define LX_IG_PIDS       2048u
 #define LX_IG_WAITED     64u
 #define LX_IG_NAMES      64u     /* files made and removed, not yet on record */
+#define LX_IG_HOST_NODES 5u
+#define LX_IG_NO_SELINUX 0x100u  /* there is no /sys/fs/selinux */
 
 /* The handler's "run the real syscall" answer. */
 #define LX_IG_FALLBACK   (-0x7fffffffffffffffLL - 1)
 
 /* exc entries: a removed path blocks itself and everything under it (plain
    hash); the rest only the exact path (hash xor this). A directory holding
-   a removed name is listed by the supervisor (hash xor WO_DIR). */
+   a removed name is listed by the supervisor (hash xor WO_DIR). A host path
+   that is mounted somewhere is not to be removed (hash xor MNT). */
 #define LX_IG_LEAF_SALT  0x9e3779b97f4a7c15ULL
+#define LX_IG_MNT_SALT   0xa24baed4963ee407ULL
 #define LX_IG_WO_DIR_SALT 0xc2b2ae3d27d4eb4fULL
 
 enum { LX_IG_MNT_VIRTUAL = 0, LX_IG_MNT_OVERLAY = 1, LX_IG_MNT_BIND = 2 };
@@ -196,13 +198,18 @@ struct lx_ig_table {
                             (abi/wire/fcntl.hpp names them; 0: none) */
     uint32_t pid_top;    /* the highest guest pid given out so far (0: not kept): a
                             higher one is nobody's */
-    uint32_t pad0;
+    uint32_t host_nodes; /* bit per file of host_node()'s (handler.c), in its order:
+                            the name leads to the host's own file, and an open of
+                            it is just that; and LX_IG_NO_SELINUX */
     /* every exc hash sets bit (h & mask) and (h >> 32 & mask): a path no
        exception can match is ruled out without touching exc[] */
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
+    /* bit (length & 511) of every path that has a LEAF_SALT entry: a path as
+       long as none of them needn't be hashed to know that it has none */
+    uint64_t leaf_lens[8];
     struct lx_ig_mount mounts[LX_IG_MAX_MOUNTS];
     struct lx_ig_cwd cwds[LX_IG_CWD_SLOTS];
-    char pad1[15912];   /* dirs, exc and own start on 64 KB */
+    char pad1[15848];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
     struct lx_ig_own own[LX_IG_OWN_SLOTS];
@@ -316,7 +323,9 @@ struct lx_ig_fd {
     uint8_t  flags;
     uint16_t len;
     uint32_t gen;       /* table.dir_gen when the path was last known right */
-    uint32_t ref;       /* UNION: which listing slot, + 1 */
+    uint32_t ref;       /* UNION: which listing slot, + 1. Else the table.seq at which
+                           nothing on record made the file at path special, and no
+                           link led to it (0: not known); good while that is the seq */
     uint64_t dev, ino;
     char path[LX_IG_FD_PATH];
 };
@@ -371,6 +380,14 @@ struct lx_ig_name {
     uint32_t uid, gid;
     char     path[LX_IG_FD_PATH];
 };
+/* A directory some process found good (dir_verify() and caller_may_walk() in
+   handler.c), for the next one that comes by. `what` is the generation (as in
+   lx_ig_dir), the path's length << 32 and no_upper << 48; `check` the path's
+   hash xor a mix of `what`. Two that write one slot at once leave a pair that
+   doesn't match, which is as good as none. */
+struct lx_ig_vdir {
+    uint64_t check, what;
+};
 struct lx_ig_stats {
     uint64_t hits;      /* calls answered in the guest */
     uint32_t evsum;     /* bumped with any ev[] */
@@ -385,6 +402,7 @@ struct lx_ig_stats {
     int32_t  waited[LX_IG_WAITED];
     uint32_t names_wr, names_rd;         /* names[]: taken (blob), on record (supervisor) */
     struct lx_ig_name names[LX_IG_NAMES];
+    struct lx_ig_vdir vdirs[LX_IG_VDIRS];
 };
 
 /* At offset 0 of the blob; offsets are from the blob start. */

@@ -39,6 +39,9 @@
 #define S_IFLNK_ 0120000u
 #define S_IFDIR_ 0040000u
 #define S_IFREG_ 0100000u
+#define S_IFCHR_ 0020000u
+#define S_IFIFO_ 0010000u
+#define S_IFSOCK_ 0140000u
 
 #define F_DUPFD_ 0
 #define F_DUPFD_CLOEXEC_ 1030
@@ -72,7 +75,7 @@ enum {
     NR_gettid = 186, NR_getuid = 102, NR_geteuid = 107, NR_getgid = 104, NR_getegid = 108,
     NR_set_tid_address = 218, NR_getcwd = 79, NR_ioctl = 16, NR_pread64 = 17,
     NR_prlimit64 = 302, NR_wait4 = 61, NR_set_robust_list = 273, NR_rseq = 334, NR_clone = 56, NR_fork = 57, NR_mkdir = 83, NR_mkdirat = 258, NR_unlink = 87, NR_unlinkat = 263,
-    NR_fchmod = 91, NR_utimensat = 280, NR_fgetxattr = 193, NR_flistxattr = 196,
+    NR_fchmod = 91, NR_fchown = 93, NR_statfs = 137, NR_utimensat = 280, NR_fgetxattr = 193, NR_flistxattr = 196,
     NR_vfork = 58, NR_clone3 = 435, NR_nanosleep = 35,
 };
 struct kstat {
@@ -102,7 +105,7 @@ enum {
     NR_gettid = 178, NR_getuid = 174, NR_geteuid = 175, NR_getgid = 176, NR_getegid = 177,
     NR_set_tid_address = 96, NR_getcwd = 17, NR_ioctl = 29, NR_pread64 = 67,
     NR_prlimit64 = 261, NR_wait4 = 260, NR_set_robust_list = 99, NR_rseq = 293, NR_clone = 220, NR_fork = -10, NR_mkdir = -7, NR_mkdirat = 34, NR_unlink = -9, NR_unlinkat = 35,
-    NR_fchmod = 52, NR_utimensat = 88, NR_fgetxattr = 10, NR_flistxattr = 13,
+    NR_fchmod = 52, NR_fchown = 55, NR_statfs = 43, NR_utimensat = 88, NR_fgetxattr = 10, NR_flistxattr = 13,
     NR_vfork = -11, NR_clone3 = 435, NR_nanosleep = 101,
 };
 struct kstat {
@@ -223,7 +226,6 @@ struct env {
     struct lx_ig_proc* p;
     struct lx_ig_fd* fds;
     struct lx_ig_union* u;
-    struct lx_ig_dir* vd;
     struct lx_ig_stats* s;
     const uint64_t* key;
     uint32_t seq;   /* table seq at the start of the call */
@@ -244,6 +246,11 @@ static int exc_has(const struct env* e, uint64_t h) {
         if (v == 0) return 0;
     }
     return 1;   /* a long run: can't tell, so assume it is there */
+}
+/* The same for one path alone, p[0..n), guest's or host's. */
+static int leaf_exc(const struct env* e, const char* p, uint32_t n) {
+    if (!(load_acq64(&e->t->leaf_lens[(n & 511u) / 64]) >> (n % 64) & 1)) return 0;
+    return exc_has(e, lx_ig_hash(p, n) ^ LX_IG_LEAF_SALT);
 }
 
 /* Make `st` (a host inode's) what the guest sees at path g[0..n): its owner
@@ -361,6 +368,33 @@ static int join(char* out, const char* base, uint32_t bl, const char* rel, uint3
 static uint32_t dev_major(uint64_t d) { return (uint32_t)(((d >> 8) & 0xfffu) | ((d >> 32) & 0xfffff000u)); }
 static uint32_t dev_minor(uint64_t d) { return (uint32_t)((d & 0xffu) | ((d >> 12) & 0xffffff00u)); }
 
+/* The files outside the guest's tree that it is given as they are: the memory
+   devices, and the list of filesystems, which every program linked with
+   libselinux (sed, ls, cp, tar) reads as it starts. Which one g[0..n) names,
+   + 1, if the supervisor said that it is the host's own (table.host_nodes). */
+static const uint8_t node_minor[LX_IG_HOST_NODES] = {3, 5, 8, 9, 0};
+static uint32_t host_node(const struct env* e, const char* g, uint32_t n) {
+    static const char names[LX_IG_HOST_NODES][20] = {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/proc/filesystems"};
+    if (n < 9 || n > 17 || (g[1] != 'd' && g[1] != 'p') || (g[4] != '/' && g[5] != '/')) return 0;
+    const uint32_t there = load_acq(&e->t->host_nodes);
+    for (uint32_t i = 0; i < LX_IG_HOST_NODES; ++i) {
+        if (!(there >> i & 1)) continue;
+        uint32_t k = 0;
+        while (k < n && names[i][k] == g[k]) ++k;
+        if (k == n && names[i][n] == 0) return i + 1;
+    }
+    return 0;
+}
+static int is_node(uint32_t node, const struct kstat* st) {
+    const uint32_t m = node_minor[node - 1];
+    return m ? (st->mode & S_IFMT_) == S_IFCHR_ && st->rdev == (0x100u | m) : (st->mode & S_IFMT_) == S_IFREG_;
+}
+
+static int starts_with(const char* p, uint32_t n, const char* d, uint32_t dn) {
+    uint32_t i = 0;
+    while (i < dn && i < n && p[i] == d[i]) ++i;
+    return i == dn;
+}
 static int starts_dir(const char* p, int n, const char* d, int dn) {
     if (n < dn) return 0;
     for (int i = 0; i < dn; ++i) if (p[i] != d[i]) return 0;
@@ -503,6 +537,7 @@ struct res {
     int fd_upper;       /* the dirfd is the upper copy of its directory */
     int no_upper;       /* the leaf's parent is not in the upper layer */
     int fd_copy;        /* by fd, and the fd is a rewritten copy of the file at g */
+    int judged;         /* by fd, and its open found nothing special about g (lx_ig_fd.ref) */
     int leaf_link;      /* the name itself was a symlink, followed */
     int dir_gone;       /* a directory on the way isn't there */
     int unpriv;         /* the caller is no root: the way there must be open to it */
@@ -515,6 +550,7 @@ struct res {
 };
 
 static int fd_current(const struct env* e, long fd, struct lx_ig_fd* ent, const struct kstat* fst);
+static int fd_node(const struct env* e, long fd, struct lx_ig_fd* ent, struct kstat* st);
 
 /* The guest path the call names, made absolute, in r->g. `by_fd` lets an
    empty path mean the fd itself (then r->fst is that fd's stat and the
@@ -525,6 +561,7 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
     r->dir_check = 0;
     r->fd_upper = 0;
     r->fd_copy = 0;
+    r->judged = 0;
     r->unpriv = 0;
     if (path_ptr) {
         n = lx_ig_strcpy(g, (const char*)path_ptr, LX_IG_PATH_MAX - 1);
@@ -548,6 +585,8 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
         g[ent.len] = 0;
         r->gn = ent.len;
         r->fd_copy = (ent.flags & LX_IG_FD_COPY) != 0;
+        /* (a file with no name left may have another under it by now) */
+        r->judged = !(ent.flags & (LX_IG_FD_COPY | LX_IG_FD_UNION)) && ent.ref == e->seq && r->fst.nlink != 0;
         return 2;
     }
     if (g[0] != '/' && dirfd >= 0) {
@@ -593,27 +632,23 @@ static int guest_path(const struct env* e, long dirfd, uint64_t path_ptr, int by
     return 0;
 }
 
-/* This process's own cache of dirs dir_verify found clean (a direct-mapped
-   table in its private memory). Valid while dir_gen hasn't moved: a write
-   anywhere bumps it, as for the shared cache. */
+/* The directories dir_verify found clean, by any process (a direct-mapped
+   table in the shared page). Valid while dir_gen hasn't moved: a write
+   anywhere bumps it, as for the supervisor's own. */
+static uint64_t vdir_mix(uint64_t what) { return (what ^ what >> 29) * 0x9e3779b97f4a7c15ULL; }
 static int vdir_get(const struct env* e, uint64_t h, uint32_t len) {
-    struct lx_ig_dir* d = &e->vd[(uint32_t)h & (LX_IG_VDIRS - 1)];
-    const uint32_t g1 = load_acq(&d->gen);
-    if (g1 == 0 || g1 != load_acq(&e->t->dir_gen)) return 0;
-    const uint64_t dh = load_acq64(&d->hash);
-    const uint32_t dl = d->len, nu = d->no_upper;
-    if (!seq_same(&d->gen, g1) || dh != h || dl != len) return 0;
-    return nu ? 2 : 1;
+    const struct lx_ig_vdir* d = &e->s->vdirs[(uint32_t)h & (LX_IG_VDIRS - 1)];
+    const uint64_t what = load_acq64(&d->what);
+    if ((uint32_t)what == 0 || (uint32_t)what != load_acq(&e->t->dir_gen) || (what >> 32 & 0xffffu) != len) return 0;
+    if ((load_acq64(&d->check) ^ vdir_mix(what)) != h) return 0;
+    return what >> 48 ? 2 : 1;
 }
 static void vdir_put(const struct env* e, uint64_t h, uint32_t len, uint32_t gen, int no_upper) {
-    struct lx_ig_dir* d = &e->vd[(uint32_t)h & (LX_IG_VDIRS - 1)];
-    uint32_t g = load_acq(&d->gen);
-    if (g == 0xffffffffu) return;   /* another thread is writing it */
-    if (!__atomic_compare_exchange_n(&d->gen, &g, 0xffffffffu, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-    __atomic_store_n(&d->hash, h, __ATOMIC_RELAXED);
-    d->len = (uint16_t)len;
-    d->no_upper = (uint16_t)(no_upper ? 1 : 0);
-    __atomic_store_n(&d->gen, gen, __ATOMIC_RELEASE);
+    struct lx_ig_vdir* d = &e->s->vdirs[(uint32_t)h & (LX_IG_VDIRS - 1)];
+    if (len > 0xffffu) return;
+    const uint64_t what = gen | (uint64_t)len << 32 | (uint64_t)(no_upper ? 1 : 0) << 48;
+    __atomic_store_n(&d->check, h ^ vdir_mix(what), __ATOMIC_RELAXED);
+    __atomic_store_n(&d->what, what, __ATOMIC_RELEASE);
 }
 
 /* A symlink the walk met: guest path g[0..end), at host path hp. */
@@ -837,11 +872,17 @@ static int pick(const struct env* e, struct res* r) {
         if (rc != 0) return -1;
     }
     /* an emulated hardlink's placeholder */
-    if (exc_has(e, lx_ig_hash(r->hp, (uint32_t)r->hn) ^ LX_IG_LEAF_SALT)) return -1;
+    if (leaf_exc(e, r->hp, (uint32_t)r->hn)) return -1;
     return 0;
 }
 
 static int table_unchanged(const struct env* e) { return seq_same(&e->t->seq, e->seq); }
+
+/* What do_stat() asks of an fd's path (lx_ig_fd.ref), when it was just opened
+   as r->g with no link on the way: the paths are in r. */
+static uint32_t judge(const struct env* e, const struct res* r) {
+    return (r->upn >= 0 && leaf_exc(e, r->up, (uint32_t)r->upn)) || leaf_exc(e, r->lo, (uint32_t)r->lon) ? 0 : e->seq;
+}
 
 /* r->g[0..end) is a symlink, at host path hp: put what it points to in its
    place, as the kernel's walk does. The directories before it are real
@@ -854,8 +895,8 @@ static int expand(const struct env* e, struct res* r, uint32_t end, const char* 
     const uint32_t gn = (uint32_t)r->gn;
     if (end == 0 || end > gn) return -1;
     /* a link the supervisor keeps a record for is its to follow */
-    if (exc_has(e, lx_ig_hash(g, end) ^ LX_IG_LEAF_SALT)) return -1;
-    if (exc_has(e, lx_ig_hash(hp, (uint32_t)hn) ^ LX_IG_LEAF_SALT)) return -1;
+    if (leaf_exc(e, g, end)) return -1;
+    if (leaf_exc(e, hp, (uint32_t)hn)) return -1;
     char t[256];
     const long tn = sys(e, NR_readlinkat, AT_FDCWD_, (long)hp, (long)t, (long)sizeof t);
     if (tn <= 0 || tn >= (long)sizeof t) return -1;
@@ -919,7 +960,7 @@ static int expand(const struct env* e, struct res* r, uint32_t end, const char* 
     return 0;
 }
 
-/* In the private dir cache: "anyone may search every directory down to
+/* In the dir cache: "anyone may search every directory down to
    and including this one"; mixed with an fsuid, "that user may". */
 #define LX_IG_OPEN_SALT 0x51a3f7c2d9b8e645ULL
 
@@ -1002,7 +1043,7 @@ static int caller_may_walk(const struct env* e, const char* g, uint32_t n) {
             if (rc == -ENOENT_) return 1;   /* nothing here or below to search */
             if (rc != 0) return 0;
         }
-        if (exc_has(e, lx_ig_hash(hp, (uint32_t)hl) ^ LX_IG_LEAF_SALT)) return 0;
+        if (leaf_exc(e, hp, (uint32_t)hl)) return 0;
         guest_meta(e, g, plen, &st);
         if ((st.mode & S_IFMT_) != S_IFDIR_) return 0;
         if (!everyone_may(&st, 1)) {
@@ -1110,6 +1151,28 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         if (ARG(f, 3) & 0x4000u) return FALLBACK;   /* MNT_ID_UNIQUE: another id */
     }
     struct res r;
+    char c1[2];
+    if (nr == NR_fstat || (nr == NR_newfstatat && by_fd && path_ptr && lx_ig_strcpy(c1, (const char*)path_ptr, 1) == 0)) {
+        /* a program's output is /dev/null or a pipe as often as not, and it asks */
+        struct lx_ig_fd ent;
+        struct kstat st;
+        uint32_t last;
+        uint64_t last_h;
+        if (fd_node(e, dirfd, &ent, &st) == 0) {
+            if (exc_walk(e, ent.path, ent.len, &last, &last_h) != 0) return FALLBACK;
+            guest_meta(e, ent.path, ent.len, &st);
+            return table_unchanged(e) && lx_ig_copy((void*)buf, &st, sizeof st) == 0 ? 0 : FALLBACK;
+        }
+        if (fd_read(e, dirfd, &ent) == 0 && fd_plain(e, dirfd, &ent)) {
+            /* it has no name, so nobody can have given it another owner */
+            if (!owner(e) || sys(e, NR_fstat, dirfd, (long)&st, 0, 0) != 0) return FALLBACK;
+            const uint32_t t = st.mode & S_IFMT_;
+            if (t != S_IFIFO_ && t != S_IFSOCK_) return FALLBACK;
+            st.uid = 0;
+            st.gid = 0;
+            return table_unchanged(e) && lx_ig_copy((void*)buf, &st, sizeof st) == 0 ? 0 : FALLBACK;
+        }
+    }
     const int gp = guest_path(e, dirfd, path_ptr, by_fd, &r);
     if (gp < 0) return FALLBACK;
     /* (an fd's own stat asks no leave of the directories it was found by) */
@@ -1143,9 +1206,12 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         }
         if (r.unpriv && !caller_may_walk(e, r.g, r.gn)) return FALLBACK;
         if (follow && (r.st.mode & S_IFMT_) == S_IFLNK_) quick = 0;   /* the long way follows it */
-        else if (exc_has(e, lx_ig_hash(r.hp, (uint32_t)r.hn) ^ LX_IG_LEAF_SALT)) return FALLBACK;
+        else if (leaf_exc(e, r.hp, (uint32_t)r.hn)) return FALLBACK;
     }
-    if (!quick && gp == 2 && !r.fd_copy) {
+    if (!quick && gp == 2 && r.judged) {
+        r.st = r.fst;
+        if (is_statx && !(r.m = deepest(e, r.g, r.gn))) return FALLBACK;
+    } else if (!quick && gp == 2 && !r.fd_copy) {
         /* the fd's own inode, whichever layer it was opened in */
         struct lnk lk;
         const int la = layers(e, &r, &lk);
@@ -1168,8 +1234,8 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         }
         r.st = r.fst;
         r.hp = r.lo; r.hn = r.lon;
-        if (r.upn >= 0 && exc_has(e, lx_ig_hash(r.up, (uint32_t)r.upn) ^ LX_IG_LEAF_SALT)) return FALLBACK;
-        if (exc_has(e, lx_ig_hash(r.lo, (uint32_t)r.lon) ^ LX_IG_LEAF_SALT)) return FALLBACK;
+        if (r.upn >= 0 && leaf_exc(e, r.up, (uint32_t)r.upn)) return FALLBACK;
+        if (leaf_exc(e, r.lo, (uint32_t)r.lon)) return FALLBACK;
     } else if (!quick) {
         /* by path; or by an fd that is a rewritten copy, whose stat is the
            file's it was opened as */
@@ -1490,6 +1556,9 @@ static int may_change_dir(const struct env* e, struct res* r, const struct kstat
     while (gc > 0 && r->g[gc - 1] != '/') --gc;
     if (gc == 0) return -1;
     const uint32_t gl = gc == 1 ? 1 : gc - 1;
+    /* the supervisor's own files, in the root of an overlay's upper */
+    if (r->m->kind == LX_IG_MNT_OVERLAY && gl == r->m->prefix_len && starts_with(r->g + gc, (uint32_t)r->gn - gc, ".linuxity", 9))
+        return -1;
     int hc = r->hn;
     while (hc > 0 && r->hp[hc - 1] != '/') --hc;
     if (hc <= 1) return -1;
@@ -1497,10 +1566,10 @@ static int may_change_dir(const struct env* e, struct res* r, const struct kstat
     struct kstat ds;
     hp[hc - 1] = 0;
     const long rc = sys(e, NR_newfstatat, AT_FDCWD_, (long)hp, (long)&ds, AT_SYMLINK_NOFOLLOW_);
-    const int odd = exc_has(e, lx_ig_hash(hp, (uint32_t)hc - 1) ^ LX_IG_LEAF_SALT);
+    const int odd = leaf_exc(e, hp, (uint32_t)hc - 1);
     hp[hc - 1] = '/';
     if (rc != 0 || odd || (ds.mode & S_IFMT_) != S_IFDIR_ || (ds.mode & 02000u)) return -1;
-    if (exc_has(e, lx_ig_hash(r->g, gl) ^ LX_IG_LEAF_SALT)) return -1;
+    if (leaf_exc(e, r->g, gl)) return -1;
     guest_meta(e, r->g, gl, &ds);
     if (ds.mode & 02000u) return -1;
     if (!r->unpriv) return 0;
@@ -1538,7 +1607,7 @@ static long create(const struct env* e, struct res* r, long flags, uint32_t mode
     name_done(m, idx, &fs);
     struct lx_ig_fd ent;
     ent.kind = LX_IG_FD_HOST;
-    ent.ref = 0;
+    ent.ref = judge(e, r);
     ent.flags = r->hp == r->up ? LX_IG_FD_UPPER : 0;
     ent.len = (uint16_t)r->gn;
     ent.gen = load_acq(&e->t->dir_gen);
@@ -1598,6 +1667,8 @@ static long do_unlink(const struct env* e, uint64_t* f, long nr) {
     if (may_change_dir(e, &r, &gs, &uid, &gid) != 0 || r.hp != at) return FALLBACK;
     if (r.hp == r.up && sys(e, NR_newfstatat, AT_FDCWD_, (long)r.lo, (long)&lo, AT_SYMLINK_NOFOLLOW_) != -ENOENT_)
         return FALLBACK;
+    /* a file that is mounted somewhere stays (the supervisor's keep_mounted) */
+    if (exc_has(e, lx_ig_hash(r.hp, (uint32_t)r.hn) ^ LX_IG_MNT_SALT)) return FALLBACK;
     const int tell = r.m->kind == LX_IG_MNT_BIND || on_record(e, r.g, (uint32_t)r.gn) || name_pending(e, &r.st, &uid, &gid);
     if (!table_unchanged(e)) return FALLBACK;
     struct lx_ig_name* const m = tell ? name_take(e, &r, LX_IG_NAME_GONE, 0, 0, &idx) : 0;
@@ -1632,6 +1703,85 @@ static long do_fchmod(const struct env* e, uint64_t* f) {
     return sys(e, NR_fchmod, fd, (long)(mode & 0777u), 0, 0) == 0 ? 0 : FALLBACK;
 }
 
+/* fchown to the owner the file has already, and is shown with: what tar, cp -a
+   and every package manager do as root for each file they make. There is
+   nothing to put on record, only a set-id bit would go. */
+static long do_fchown(const struct env* e, uint64_t* f) {
+    const long fd = (long)(int)ARG(f, 0);
+    const uint32_t uid = (uint32_t)ARG(f, 1), gid = (uint32_t)ARG(f, 2);
+    struct lx_ig_fd ent;
+    struct kstat st;
+    if (fd_host(e, fd, &ent, &st) != 0 || (ent.flags & LX_IG_FD_COPY) ||
+        ((st.mode & S_IFMT_) != S_IFREG_ && (st.mode & S_IFMT_) != S_IFDIR_) ||
+        ent.len == 0 || ent.len >= LX_IG_FD_PATH || fd_current(e, fd, &ent, &st) != 0)
+        return FALLBACK;
+    const uint64_t h = lx_ig_hash(ent.path, ent.len);
+    if (exc_has(e, h) || exc_has(e, h ^ LX_IG_LEAF_SALT)) return FALLBACK;
+    guest_meta(e, ent.path, ent.len, &st);
+    if ((uid != ~0u && uid != st.uid) || (gid != ~0u && gid != st.gid) || (st.mode & 06000u)) return FALLBACK;
+    if (caller_fsuid(e, 0) != (long)st.uid) return FALLBACK;
+    const long fl = sys(e, NR_fcntl, fd, 3 /*F_GETFL*/, 0, 0);
+    if (fl < 0 || (fl & O_PATH_) || !table_unchanged(e)) return FALLBACK;
+    return 0;
+}
+
+/* statfs, of a name that isn't there: libselinux asks for its filesystem as
+   every program linked with it starts. */
+static long do_statfs(const struct env* e, uint64_t* f) {
+    static const char sel[] = "/sys/fs/selinux";
+    struct res r;
+    if (guest_path(e, AT_FDCWD_, ARG(f, 0), 0, &r) != 0) return FALLBACK;
+    if (r.gn == sizeof sel - 1 && (load_acq(&e->t->host_nodes) & LX_IG_NO_SELINUX) && starts_with(r.g, r.gn, sel, r.gn))
+        return table_unchanged(e) ? -ENOENT_ : FALLBACK;
+    r.unpriv = !may_walk(e);
+    return resolve(e, &r, 1) > 0 && table_unchanged(e) ? -ENOENT_ : FALLBACK;
+}
+
+/* The entry of an fd that is one of the host's nodes, and its stat. */
+static int fd_node(const struct env* e, long fd, struct lx_ig_fd* ent, struct kstat* st) {
+    if (fd_read(e, fd, ent) != 0 || ent->kind != LX_IG_FD_NAMED) return -1;
+    const uint32_t node = host_node(e, ent->path, ent->len);
+    if (!node || sys(e, NR_fstat, fd, (long)st, 0, 0) != 0) return -1;
+    return st->dev == ent->dev && st->ino == ent->ino && is_node(node, st) ? 0 : -1;
+}
+
+/* open("/dev/null"), as every redirect to it does: the host's node. It is on
+   record by its name alone, as when the supervisor opens it. */
+static long open_node(const struct env* e, const struct res* r, uint32_t node, long flags, long tg) {
+    if (flags & (O_PATH_ | O_DIRECTORY_ | O_EXCL_)) return FALLBACK;
+    uint32_t last;
+    uint64_t last_h;
+    if (exc_walk(e, r->g, r->gn, &last, &last_h) != 0) return FALLBACK;
+    struct evh ev;
+    if (!table_unchanged(e) || ev_reserve(e, &ev) != 0) return FALLBACK;
+    struct kstat st;
+    const long fd = sys(e, NR_openat, AT_FDCWD_, (long)r->g, flags & ~(long)(O_CREAT_ | O_TRUNC_), 0);
+    int ok = fd >= 0 && fd < (long)LX_IG_FDS && sys(e, NR_fstat, fd, (long)&st, 0, 0) == 0 && is_node(node, &st);
+    if (ok && r->unpriv) {
+        const long acc = flags & O_ACCMODE_;
+        struct kstat gs = st;
+        guest_meta(e, r->g, r->gn, &gs);
+        ok = caller_may(e, &gs, acc == 0 ? 4 : acc == 1 ? 2 : 6, 0);
+    }
+    if (!ok || !table_unchanged(e)) {
+        if (fd >= 0) sys(e, NR_close, fd, 0, 0, 0);
+        ev_commit(e, &ev, tg, LX_IG_EV_NOOP, -1, 0);
+        return FALLBACK;
+    }
+    struct lx_ig_fd ent;
+    ent.kind = LX_IG_FD_NAMED;
+    ent.ref = 0;
+    ent.flags = 0;
+    ent.len = (uint16_t)r->gn;
+    ent.gen = load_acq(&e->t->dir_gen);
+    ent.dev = st.dev;
+    ent.ino = st.ino;
+    move(ent.path, r->g, r->gn);
+    (void)fd_write(e, fd, &ent);
+    ev_commit(e, &ev, tg, LX_IG_EV_OPEN, fd, &ent);
+    return fd;
+}
+
 static long do_open(const struct env* e, uint64_t* f, long nr, unsigned site) {
     long dirfd = AT_FDCWD_;
     uint64_t path_ptr;
@@ -1657,6 +1807,8 @@ static long do_open(const struct env* e, uint64_t* f, long nr, unsigned site) {
     /* the fd is on record under the path it was opened by, links and all,
        as the supervisor keeps it */
     if (r.gn >= LX_IG_FD_PATH) return FALLBACK;
+    { const uint32_t node = host_node(e, r.g, r.gn);
+      if (node) return open_node(e, &r, node, flags, tg); }
     char asked[LX_IG_FD_PATH];
     const uint32_t asked_n = (uint32_t)r.gn;
     move(asked, r.g, asked_n);
@@ -1714,7 +1866,9 @@ static long do_open(const struct env* e, uint64_t* f, long nr, unsigned site) {
     }
     struct lx_ig_fd ent;
     ent.kind = LX_IG_FD_HOST;
-    ent.ref = 0;
+    uint32_t k = r.gn == asked_n ? 0 : asked_n + 1;
+    while (k < asked_n && r.g[k] == asked[k]) ++k;
+    ent.ref = k == asked_n && target != copy ? judge(e, &r) : 0;
     ent.flags = type == S_IFDIR_ ? LX_IG_FD_DIR : 0;
     if (r.hp == r.up) ent.flags |= LX_IG_FD_UPPER;
     if (target == copy) ent.flags |= LX_IG_FD_COPY;
@@ -2225,7 +2379,7 @@ static long do_lseek(const struct env* e, uint64_t* f) {
     if (ent.kind == LX_IG_FD_NAMED) {
         /* a file the supervisor makes up (/proc's) is made anew when it is
            rewound: that one call is its to see */
-        if (ARG(f, 1) == 0 && (int)ARG(f, 2) == 0) return FALLBACK;
+        if (ARG(f, 1) == 0 && (int)ARG(f, 2) == 0 && !host_node(e, ent.path, ent.len)) return FALLBACK;
         if (fd_same(e, fd, &ent, &st) != 0) return FALLBACK;
         return sys(e, NR_lseek, fd, (long)ARG(f, 1), (long)ARG(f, 2), 0);
     }
@@ -2310,6 +2464,7 @@ static long do_ioctl(const struct env* e, uint64_t* f) {
         if ((st.mode & S_IFMT_) == S_IFREG_) return -ENOTTY_;
         return sys(e, NR_ioctl, (long)(int)ARG(f, 0), (long)ARG(f, 1), (long)ARG(f, 2), 0);
     }
+    if (fd_node(e, (long)(int)ARG(f, 0), &ent, &st) == 0) return -ENOTTY_;
     if (fd_host(e, (long)(int)ARG(f, 0), &ent, &st) != 0) return FALLBACK;
     if ((st.mode & S_IFMT_) != S_IFREG_) return FALLBACK;
     return -ENOTTY_;
@@ -2339,6 +2494,7 @@ static long do_ident(const struct env* e, long nr) {
     return r;
 }
 
+static long do_gettid(const struct env* e);
 static long work(void* arg) {
     const struct ctx* c = (const struct ctx*)arg;
     const struct env* e = c->e;
@@ -2388,6 +2544,12 @@ static long work(void* arg) {
         r = off & 65536 ? FALLBACK : do_unlink(e, c->frame, nr);
     else if (nr == NR_fchmod)
         r = off & 131072 ? FALLBACK : do_fchmod(e, c->frame);
+    else if (nr == NR_fchown)   /* (an immutable file: as utimensat, below) */
+        r = off & (131072 | 1u << 21) ? FALLBACK : do_fchown(e, c->frame);
+    else if (nr == NR_statfs)
+        r = off & 1 ? FALLBACK : do_statfs(e, c->frame);
+    else if (nr == NR_gettid)
+        r = off & 512 ? FALLBACK : do_gettid(e);
     else if (nr == NR_fgetxattr || nr == NR_flistxattr)
         r = off & 262144 ? FALLBACK : do_fxattr(e, c->frame, nr);
     else if (nr == NR_utimensat)   /* on the fd itself: the host's to judge, as the supervisor leaves it
@@ -2407,6 +2569,16 @@ static int32_t pid_find(const uint64_t* m, int32_t key) {
         if (v >> 32 == (uint32_t)key) return (int32_t)(uint32_t)v;
     }
     return 0;
+}
+
+/* gettid: a thread's number in the guest, which the supervisor puts down
+   before the thread runs. */
+static long do_gettid(const struct env* e) {
+    if (load_acq(&e->t->pid_ns)) return FALLBACK;
+    const long h = sys(e, NR_gettid, 0, 0, 0, 0);
+    if (h > 0 && h == owner(e)) return do_ident(e, NR_getpid);
+    const int32_t g = pid_find(e->s->pids, (int32_t)h);
+    return g > 0 ? g : FALLBACK;
 }
 
 /* wait4: the kernel's own, with the pids put in the guest's terms. It may
@@ -2511,7 +2683,7 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_getdents64 || nr == NR_lseek ||
            nr == NR_getpid || nr == NR_getuid || nr == NR_geteuid || nr == NR_getgid ||
            nr == NR_getegid || nr == NR_set_tid_address || nr == NR_getcwd || nr == NR_wait4 ||
-           nr == NR_mkdir || nr == NR_mkdirat || nr == NR_unlink || nr == NR_unlinkat || nr == NR_fchmod ||
+           nr == NR_mkdir || nr == NR_mkdirat || nr == NR_unlink || nr == NR_unlinkat || nr == NR_fchmod || nr == NR_fchown || nr == NR_statfs || nr == NR_gettid ||
            nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_fork ||
            nr == NR_set_robust_list || nr == NR_rseq;
 }
@@ -2523,7 +2695,6 @@ static int find_env(struct env* e) {
     e->p = (struct lx_ig_proc*)(base + LX_IG_PROC_OFF);
     e->fds = (struct lx_ig_fd*)(base + LX_IG_FDMAP_OFF);
     e->u = (struct lx_ig_union*)(base + LX_IG_UNION_OFF);
-    e->vd = (struct lx_ig_dir*)(base + LX_IG_VDIR_OFF);
     e->s = (struct lx_ig_stats*)(base + LX_IG_STATS_OFF);
     e->key = e->t->key;
     if (e->t->magic != LX_IG_MAGIC || !load_acq(&e->t->enabled) || e->p->disabled) return 0;

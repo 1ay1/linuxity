@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 10                                // LX_IG_VERSION
+    .long 11                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -278,10 +278,12 @@ lx_ig_boot:
     lock cmpxchg %ecx, (%rbx)
     jne 9f
     movabs $0x7e9000000000, %r12            // LX_IG_FIXED_BASE
-    // the region; EEXIST when another library of this process has mapped it
+    // the process's own part; EEXIST when another library of it has been here.
+    // (Too small for a huge page, which the first write would have the kernel
+    // clear whole.)
     mov $9, %eax
     mov %r12, %rdi
-    mov $0x380000, %esi                     // LX_IG_REGION_SIZE
+    mov $0xa0000, %esi                      // LX_IG_TABLE_OFF
     mov $3, %edx
     mov $0x100022, %r10d                    // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
     mov $-1, %r8
@@ -295,7 +297,7 @@ lx_ig_boot:
     ja 8f
     // somewhere else (a kernel that doesn't know the flag): not ours to use
     mov %rax, %rdi
-    mov $0x380000, %esi
+    mov $0xa0000, %esi
     mov $11, %eax
     syscall
     jmp 8f
@@ -309,16 +311,7 @@ lx_ig_boot_probe:
     jne 8f
     movl $1, (%rbx)
     jmp 9f
-2:  // ours. No huge page for it: with those on for everything, the first
-    // write below had the kernel clear two megabytes for the few pages a
-    // process touches here, a quarter of the time a small program takes to
-    // start. (EINVAL from a kernel without them.)
-    mov $28, %eax                           // madvise
-    mov %r12, %rdi
-    mov $0x380000, %esi
-    mov $15, %edx                           // MADV_NOHUGEPAGE
-    syscall
-    // What goes in the process page was left with us at the exec
+2:  // ours. What goes in the process page was left with us at the exec
     // (struct lx_ig_mail, which the state word starts) ...
     cmp %r12, 16(%rbx)
     jne 4f
@@ -361,26 +354,26 @@ lx_ig_boot_probe:
     mov %rax, %r13
     // the table
     mov $9, %eax
-    lea 0xb0000(%r12), %rdi                 // LX_IG_TABLE_OFF
+    lea 0xa0000(%r12), %rdi                 // LX_IG_TABLE_OFF
     mov $0x2c0000, %esi                     // LX_IG_TABLE_SIZE
     mov $1, %edx
-    mov $0x11, %r10d                        // SHARED | FIXED
+    mov $0x100001, %r10d                    // SHARED | FIXED_NOREPLACE
     mov %r13, %r8
     xor %r9d, %r9d
     syscall
-    lea 0xb0000(%r12), %rcx
+    lea 0xa0000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the counters
     mov $9, %eax
-    lea 0x370000(%r12), %rdi                // LX_IG_STATS_OFF
-    mov $0x10000, %esi                      // LX_IG_STATS_SIZE
+    lea 0x360000(%r12), %rdi                // LX_IG_STATS_OFF
+    mov $0x20000, %esi                      // LX_IG_STATS_SIZE
     mov $3, %edx
-    mov $0x11, %r10d
+    mov $0x100001, %r10d
     mov %r13, %r8
     mov $0x2c0000, %r9d
     syscall
-    lea 0x370000(%r12), %rcx
+    lea 0x360000(%r12), %rcx
     cmp %rcx, %rax
     jne 6f
     // the blob's code
@@ -390,21 +383,10 @@ lx_ig_boot_probe:
     mov $5, %edx
     mov $0x12, %r10d                        // PRIVATE | FIXED
     mov %r13, %r8
-    mov $0x2d0000, %r9d                     // LX_IG_BLOB_FILE_OFF
+    mov $0x2e0000, %r9d                     // LX_IG_BLOB_FILE_OFF
     syscall
     cmp %r12, %rax
     jne 6f
-    // the guard pages after the process page and below the stacks
-    mov $10, %eax
-    lea 0x18000(%r12), %rdi
-    mov $0x8000, %esi
-    xor %edx, %edx
-    syscall
-    mov $10, %eax
-    lea 0x60000(%r12), %rdi
-    mov $0x10000, %esi
-    xor %edx, %edx
-    syscall
     mov $3, %eax
     mov %r13, %rdi
     mov 0x10030(%r12), %r8
@@ -421,7 +403,7 @@ lx_ig_boot_probe:
     syscall
 7:  mov $11, %eax
     mov %r12, %rdi
-    mov $0x380000, %esi
+    mov $0xa0000, %esi
     syscall
 8:  movl $2, (%rbx)
 9:  pop %r13

@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 10                                // LX_IG_VERSION
+    .word 11                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -290,9 +290,11 @@ lx_ig_boot:
 2:  clrex
     b 9f
 3:  ldr x11, lx_ig_boot + 8
-    // the region; EEXIST when another library of this process has mapped it
+    // the process's own part; EEXIST when another library of it has been here.
+    // (Too small for a huge page, which the first write would have the kernel
+    // clear whole.)
     mov x0, x11
-    mov x1, #0x380000                       // LX_IG_REGION_SIZE
+    mov x1, #0xa0000                        // LX_IG_TABLE_OFF
     mov x2, #3
     mov x3, #0x22                           // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
     movk x3, #0x10, lsl #16
@@ -307,7 +309,7 @@ lx_ig_boot:
     cmn x0, #4095
     b.hs 8f
     // somewhere else (a kernel that doesn't know the flag): not ours to use
-    mov x1, #0x380000
+    mov x1, #0xa0000
     mov x8, #215                            // munmap
     svc #0
     b 8f
@@ -321,13 +323,7 @@ lx_ig_boot_probe:
     cmp x9, x12
     b.ne 8f
     b 7f
-5:  // ours. No huge page for it (see entry_x86_64.S).
-    mov x0, x11
-    mov x1, #0x380000
-    mov x2, #15                             // MADV_NOHUGEPAGE
-    mov x8, #233                            // madvise
-    svc #0
-    // What goes in the process page was left with us at the exec
+5:  // ours. What goes in the process page was left with us at the exec
     // (struct lx_ig_mail, which the state word starts) ...
     ldr x9, [x10, #16]
     cmp x9, x11
@@ -375,11 +371,12 @@ lx_ig_boot_probe:
     tbnz x0, #63, 6f
     mov x12, x0
     // the table
-    add x0, x11, #0xb0, lsl #12             // LX_IG_TABLE_OFF
+    add x0, x11, #0xa0, lsl #12             // LX_IG_TABLE_OFF
     mov x9, x0
     mov x1, #0x2c0000                       // LX_IG_TABLE_SIZE
     mov x2, #1
-    mov x3, #0x11                           // SHARED | FIXED
+    mov x3, #0x1                            // SHARED | FIXED_NOREPLACE
+    movk x3, #0x10, lsl #16
     mov x4, x12
     mov x5, #0
     mov x8, #222
@@ -387,11 +384,10 @@ lx_ig_boot_probe:
     cmp x0, x9
     b.ne 11f
     // the counters
-    add x0, x11, #0x370, lsl #12            // LX_IG_STATS_OFF
+    add x0, x11, #0x360, lsl #12            // LX_IG_STATS_OFF
     mov x9, x0
-    mov x1, #0x10000                        // LX_IG_STATS_SIZE
+    mov x1, #0x20000                        // LX_IG_STATS_SIZE
     mov x2, #3
-    mov x3, #0x11
     mov x4, x12
     mov x5, #0x2c0000
     svc #0
@@ -403,20 +399,10 @@ lx_ig_boot_probe:
     mov x2, #5
     mov x3, #0x12                           // PRIVATE | FIXED
     mov x4, x12
-    mov x5, #0x2d0000                       // LX_IG_BLOB_FILE_OFF
+    mov x5, #0x2e0000                       // LX_IG_BLOB_FILE_OFF
     svc #0
     cmp x0, x11
     b.ne 11f
-    // the guard pages after the process page and below the stacks
-    add x0, x11, #0x18, lsl #12
-    mov x1, #0x8000
-    mov x2, #0
-    mov x8, #226                            // mprotect
-    svc #0
-    add x0, x11, #0x60, lsl #12
-    mov x1, #0x10000
-    mov x2, #0
-    svc #0
     mov x0, x12
     ldp x4, x5, [x13, #0x30]
     mov x8, #57                             // close
@@ -432,7 +418,7 @@ lx_ig_boot_probe:
     mov x8, #57
     svc #0
 6:  mov x0, x11
-    mov x1, #0x380000
+    mov x1, #0xa0000
     mov x8, #215
     svc #0
 8:  mov w9, #2
