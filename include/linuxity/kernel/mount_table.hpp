@@ -120,6 +120,25 @@ public:
         return it == ns_.end() ? ns_.at(0) : it->second;
     }
     [[nodiscard]] bool only_initial() const noexcept { return ns_.size() == 1; }
+    // Does a mount of the guest's, in any namespace, show just this host file?
+    [[nodiscard]] bool shows(std::string_view host) const {
+        const auto in = [&](const List& l) {
+            return std::any_of(l.begin(), l.end(), [&](const Mount& m) { return m.guest && !m.producer && m.host_base == host; });
+        };
+        return in(detached_) || std::any_of(ns_.begin(), ns_.end(), [&](const auto& n) { return in(n.second); });
+    }
+    // That file is `to` now, which `keep` holds on to for as long as they do.
+    void show_instead(std::string_view host, const std::string& to, const std::shared_ptr<void>& keep) {
+        const auto in = [&](List& l) {
+            for (Mount& m : l)
+                if (m.guest && !m.producer && m.host_base == host) {
+                    m.host_base = to;
+                    m.scratch = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(m.scratch, keep);
+                }
+        };
+        for (auto& [id, l] : ns_) in(l);
+        in(detached_);
+    }
     [[nodiscard]] bool any_detached() const noexcept { return !detached_.empty(); }
 
     // The mount holding `abs`.

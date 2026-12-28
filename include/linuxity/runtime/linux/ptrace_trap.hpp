@@ -27,6 +27,7 @@
 #include "linuxity/abi/wire/io_uring.hpp"
 #include "linuxity/runtime/trap.hpp"
 #include "linuxity/runtime/linux/seccomp_filter.hpp"
+#include "linuxity/runtime/linux/guest_filter.hpp"
 #include "linuxity/runtime/linux/inguest.hpp"
 #include "linuxity/runtime/linux/colocate.hpp"
 
@@ -170,6 +171,7 @@ public:
         // exit translations apply even with an on_exit hook)
         bool forwarded{false};
         std::uint64_t stand_pc{0};   // where it stands in
+        std::uint64_t stand_nr{0};   // which call does (kStandIn, unless the guest forbids it that)
         bool stand_banned{false};
         bool step_refused{false};    // a SIGSYS already answered is still to come (answer_refused_step)
         // The host's seccomp filter refuses this call (Android's app policy):
@@ -204,6 +206,7 @@ public:
         const ::pid_t pid = launch(path_, argv_, envp_, pre_exec_, {});
         if (pid < 0) return err(Errno::eagain);
         root_pid_ = pid;
+        if (by_loader_) execfn_arg_[pid] = {1, {}};
         tasks_[pid];                       // create, at-entry state
         colo_.adopt(pid, born_narrow_);
         resume_run(pid, 0);
@@ -219,9 +222,10 @@ public:
                                            const std::vector<std::string>& argv,
                                            const std::vector<std::string>& envp,
                                            const std::function<void()>& pre,
-                                           const std::function<void()>& setup) {
+                                           const std::function<void()>& setup, bool by_loader = false) {
         const ::pid_t pid = launch(path, argv, envp, pre, setup);
         if (pid < 0) return {-1, 0};
+        if (by_loader) execfn_arg_[pid] = {1, {}};
         tasks_[pid];
         colo_.adopt(pid, born_narrow_);
         ++live_;
@@ -569,6 +573,8 @@ public:
                 // with the guest still running -- which ended the session.
                 legacy_forget(w);
                 ig_late_.erase(w);
+                filters_.erase(w);
+                sys_actions_.erase(w);
                 const bool counted = tasks_.erase(w) != 0;
                 lean_.erase(w);
                 stopped_.erase(w);
@@ -632,6 +638,7 @@ public:
                     announced_.insert(child);
                     if (tasks_.emplace(child, Task{}).second) ++live_;   // may already be counted if it stopped first
                     if (lean_.count(w)) lean_.insert(child);   // the kernel copies the options
+                    filters_inherit(w, child);
                     // (a fork made again as clone: the child starts with the registers the guest had)
                     if (legacy_armed(w)) {
                         legacy_kids_[child] = tasks_[w].legacy.back().args;
@@ -732,6 +739,7 @@ public:
                 if (seccomp_ && !watching_ && !gtr_.count(w)) exit_stop(w, false);
                 if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
                 ig_execed(host_tgid_of(w));
+                sys_actions_.erase(host_tgid_of(w));
                 gt_on_exec(w);
                 // (the exec stub's image is not the program yet: see stub_call)
                 if (!stub_started(w) && on_exec_ && !gtr_.count(w)) on_exec_(w);
@@ -753,7 +761,7 @@ public:
                 }
                 tasks_[w].banned = false;
                 // (a signal handler can get in between and make calls of its own)
-                if (Task& tk = tasks_[w]; tk.stand_in && rr.pc() == tk.stand_pc && rr.nr() == kStandIn) {
+                if (Task& tk = tasks_[w]; tk.stand_in && rr.pc() == tk.stand_pc && rr.nr() == tk.stand_nr) {
                     rr.set_nr(*std::exchange(tk.stand_in, {}));
                     (void)rr.store(w);
                     tk.banned = std::exchange(tk.stand_banned, false);
@@ -936,7 +944,8 @@ public:
                         t.stand_in = rr.nr();
                         t.stand_pc = rr.pc();
                         t.stand_banned = false;
-                        rr.set_nr(kStandIn);
+                        t.stand_nr = stand_in_for(w, rr);
+                        rr.set_nr(t.stand_nr);
                         (void)rr.store(w);
                         (void)rr.commit_nr(w);
                     }
@@ -988,7 +997,35 @@ public:
             if (sig == SIGSYS && (cancelled_by_us(w) || step_refusal_seen(w))) { resume_run(w, 0); continue; }
             if (sig == SIGSYS) {
                 siginfo_t si{};
-                if (::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == 1 /*SYS_SECCOMP*/) {
+                const bool refused = ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 && si.si_code == 1 /*SYS_SECCOMP*/;
+                // The guest's own filter has a say before the host's.
+                const std::uint32_t says = refused && filters_.count(w) ? own_filters_say(w, si) : SECCOMP_RET_ALLOW;
+                if ((says & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ERRNO) {
+                    Regs rr{};
+                    if (Regs::fetch(w, rr)) {
+                        rr.set_ret(-static_cast<std::int64_t>(std::min<std::uint32_t>(says & SECCOMP_RET_DATA, 4095)));
+                        (void)rr.store(w);
+                    }
+                    resume_run(w, 0);
+                    continue;
+                }
+                // TRAP: the signal is meant for the program, whose handler does
+                // the call in some other way. Taken for the host's refusal it
+                // was made again, and refused again, for ever: Firefox's pages
+                // stayed blank.
+                if (refused && (says & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_TRAP && keep_sys_handler(w)) {
+                    // the handler was missing: once more, now that it is there
+                    Regs rr{};
+                    if (Regs::fetch(w, rr)) {
+                        rr.set_nr(static_cast<std::uint64_t>(si.si_syscall));
+                        rr.rewind_to_syscall();
+                        (void)rr.store(w);
+                        resume_run(w, 0);
+                        continue;
+                    }
+                }
+                if (refused && (says & SECCOMP_RET_ACTION_FULL) != SECCOMP_RET_TRAP && keep_sys_handler(w)) block_sys(w);
+                if (refused && (says & SECCOMP_RET_ACTION_FULL) != SECCOMP_RET_TRAP) {
                     // A refused call with an allowed equivalent runs again as
                     // that: Android's app filter has accept4 but not accept,
                     // which glibc's accept() uses (gpg-agent spun on ENOSYS).
@@ -1011,7 +1048,8 @@ public:
                         t.stand_in = static_cast<std::uint64_t>(si.si_syscall);
                         t.stand_pc = rr.pc();
                         t.stand_banned = true;
-                        rr.set_nr(kStandIn);
+                        t.stand_nr = stand_in_for(w, rr);
+                        rr.set_nr(t.stand_nr);
                         rr.rewind_to_syscall();
                         (void)rr.store(w);
                         resume_run(w, 0);
@@ -1123,6 +1161,121 @@ public:
 #endif
         const long n = ::ptrace(req, w, reinterpret_cast<void*>(sizeof info), &info);
         return n > 0 ? info.op : 0;
+    }
+
+    // The filters each task has installed, or inherited (guest_filter.hpp).
+    std::unordered_map<::pid_t, GuestFilters> filters_;
+    void filters_inherit(::pid_t from, ::pid_t to) {
+        if (!sys_actions_.empty() && tgid_of(to) == to) {
+            const auto it = sys_actions_.find(host_tgid_of(from));
+            if (it != sys_actions_.end()) { const SysAction a = it->second; sys_actions_[to] = a; }
+            else sys_actions_.erase(to);
+        }
+        if (filters_.empty()) return;
+        if (const auto it = filters_.find(from); it != filters_.end()) { const GuestFilters f = it->second; filters_[to] = f; }
+        else filters_.erase(to);
+    }
+    // What each process does on SIGSYS, as it told the kernel (its struct
+    // sigaction). A refused call sends that signal by force: to a thread that
+    // has it blocked, the kernel first puts the whole process back to the
+    // default, which is death. glibc starts every thread with all blocked and
+    // set_robust_list its first call, which Android refuses, so a browser lost
+    // the handler its sandbox works by to its own next thread.
+    using SysAction = std::array<std::uint64_t, 4>;
+    std::unordered_map<::pid_t, SysAction> sys_actions_;
+    void note_sys_action(::pid_t w, std::uint64_t at, Task& t) {
+        SysAction a{};
+        ::iovec l{a.data(), sizeof a}, m{reinterpret_cast<void*>(at), sizeof a};
+        if (at == 0 || ::process_vm_readv(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(sizeof a)) return;
+        t.on_exit = [this, w, a](std::int64_t ret) {
+            if (ret != 0) return;
+            if (a[0] > 1) sys_actions_[host_tgid_of(w)] = a;
+            else sys_actions_.erase(host_tgid_of(w));       // SIG_DFL, SIG_IGN
+        };
+    }
+    // At a stop just past a system call: if that handler is gone, have the
+    // task install it again. True: it was, and is back.
+    bool keep_sys_handler(::pid_t w) {
+        if (sys_actions_.empty()) return false;
+        const auto it = sys_actions_.find(host_tgid_of(w));
+        if (it == sys_actions_.end()) return false;
+        const SysAction a = it->second;
+        if (signal_caught(gpid_of(host_tgid_of(w)), SIGSYS)) return false;
+        Regs was{};
+        if (!Regs::fetch(w, was)) return false;
+        const std::uint64_t at = (was.sp() - 1024) & ~std::uint64_t{15};     // (past the red zone)
+        ::iovec l{const_cast<std::uint64_t*>(a.data()), sizeof a}, m{reinterpret_cast<void*>(at), sizeof a};
+        if (::process_vm_writev(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(sizeof a)) return false;
+        Regs r = was;
+        r.set_nr(encode(kTraceeArch, abi::Sysno::rt_sigaction));
+        r.set_arg(0, SIGSYS);
+        r.set_arg(1, at);
+        r.set_arg(2, 0);
+        r.set_arg(3, 8);
+        r.rewind_to_syscall();
+        if (!r.store(w) || !step_to_exit(w)) return false;              // to its entry
+        const int held = std::exchange(tasks_[w].pending_sig, 0);
+        if (!step_to_exit(w)) return false;
+        if (held) {
+            if (tasks_[w].pending_sig) (void)::syscall(SYS_tgkill, host_tgid_of(w), w, held);
+            else tasks_[w].pending_sig = held;
+        }
+        return was.store(w);
+    }
+    // ...and blocked again, as it was
+    static void block_sys(::pid_t w) {
+        std::uint64_t mask = 0;
+        if (::ptrace(PTRACE_GETSIGMASK, w, reinterpret_cast<void*>(sizeof mask), &mask) != 0) return;
+        mask |= std::uint64_t{1} << (SIGSYS - 1);
+        (void)::ptrace(PTRACE_SETSIGMASK, w, reinterpret_cast<void*>(sizeof mask), &mask);
+    }
+    // seccomp(SECCOMP_SET_MODE_FILTER) or its prctl, about to be made: kept if it is taken.
+    void note_filter(::pid_t w, std::uint64_t prog, std::uint64_t flags, Task& t) {
+        struct { std::uint16_t len; std::uint16_t pad[3]; std::uint64_t code; } f{};
+        ::iovec l{&f, sizeof f}, m{reinterpret_cast<void*>(prog), sizeof f};
+        if (::process_vm_readv(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(sizeof f) || f.len == 0 || f.len > BPF_MAXINSNS) return;
+        auto made = std::make_shared<GuestFilter>();
+        made->code.resize(f.len);
+        l = {made->code.data(), f.len * sizeof(sock_filter)};
+        m = {reinterpret_cast<void*>(f.code), l.iov_len};
+        if (::process_vm_readv(w, &l, 1, &m, 1, 0) != static_cast<::ssize_t>(l.iov_len)) return;
+        t.on_exit = [this, w, made, flags](std::int64_t ret) {
+            if (ret < 0 || (ret > 0 && !(flags & SECCOMP_FILTER_FLAG_NEW_LISTENER))) return;
+            if (const auto it = filters_.find(w); it != filters_.end()) made->before = it->second;
+            filters_[w] = made;
+            if (!(flags & SECCOMP_FILTER_FLAG_TSYNC)) return;
+            const ::pid_t tg = host_tgid_of(w);
+            for (const auto& [tid, task] : tasks_)
+                if (tid != w && host_tgid_of(tid) == tg) filters_[tid] = made;
+        };
+    }
+    [[nodiscard]] std::uint32_t own_filters_say(::pid_t w, const siginfo_t& si) {
+        Regs rr{};
+        const auto it = filters_.find(w);
+        if (it == filters_.end() || !Regs::fetch(w, rr)) return SECCOMP_RET_ALLOW;
+        seccomp_data d{};
+        d.nr = si.si_syscall;
+        d.arch = si.si_arch;
+        d.instruction_pointer = reinterpret_cast<std::uintptr_t>(si.si_call_addr);
+        for (int k = 0; k < 6; ++k) d.args[k] = rr.arg(k);
+        return ask_filters(it->second, d);
+    }
+    // kStandIn, or where the guest's own filter has something against that
+    // (Firefox's answers getppid itself) another like it.
+    [[nodiscard]] std::uint64_t stand_in_for(::pid_t w, const Regs& rr) {
+        const auto it = filters_.find(w);
+        if (it == filters_.end()) return kStandIn;
+        seccomp_data d{};
+        d.arch = seccomp_audit_arch(kTraceeArch);
+        d.instruction_pointer = rr.pc();
+        for (int k = 0; k < 6; ++k) d.args[k] = rr.arg(k);
+        using S = abi::Sysno;
+        for (const S sc : {S::getppid, S::getpid, S::gettid, S::getuid, S::geteuid, S::getgid}) {
+            const std::uint64_t nr = encode(kTraceeArch, sc);
+            d.nr = static_cast<int>(nr);
+            if ((ask_filters(it->second, d) & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW) return nr;
+        }
+        return kStandIn;
     }
 
     // A call every host filter lets by and ours traps, to stand in for one
@@ -1478,9 +1631,14 @@ public:
         // sendmsg with SCM_CREDENTIALS names the sender in guest terms; the
         // host kernel checks it against host ids, so restate it in those.
         if (sc == abi::Sysno::sendmsg) {
+            sent_creds_.reset();
             rewrite_scm_creds(w, rr.arg(1), t);
             return;
         }
+        if (sc == abi::Sysno::rt_sigaction) return note_sys_action(w, rr.arg(1), t);     // (SIGSYS's only)
+        if (sc == abi::Sysno::seccomp && rr.arg(0) == SECCOMP_SET_MODE_FILTER) return note_filter(w, rr.arg(2), rr.arg(1), t);
+        if (sc == abi::Sysno::prctl && rr.arg(0) == PR_SET_SECCOMP && rr.arg(1) == SECCOMP_MODE_FILTER)
+            return note_filter(w, rr.arg(2), 0, t);
         // a CPU clock names its process or thread: ~pid << 3 | which
         if (sc == abi::Sysno::clock_gettime) {
             const auto id = static_cast<std::int32_t>(rr.arg(0));
@@ -2192,8 +2350,9 @@ public:
                 const auto hp = static_cast<::pid_t>(static_cast<std::uint32_t>(w0));
                 const std::int32_t g = known_gpid_of(hp);
                 if (g <= 0) return;
-                const auto ids = guest_ids_of_ ? guest_ids_of_(g) : std::pair<std::uint32_t, std::uint32_t>{0, 0};
-                const std::uint64_t n0 = static_cast<std::uint32_t>(g) | (static_cast<std::uint64_t>(ids.first) << 32);
+                const std::int32_t viewer = known_gpid_of(host_tgid_of(w));
+                const auto ids = guest_ids_of_ ? guest_ids_of_(viewer, g) : std::pair<std::uint32_t, std::uint32_t>{0, 0};
+                const std::uint64_t n0 = static_cast<std::uint32_t>(local_pid(viewer, g)) | (static_cast<std::uint64_t>(ids.first) << 32);
                 const std::uint64_t n1 = (w1 & ~0xffffffffull) | ids.second;
                 ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at), reinterpret_cast<void*>(n0));
                 ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at + 8), reinterpret_cast<void*>(n1));
@@ -2202,9 +2361,9 @@ public:
         }
     }
 
-    // The guest {uid, gid} of a guest pid, for restating credentials the
+    // The guest {uid, gid} of a guest pid, as another one sees them, for restating credentials the
     // host passes along (SCM_CREDENTIALS, SO_PEERCRED).
-    void set_guest_ids(std::function<std::pair<std::uint32_t, std::uint32_t>(std::int32_t)> f) {
+    void set_guest_ids(std::function<std::pair<std::uint32_t, std::uint32_t>(std::int32_t, std::int32_t)> f) {
         guest_ids_of_ = std::move(f);
     }
     // How guest process `viewer` numbers global guest pid `pid` (its pid
@@ -2268,8 +2427,9 @@ public:
         // we trace: give it its pid now, as the fork event would
         if (g <= 0 && host > 0 && tasks_.count(host)) g = gpid_of(host);
         if (g <= 0) return;   // not ours: leave the host's answer alone
-        const auto ids = guest_ids_of_ ? guest_ids_of_(g) : std::pair<std::uint32_t, std::uint32_t>{0, 0};
-        const auto n0 = static_cast<std::uint64_t>(static_cast<std::uint32_t>(g)) |
+        const std::int32_t viewer = known_gpid_of(host_tgid_of(w));
+        const auto ids = guest_ids_of_ ? guest_ids_of_(viewer, g) : std::pair<std::uint32_t, std::uint32_t>{0, 0};
+        const auto n0 = static_cast<std::uint64_t>(static_cast<std::uint32_t>(local_pid(viewer, g))) |
                         (static_cast<std::uint64_t>(ids.first) << 32);
         const auto n1 = (static_cast<std::uint64_t>(w1) & ~0xffffffffull) | ids.second;
         ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at), reinterpret_cast<void*>(n0));
@@ -2975,7 +3135,7 @@ public:
             const std::string& prog_guest,
             const std::vector<std::string>& prefix = {},
             const std::vector<std::string>& extra_args = {},
-            bool keep_argv0 = false, const std::string& prog_host = {}) {
+            bool keep_argv0 = false, const std::string& prog_host = {}, const std::string& load_as = {}) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
         // the loader as linuxity rewrote it, where it has (dso_patch.hpp)
@@ -3022,7 +3182,8 @@ public:
         std::size_t narg = 2 + nprefix + (keep ? 2 : 0) +
                            (orig.empty() ? 0 : orig.size() - 1) + extra_args.size();
         std::size_t arr_bytes = (narg + 1) * 8;
-        std::size_t strbytes = interp_host.size() + 1 + prog_guest.size() + 1 + kArgv0.size() + 1;
+        const std::string& named = keep && !load_as.empty() ? load_as : prog_guest;
+        std::size_t strbytes = interp_host.size() + 1 + named.size() + 1 + kArgv0.size() + 1;
         for (const auto& s : prefix) strbytes += s.size() + 1;
         for (const auto& s : extra_args) strbytes += s.size() + 1;
         if (!stub.empty()) { narg += 2; arr_bytes += 16; strbytes += stub.size() + 1 + kMark.size() + 1; }
@@ -3041,7 +3202,7 @@ public:
         const std::uint64_t p_opt = keep ? put(kArgv0) : 0;
         std::vector<std::uint64_t> p_prefix;
         for (const auto& s : prefix) p_prefix.push_back(put(s));
-        std::uint64_t p_prog = put(prog_guest);
+        std::uint64_t p_prog = put(named);
         std::vector<std::uint64_t> p_extra;
         for (const auto& s : extra_args) p_extra.push_back(put(s));
         const std::uint64_t p_stub = stub.empty() ? 0 : put(stub);
@@ -3068,7 +3229,7 @@ public:
             for (auto p : p_prefix) ptrs.push_back(p);  // shebang arg / sh host path
             // (which argument of the new image it is: what AT_EXECFN is to
             // name, see name_execfn; the stub takes its own two off first)
-            execfn_arg_[host_tgid_of(cur_)] = {ptrs.size() - (p_stub ? 2 : 0), {}};
+            execfn_arg_[host_tgid_of(cur_)] = {ptrs.size() - (p_stub ? 2 : 0), &named == &prog_guest ? std::string{} : prog_guest};
             ptrs.push_back(p_prog);            // the program (guest path)
             // --overwrite "*" goes before the guest's own arguments: yay ends its
             // with "--", and anything after that is a package name to pacman
@@ -3087,7 +3248,7 @@ public:
         lay(p_interp, interp_host);
         if (keep) lay(p_opt, kArgv0);
         for (std::size_t i = 0; i < nprefix; ++i) lay(p_prefix[i], prefix[i]);
-        lay(p_prog, prog_guest);
+        lay(p_prog, named);
         for (std::size_t i = 0; i < extra_args.size(); ++i) lay(p_extra[i], extra_args[i]);
         if (p_stub) { lay(p_stub, stub); lay(p_mark, kMark); }
         if (both) lay(p_host, prog_host);
@@ -3764,6 +3925,9 @@ public:
         });
     }
 
+    // What the sendmsg being served says of its sender, in the guest's words.
+    [[nodiscard]] const std::optional<abi::wire::Ucred>& sent_creds() const noexcept { return sent_creds_; }
+    std::optional<abi::wire::Ucred> sent_creds_;
     // Walk sendmsg's control buffer for SCM_CREDENTIALS and replace the
     // guest's {pid, uid, gid} with the host task's, remembering the guest
     // bytes so they can be put back after the call. Root in the guest may
@@ -3788,12 +3952,14 @@ public:
                 std::uint64_t w0 = 0, w1 = 0;
                 const std::uint64_t at = ctl + off + 16;
                 if (!peek(at, w0) || !peek(at + 8, w1)) return;
-                const auto gp = static_cast<std::int32_t>(static_cast<std::uint32_t>(w0));
+                const std::int32_t gp = global_pid(known_gpid_of(host_tgid_of(w)), static_cast<std::int32_t>(static_cast<std::uint32_t>(w0)));
                 const ::pid_t hp = host_tgid_of(host_tid_of(gp) > 0 ? host_tid_of(gp) : w);
                 const auto hu = static_cast<std::uint64_t>(::getuid());
                 const auto hg = static_cast<std::uint64_t>(::getgid());
                 const std::uint64_t n0 = static_cast<std::uint32_t>(hp) | (hu << 32);
                 const std::uint64_t n1 = (w1 & ~0xffffffffull) | hg;
+                sent_creds_ = abi::wire::Ucred{static_cast<std::int32_t>(static_cast<std::uint32_t>(w0)),
+                                               static_cast<std::uint32_t>(w0 >> 32), static_cast<std::uint32_t>(w1)};
                 ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at), reinterpret_cast<void*>(n0));
                 ::ptrace(PTRACE_POKEDATA, w, reinterpret_cast<void*>(at + 8), reinterpret_cast<void*>(n1));
                 t.on_exit = [w, at, w0, w1](std::int64_t) {
@@ -4757,6 +4923,8 @@ private:
                 // wait4 still needs to translate this reaped pid.
                 legacy_forget(w);
                 ig_late_.erase(w);
+                filters_.erase(w);
+                sys_actions_.erase(w);
                 if (tgid_cache_.count(w) && tgid_cache_[w] == w) ig_reaped(w);
                 announced_.erase(w);
                 const bool counted = tasks_.erase(w) != 0;   // see next()
@@ -4789,6 +4957,7 @@ private:
                     exited_early_.erase(child);
                 }
                 if (lean_.count(w)) lean_.insert(child);
+                if (np) filters_inherit(w, child);
                 release_newborn(child);
                 const bool is_thread = np && event == PTRACE_EVENT_CLONE &&
                                        tgid_of(child) == host_tgid_of(w);
@@ -4823,6 +4992,7 @@ private:
                 tasks_[w] = Task{};
                 if (!stub_started(w) && execfn_arg_.count(host_tgid_of(w)) && stack.sp) name_execfn(w, stack.sp, &stack);
                 ig_execed(host_tgid_of(w));
+                sys_actions_.erase(host_tgid_of(w));
                 gt_on_exec(w);
                 return true;
             }
@@ -4832,7 +5002,7 @@ private:
                 // still receives it — but on the NEXT resume, after we've read
                 // the result and (for a redirect) any post_exit patch has run.
                 if (held_sig) tasks_[w].pending_sig = held_sig;
-                if (host_filters()) answer_refused_step(w);
+                if (host_filters() || filters_.count(w)) answer_refused_step(w);
                 return true;
             }
             // A real signal arrived while we were stepping the rewritten path
@@ -4892,7 +5062,7 @@ private:
         if (g <= 0 || g == si.si_pid) return;
         // as the receiver's pid namespace numbers it (0 from outside)
         si.si_pid = local_pid(known_gpid_of(host_tgid_of(w)), g);
-        if (si.si_code == SI_MESGQ && guest_ids_of_) si.si_uid = guest_ids_of_(g).first;
+        if (si.si_code == SI_MESGQ && guest_ids_of_) si.si_uid = guest_ids_of_(g, g).first;
         ::ptrace(PTRACE_SETSIGINFO, w, 0, &si);
     }
 
@@ -5059,11 +5229,18 @@ private:
 
     std::string path_;
     std::vector<std::string> argv_;
+    bool by_loader_{false};
+public:
+    // The program is started as `LOADER PROGRAM args`: it is PROGRAM's name it
+    // is to be told (name_execfn). `lx ls` in Ubuntu 26.04, whose ls goes by
+    // that, was an "unknown program 'ld-linux-x86-64.so'".
+    void set_by_loader(bool on) noexcept { by_loader_ = on; }
+private:
     std::vector<std::string> envp_;
     std::string root_;
     std::function<void()> pre_exec_;   // child hook (post-fork, pre-execve)
     std::vector<ProcEvent> proc_events_;
-    std::function<std::pair<std::uint32_t, std::uint32_t>(std::int32_t)> guest_ids_of_;
+    std::function<std::pair<std::uint32_t, std::uint32_t>(std::int32_t, std::int32_t)> guest_ids_of_;
     std::function<std::int32_t(std::int32_t, std::int32_t)> pid_to_local_, pid_to_global_;
     // guest process groups that also exist on the host (setpgid mirrored)
     std::unordered_set<std::int32_t> host_groups_;

@@ -18,10 +18,16 @@ cat > "$d/t.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
+#include <sys/un.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static int fails;
@@ -108,6 +114,211 @@ static void by_fd(void) {
     snprintf(p, sizeof p, "/proc/self/fd/%d", gone);
     OK(!chmod(p, 0755) && !stat("/tmp/twin", &s) && (s.st_mode & 0777) == 0600 && !fstat(gone, &s) && (s.st_mode & 0777) == 0755);
 }
+/* one file, three names: its mode and owner are one, set through any of them */
+static void linked(void) {
+    struct stat s;
+    OK(!mkdir("/tmp/ln", 0755));
+    const int f = open("/tmp/ln/a;1", O_CREAT | O_EXCL | O_WRONLY, 0200);
+    OK(f >= 0 && !link("/tmp/ln/a;1", "/tmp/ln/b;1") && !link("/tmp/ln/a;1", "/tmp/ln/c"));
+    OK(!rename("/tmp/ln/a;1", "/tmp/ln/a") && !fchown(f, 7, 8) && !fchmod(f, 0640) && !rename("/tmp/ln/b;1", "/tmp/ln/b"));
+    for (const char* n = "abc"; *n; n++) {
+        char p[16];
+        snprintf(p, sizeof p, "/tmp/ln/%c", *n);
+        OK(!stat(p, &s) && (s.st_mode & 07777) == 0640 && s.st_uid == 7 && s.st_gid == 8);
+    }
+    OK(!chmod("/tmp/ln/b", 0444) && !stat("/tmp/ln/c", &s) && (s.st_mode & 07777) == 0444);
+    OK(!unlink("/tmp/ln/c") && close(open("/tmp/ln/c", O_CREAT | O_WRONLY, 0600)) == 0 && !chmod("/tmp/ln/a", 0755));
+    OK(!stat("/tmp/ln/c", &s) && (s.st_mode & 07777) == 0600);
+}
+/* a program started through a link has its own directory for $ORIGIN */
+static void origin(void) {
+    int w;
+    pid_t p = fork();
+    if (!p) { execl("/fps/link/o", "a name", (char*)0); _exit(9); }
+    OK(waitpid(p, &w, 0) == p && w == 0);
+}
+/* a file mounted and then removed is still there where it is mounted (bwrap --ro-bind-data) */
+static void removed_source(void) {
+    char b[16] = {0};
+    struct stat s;
+    OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
+    for (int i = 0; i < 2; i++) {
+        int f = open("/tmp/data", O_CREAT | O_EXCL | O_RDWR, 0600);
+        OK(f >= 0 && write(f, i ? "second" : "first!", 6) == 6 && !fchmod(f, 0444) && !close(f));
+        const char* at = i ? "/tmp/b" : "/tmp/a";
+        close(open(at, O_CREAT | O_RDWR, 0644));
+        OK(!mount("/tmp/data", at, 0, MS_BIND, 0) && !mount("none", at, 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0));
+        OK(!unlink("/tmp/data"));
+        ERR(stat("/tmp/data", &s), ENOENT);
+    }
+    int f = open("/tmp/a", O_RDONLY);
+    OK(f >= 0 && read(f, b, 6) == 6 && !strcmp(b, "first!") && !fstat(f, &s) && (s.st_mode & 07777) == 0444);
+    f = open("/tmp/b", O_RDONLY);
+    OK(f >= 0 && read(f, b, 6) == 6 && !strcmp(b, "second"));
+    OK(!umount2("/tmp/a", MNT_DETACH) && !stat("/tmp/a", &s) && s.st_size == 0);
+    /* the same by a user, for whom it has an owner */
+    int w;
+    pid_t p = fork();
+    if (!p) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        f = open("/tmp/mine", O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (f < 0 || write(f, "mine", 4) != 4) _exit(2);
+        _exit(0);
+    }
+    OK(waitpid(p, &w, 0) == p && w == 0);
+    close(open("/tmp/c", O_CREAT | O_RDWR, 0644));
+    OK(!mount("/tmp/mine", "/tmp/c", 0, MS_BIND, 0) && !unlink("/tmp/mine"));
+    p = fork();
+    if (!p) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        memset(b, 0, sizeof b);
+        f = open("/tmp/c", O_RDONLY);
+        _exit(f < 0 || read(f, b, 4) != 4 || strcmp(b, "mine") || fstat(f, &s) || s.st_uid != 1000);
+    }
+    OK(waitpid(p, &w, 0) == p && w == 0);
+}
+/* the same where the root is a tmpfs by then, as bwrap's is */
+static void removed_below_a_new_root(void) {
+    struct stat s;
+    int w;
+    OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
+    OK(!mkdir("/tmp/old", 0755) && !syscall(SYS_pivot_root, "/tmp", "/tmp/old") && !chdir("/"));
+    pid_t p = fork();
+    if (!p) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        const int f = open("/mine", O_CREAT | O_EXCL | O_RDWR, 0600);
+        _exit(f < 0 || write(f, "mine", 4) != 4);
+    }
+    OK(waitpid(p, &w, 0) == p && w == 0);
+    close(open("/c", O_CREAT | O_RDWR, 0644));
+    OK(!mount("/mine", "/c", 0, MS_BIND, 0) && !unlink("/mine") && !stat("/c", &s) && s.st_uid == 1000 && s.st_size == 4);
+    p = fork();
+    if (!p) _exit(setgid(1000) || setuid(1000) || open("/c", O_RDONLY) < 0);
+    OK(waitpid(p, &w, 0) == p && w == 0);
+}
+/* a filter of the program's own that answers a call with a signal, for its
+   handler to do the call: how Firefox's sandbox opens files */
+static volatile int trapped, told;
+static void on_sys(int sig, siginfo_t* si, void* ctx) {
+    ucontext_t* const u = ctx;
+    (void)sig;
+    trapped++;
+    told = si->si_errno;
+    const long say = si->si_syscall == SYS_openat ? 4242 : -EXDEV;
+#if defined(__x86_64__)
+    u->uc_mcontext.gregs[REG_RAX] = say;
+#else
+    u->uc_mcontext.regs[0] = say;
+#endif
+}
+static void* asks(void* a) { return (void*)(syscall(SYS_openat, AT_FDCWD, "/etc/passwd", O_RDONLY) == 4242 ? 0L : 1L); }
+static void own_filter(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mkdirat, 2, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 7),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOTBLK),
+    };
+    struct sock_fprog p = {sizeof f / sizeof *f, f};
+    struct sigaction sa = {.sa_sigaction = on_sys, .sa_flags = SA_SIGINFO | SA_NODEFER};
+    pthread_t t;
+    void* bad = (void*)1;
+    int w;
+    alarm(20);      /* (made again for ever, before) */
+    OK(!sigaction(SIGSYS, &sa, 0) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p));
+    OK(syscall(SYS_openat, AT_FDCWD, "/etc/passwd", O_RDONLY) == 4242 && trapped == 1 && told == 7);
+    ERR(syscall(SYS_getppid), EXDEV);
+    ERR(syscall(SYS_mkdirat, AT_FDCWD, "/tmp/never", 0755), ENOTBLK);
+    OK(getpid() > 0 && trapped == 2);
+    OK(!pthread_create(&t, 0, asks, 0) && !pthread_join(t, &bad) && !bad && trapped == 3);
+    const pid_t k = fork();
+    if (!k) _exit(asks(0) != 0 || trapped != 4);
+    OK(waitpid(k, &w, 0) == k && w == 0);
+}
+/* the handler for that signal is still there after a call the host refuses
+   (LINUXITY_TEST_HOST_REFUSES), made with everything blocked, as glibc starts
+   its threads: the kernel takes it away then */
+static void keeps_handler(void) {
+#if defined(__x86_64__)
+    static const long calls[] = {SYS_access, SYS_getpgrp, SYS_dup2};
+#else
+    static const long calls[] = {SYS_set_robust_list, SYS_rseq, SYS_setfsuid};
+#endif
+    struct sigaction sa = {.sa_sigaction = on_sys, .sa_flags = SA_SIGINFO}, now;
+    sigset_t all, m;
+    sigfillset(&all);
+    for (int i = 0; i < 3; i++) {
+        OK(!sigaction(SIGSYS, &sa, 0) && !sigprocmask(SIG_SETMASK, &all, 0));
+        syscall(calls[i], 0L, 0L, 0L, 0L);
+        OK(!sigaction(SIGSYS, 0, &now) && now.sa_sigaction == on_sys);
+        OK(!sigprocmask(SIG_SETMASK, 0, &m) && sigismember(&m, SIGSYS));
+    }
+}
+/* /proc/<pid>/root: what that process has mounted, not the caller; and from
+   a user namespace there is no looking into one outside */
+static void other_root(void) {
+    int up[2], hold[2], w;
+    char p[64], b[8] = {0};
+    struct stat s;
+    OK(!pipe(up) && !pipe(hold));
+    const pid_t k = fork();
+    if (!k) {
+        close(hold[1]);
+        if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) || mount("t", "/tmp", "tmpfs", 0, 0) || mkdir("/tmp/in", 0755)) _exit(1);
+        const int f = open("/tmp/in/there", O_CREAT | O_RDWR, 0644);
+        if (write(f, "seen", 4) != 4 || chdir("/tmp/in")) _exit(2);
+        write(up[1], "x", 1);
+        _exit(read(hold[0], b, 1) != 0);
+    }
+    close(hold[0]);
+    OK(read(up[0], b, 1) == 1);
+    snprintf(p, sizeof p, "/proc/%d/root", k);
+    const int r = open(p, O_RDONLY | O_DIRECTORY);
+    const int f = openat(r, "tmp/in/there", O_RDONLY);
+    OK(r >= 0 && f >= 0 && read(f, b, 4) == 4 && !strcmp(b, "seen"));
+    ERR(stat("/tmp/in/there", &s), ENOENT);
+    snprintf(p, sizeof p, "/proc/%d/cwd/there", k);
+    OK(!stat(p, &s) && s.st_size == 4);
+    snprintf(p, sizeof p, "/proc/%d/root/tmp/in/there", k);
+    OK(!stat(p, &s) && s.st_size == 4);
+    const pid_t o = fork();
+    if (!o) _exit(unshare(CLONE_NEWUSER) || open(p, O_RDONLY) >= 0);
+    OK(waitpid(o, &w, 0) == o && w == 0);
+    close(hold[1]);
+    OK(waitpid(k, &w, 0) == k && w == 0);
+}
+/* a socket through a link to where it is mounted, as in Flatpak's sandbox */
+static void linked_socket(void) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX, .sun_path = "/tmp/real"}, l = {.sun_family = AF_UNIX, .sun_path = "/tmp/run/user/s"};
+    OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
+    OK(!mkdir("/tmp/run", 0755) && !mkdir("/tmp/run/user", 0755) && !mkdir("/tmp/run/other", 0755));
+    const int s = socket(AF_UNIX, SOCK_STREAM, 0), c = socket(AF_UNIX, SOCK_STREAM, 0), d = socket(AF_UNIX, SOCK_STREAM, 0);
+    OK(!bind(s, (struct sockaddr*)&a, sizeof a) && !listen(s, 4));
+    close(open("/tmp/run/other/s", O_CREAT | O_RDWR, 0644));
+    OK(!mount("/tmp/real", "/tmp/run/other/s", 0, MS_BIND, 0) && !symlink("../other/s", "/tmp/run/user/s"));
+    OK(!connect(c, (struct sockaddr*)&l, sizeof l));
+    OK(!unlink("/tmp/run/user/s") && !symlink("../other/none", "/tmp/run/user/s"));
+    ERR(connect(d, (struct sockaddr*)&l, sizeof l), ENOENT);
+}
+/* shared memory opened again by its fd, to read: Firefox's processes hand it
+   to each other so (also where the host lets nobody open one again) */
+static void memory_again(void) {
+    char p[64];
+    const int m = memfd_create("shared", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    OK(m >= 0 && !ftruncate(m, 4096) && pwrite(m, "seen", 5, 0) == 5);
+    snprintf(p, sizeof p, "/proc/self/fd/%d", m);
+    const int r = open(p, O_RDONLY | O_CLOEXEC), k = open(p, O_RDONLY);
+    OK(r >= 0 && r != m && k >= 0 && k != r);
+    OK((fcntl(r, F_GETFD) & FD_CLOEXEC) && !(fcntl(k, F_GETFD) & FD_CLOEXEC));
+    OK(!fcntl(m, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) && (fcntl(r, F_GET_SEALS) & F_SEAL_SHRINK));
+    const char* at = mmap(0, 4096, PROT_READ, MAP_SHARED, r, 0);
+    OK(at != MAP_FAILED && !strcmp(at, "seen"));
+    close(m);
+    OK(!strcmp(at, "seen") && lseek(r, 0, SEEK_END) == 4096);
+}
 static void proc_elsewhere(void) {
     char p[64], l[256] = {0};
     OK(!unshare(CLONE_NEWNS) && !mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) && !mount("t", "/tmp", "tmpfs", 0, 0));
@@ -115,6 +326,20 @@ static void proc_elsewhere(void) {
     OK(!mount("/", "/tmp/old", 0, MS_BIND | MS_REC, 0) && !mount("/usr", "/tmp/usr", 0, MS_BIND | MS_REC, 0));
     snprintf(p, sizeof p, "/tmp/old/proc/self/fd/%d", open("/tmp/usr", O_PATH));
     OK(readlink(p, l, 255) > 0 && !strcmp(l, "/tmp/usr"));
+    /* a limit of a user namespace's own, set through there: bwrap --disable-userns */
+    pid_t k = fork();
+    if (!k) {
+        if (unshare(CLONE_NEWUSER)) _exit(1);
+        const int f = open("/tmp/old/proc/sys/user/max_user_namespaces", O_RDWR);
+        if (f < 0 || write(f, "1", 1) != 1 || close(f)) _exit(2);
+        if (unshare(CLONE_NEWUSER)) _exit(3);
+        const pid_t n = fork();
+        if (!n) _exit(unshare(CLONE_NEWUSER) == 0 || errno != ENOSPC);
+        int w;
+        _exit(waitpid(n, &w, 0) == n && w == 0 ? 0 : 4);
+    }
+    int w;
+    OK(waitpid(k, &w, 0) == k && w == 0);
 }
 int main(int argc, char** argv) {
     if (argc > 1) return strcmp((char*)getauxval(AT_EXECFN), "/fps/t") != 0;
@@ -136,12 +361,29 @@ int main(int argc, char** argv) {
     in_child(proc_elsewhere);
     in_child(own_name);
     in_child(by_fd);
+    in_child(memory_again);
+    in_child(removed_source);
+    in_child(removed_below_a_new_root);
+    in_child(linked_socket);
+    in_child(own_filter);
+    in_child(keeps_handler);
+    in_child(other_root);
+    in_child(linked);
+    in_child(origin);
     puts(fails ? "answers: failed" : "answers: all good");
     return fails != 0;
 }
 EOF
 cc -O1 -w -pthread -o "$d/t" "$d/t.c" || exit 2
+mkdir -p "$d/o/bin" "$d/o/lib" "$d/link"
+echo 'int f(void) { return 0; }' > "$d/f.c"
+printf '%s\n' '#include <string.h>' 'int f(void);' \
+    'int main(int c, char** v) { return f() || strcmp(v[0], "a name"); }' > "$d/m.c"
+cc -shared -fPIC -o "$d/o/lib/libf.so" "$d/f.c" && cc -o "$d/o/bin/o" "$d/m.c" -L"$d/o/lib" -lf -Wl,-rpath,'$ORIGIN/../lib' &&
+    ln -s ../o/bin/o "$d/link/o" || exit 2
 u=$(mktemp -d)
 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t; rc=$?
+LINUXITY_TEST_HOST_REFUSES=1 LINUXITY_NO_DSO_PATCH=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t || rc=1
+LINUXITY_TEST_NO_MEMFD_REOPEN=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t || rc=1
 rm -rf "$d" "$u"
 exit $rc

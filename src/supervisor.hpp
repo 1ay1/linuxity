@@ -70,6 +70,7 @@ struct Launch {
     std::string exec_path;
     std::vector<std::string> argv;
     std::string error;
+    bool by_loader{false};      // exec_path is argv[1]'s loader
 };
 
 // What main.cpp hands the supervisor: the pieces of its own setup.
@@ -551,7 +552,7 @@ private:
             if (tty) (void)::ioctl(0, TIOCSCTTY, 0);
         };
         std::lock_guard g{k_.mutex()};
-        const auto [host, gpid] = trap_.spawn(l.exec_path, l.argv, envp, h_.pre_exec, setup);
+        const auto [host, gpid] = trap_.spawn(l.exec_path, l.argv, envp, h_.pre_exec, setup, l.by_loader);
         close_fds();
         if (devnull >= 0) ::close(devnull);
         if (host < 0) { why = std::string{"fork failed: "} + std::strerror(errno); return 0; }
@@ -934,7 +935,15 @@ private:
     // It only listens until a program connects; see src/guest/linuxity-x11.c.
     static constexpr const char* kX11 = "x11";
     void add_x11() {
-        if (!o_.own_display || services_.count(kX11)) return;
+        if (services_.count(kX11)) return;
+        // What is mounted below /run/linuxity is there to be opened, but the
+        // directories on the way were not there to be seen: bwrap looks at
+        // each, and Flatpak found no display to give its programs.
+        {
+            std::lock_guard g{k_.mutex()};
+            if (const std::string up = k_.files().upper_path_of("/run/linuxity"); !up.empty())
+                for (const char* d : {"/bin", "/display"}) (void)env::mkdirs(up + d);
+        }
         const std::string bin = o_.run_dir + "/bin";
         if (helpers_path_.empty()) {            // (no bridge: the directory is still to be made)
             if (!env::mkdirs(bin)) return;
@@ -942,12 +951,13 @@ private:
             k_.files().mount_host("/run/linuxity/bin", bin);
             helpers_path_ = "/run/linuxity/bin";
         }
+        const std::string gui = bin + "/linuxity-gui";
+        if (!env::write_file_atomic(gui, env::gui_script()) || ::chmod(gui.c_str(), 0755) != 0) return;
+        if (!o_.own_display) return;
         const std::string_view blob{reinterpret_cast<const char*>(lx_x11_blob),
                                     static_cast<std::size_t>(lx_x11_blob_end - lx_x11_blob)};
         const std::string helper = bin + "/linuxity-x11";
         if (!env::write_file_atomic(helper, blob) || ::chmod(helper.c_str(), 0755) != 0) return;
-        const std::string gui = bin + "/linuxity-gui";
-        if (!env::write_file_atomic(gui, env::gui_script()) || ::chmod(gui.c_str(), 0755) != 0) return;
         Svc sv;
         sv.cfg.name = kX11;
         sv.cfg.user = "root";       // it installs Xwayland where there is none

@@ -86,7 +86,8 @@ inline constexpr std::string_view kUbuntuSetup =
     // run again, and that is a third of an install's time on a phone)
     "{ lx_pkg_sync && lx_say 'installing apt-utils and man-db' && "
     "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
-    "-o Dpkg::Options::=--force-unsafe-io -o Dpkg::Use-Pty=0 apt-utils man-db $LX_WITH; } || "
+    "-o Dpkg::Options::=--force-unsafe-io -o Dpkg::Use-Pty=0 apt-utils man-db ca-certificates $LX_WITH && "
+    "{ ! lx_no_snaps || lx_pkg_sync; }; } || "
     "lx_offline 'apt update'";
 
 // Arch (and Arch Linux ARM): lx_pkg_sync sets the mirror and keyring, then

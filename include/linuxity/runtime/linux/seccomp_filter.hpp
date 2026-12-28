@@ -478,6 +478,11 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JEQ, 33, trace, next);
     test(BPF_JEQ, 27, trace, next);
     test(BPF_JEQ, 50, trace, allow);
+    // UNTRAPPED(rt_sigaction,13): trapped here by argument, only for SIGSYS,
+    // whose handler a refusal of the host's can take away (keep_sys_handler).
+    test(BPF_JEQ, num(abi::Sysno::rt_sigaction), next, over(2));
+    load(arg(0));
+    test(BPF_JEQ, SIGSYS, trace, allow);
     // UNTRAPPED(clock_gettime,228): trapped here by argument, only for a
     // process's or thread's CPU clock: its id has the pid in it, and is
     // negative.

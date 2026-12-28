@@ -681,6 +681,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
         for (std::size_t j = 1; j < gargv.size(); ++j)
             child_argv.push_back(gargv[j]);
         exec_path = interp_host;
+        out.by_loader = true;
     }
 
     // A top-level pacman transaction gets `--overwrite "*"` (same rationale
@@ -734,6 +735,7 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
             abi::creds::note_set_ids(*k.procs().find_mut(1), k.files(), abs, pc.host_path);
     }
     runtime::PtraceTrap trap{first.exec_path, first.argv, genvp, {}, pre_exec};
+    trap.set_by_loader(first.by_loader);
 
     // PtraceTrap is BOTH the trap backend and the guest-memory accessor
     // (it shares the child's real pages via process_vm_readv/writev).
@@ -751,9 +753,12 @@ int lx::cli::host_run(lx::cli::Options& o, int argc, char** argv) {
     k.procs().set_guest_resolver([&trap](std::int32_t h) { return static_cast<int>(trap.guest_pid_of_host(h)); });
     k.procs().set_tracer_resolver([&trap](std::int32_t g) { return trap.guest_trace_info(g); });
     cli::wire_mounts(k);
-    trap.set_guest_ids([&k](std::int32_t g) {
-        const auto* p = k.procs().find(g);
-        return p ? std::pair{p->uids[1], p->gids[1]} : std::pair<std::uint32_t, std::uint32_t>{0, 0};
+    // (as `viewer` numbers them, in its user namespace)
+    trap.set_guest_ids([&k](std::int32_t viewer, std::int32_t g) {
+        auto ids = k.procs().ids_even_gone(g);
+        if (const auto un = k.procs().ns_of(viewer)[kernel::NsKind::user])
+            ids = {k.procs().ns().to_ns(un, ids.first, false), k.procs().ns().to_ns(un, ids.second, true)};
+        return ids;
     });
     wire_pid_view(trap, k);
 

@@ -22,6 +22,7 @@
 // transformation on top of it — it never mentions ptrace, memfd, or hostfs.
 #pragma once
 
+#include "linuxity/host/tmpdir.hpp"
 #include "linuxity/abi/wire/path.hpp"
 #include "linuxity/abi/wire/dirent64.hpp"
 #include "linuxity/abi/result.hpp"
@@ -1622,6 +1623,33 @@ public:
         };
         if (mt_.sweep_ns(in_use)) ++layout_version_;
     }
+    // The guest removes the name of a file that a mount of its shows: to the
+    // kernel the file lives on in the mount, and ours are of names. So it is
+    // put aside till the last of them is gone. (bwrap --ro-bind-data makes a
+    // file, mounts it and removes it: all Flatpak gives its programs so, the
+    // loader's cache and /etc/passwd among it, was not there.) False: it is
+    // no such file, or could not be moved.
+    [[nodiscard]] bool keep_mounted(const std::string& host) {
+#if defined(__linux__)
+        struct ::stat st{};
+        if (!mt_.shows(host) || ::lstat(host.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return false;
+        std::string dir = host::tmp_path("linuxity-tmpfs-" + std::to_string(::getpid()) + "-XXXXXX");
+        if (!::mkdtemp(dir.data())) return false;
+        const std::string to = dir + "/file";
+        if (::rename(host.c_str(), to.c_str()) != 0) { (void)::rmdir(dir.c_str()); return false; }
+        const std::string scratch{MetaStore::kScratch};
+        meta_.rename_key(scratch + host, scratch + to);
+        mt_.show_instead(host, to, std::shared_ptr<void>(nullptr, [dir, owner = ::getpid()](void*) {
+            std::error_code ec;
+            if (::getpid() == owner) std::filesystem::remove_all(dir, ec);
+        }));
+        ++layout_version_;
+        return true;
+#else
+        (void)host;
+        return false;
+#endif
+    }
     // A filesystem of its own: a scratch dir (tmpfs), which goes with the last
     // mount of it, or a copy of the one linuxity serves at `origin` (proc).
     [[nodiscard]] Tree new_scratch(std::string host_dir, std::string fstype, std::string source) {
@@ -1738,6 +1766,25 @@ public:
         (void)changed(Errno::ok);
         return mt_.keep_detached(std::move(t));
     }
+    // The root of mount namespace `ns` as a path of the caller's, whichever
+    // that is in: a copy of its mounts, kept while some fd is on it and made
+    // anew when any mount has changed. (/proc/<pid>/root. Flatpak's portal
+    // reads who is asking from there; shown the caller's own mounts instead,
+    // it found nobody.)
+    [[nodiscard]] std::string view_of_ns(std::uint64_t ns) {
+        if (ns_view_.ns == ns && ns_view_.version == layout_version_ && !ns_view_.root.empty()) return ns_view_.root;
+        const std::uint64_t was = mt_.selected();
+        mt_.select(ns);
+        Tree t = mt_.clone_tree("/", true, "/");
+        mt_.select(was);
+        if (t.empty()) return {};
+        for (Mount& m : t) m.shared = m.master = 0;     // (nothing is to spread to it)
+        ns_view_.root = keep_detached(std::move(t));
+        ns_view_.ns = ns;
+        ns_view_.version = layout_version_;
+        return ns_view_.root;
+    }
+    struct NsView { std::uint64_t ns{0}, version{0}; std::string root{}; } ns_view_;
     void sweep_detached() {
         if (!mt_.any_detached()) return;
         std::set<std::string, std::less<>> held;
@@ -2564,6 +2611,12 @@ public:
         for (const auto& m : mt_.list()) {
             const std::string_view b{m.host_base};
             if (b.substr(b.rfind('/') + 1).starts_with("linuxity-tmp") && under(host, b)) return true;
+#if defined(__linux__)
+            // (or only a part of one is mounted: a file bwrap was handed, its
+            // own tmpfs long unmounted)
+            static const std::string ours = host::tmp_path("linuxity-tmp");
+            if (m.guest && b.starts_with(ours) && under(host, b)) return true;
+#endif
         }
         return false;
     }

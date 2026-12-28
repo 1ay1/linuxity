@@ -297,7 +297,11 @@ public:
     // from `from` to `to` (overwriting `to`'s prior record if present).
     void rename(const std::string& from_path, const std::string& to_path) {
         std::string from_buf, to_buf;
-        const std::string &from = named(from_path, from_buf), &to = named(to_path, to_buf);
+        const std::string from = named(from_path, from_buf), to = named(to_path, to_buf);
+        rename_key(from, to);
+    }
+    // ...by the names they are on record under, whatever root the caller has.
+    void rename_key(const std::string& from, const std::string& to) {
         if (from == to) return;
         catch_up();
         // A directory takes everything under it along: every record whose

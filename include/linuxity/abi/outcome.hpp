@@ -293,6 +293,9 @@ struct ExecInterp {
     // Where this loader must not be run as a program, but be mapped with the
     // program (exec_stub_abi.h, LX_EXEC_STUB_BOTH): the program's host path.
     std::string prog_host{};
+    // With keep_argv0: what the loader is to open, where prog_guest is a link
+    // to it. The program is told prog_guest (AT_EXECFN) all the same.
+    std::string load_as{};
 
     ExecInterp(int pa, std::string ih, std::string pg)
         : path_arg{pa}, interp_host{std::move(ih)}, prog_guest{std::move(pg)} {}

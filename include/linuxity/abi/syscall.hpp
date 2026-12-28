@@ -1315,6 +1315,9 @@ private:
                 if (dns_redirect(r.arg[4], r.arg[5])) return fwd();
                 return do_send_un(r, r.arg[4], r.arg[5], UAddr{});
             case Sysno::sendmsg:
+#if defined(__linux__)
+                if (const Errno e = sent_creds_allowed(); e != Errno::ok) return eno(e);
+#endif
                 if (!nl_socks_.empty()) {
                     // msghdr: name, namelen, iov, iovlen; one iovec is enough
                     const std::uint64_t iov = get_u64(r.arg[1] + 16);
@@ -1937,6 +1940,26 @@ private:
         } else {
             return fwd();
         }
+    }
+
+    // ptrace_may_access(PTRACE_MODE_READ), which /proc/<pid>/root and cwd ask:
+    // the same user, or the capability; and in a user namespace that is the
+    // caller's or below it. From inside a sandbox there is no looking out.
+    [[nodiscard]] bool may_look_into(std::int32_t pid) {
+        const auto* t = k_.procs().find(pid);
+        const auto& m = me();
+        if (!t) return false;
+        const std::uint64_t mine = m.ns[kernel::NsKind::user];
+        bool below = mine == 0;
+        for (std::uint64_t n = t->ns[kernel::NsKind::user]; !below && n;) {
+            below = n == mine;
+            const auto* const u = k_.procs().ns().user_ns(n);
+            n = u ? u->parent : 0;
+        }
+        if (!below) return false;
+        if (creds::capable(m, 19 /*CAP_SYS_PTRACE*/)) return true;
+        const auto all = [](const auto& ids, std::uint32_t id) { return ids[0] == id && ids[1] == id && ids[2] == id; };
+        return all(t->uids, m.uids[1]) && all(t->gids, m.gids[1]);
     }
 
     // ptrace_may_access(PTRACE_MODE_ATTACH): may the caller trace, or read and
@@ -3161,6 +3184,17 @@ private:
         if (s2 == std::string::npos && !follow_leaf) return abs;
         std::string tgt = proc_symlink_target(link);
         if (tgt.empty() || tgt.front() != '/') return abs;
+        // of a process with mounts of its own: there, not here
+        if (const auto who = link.substr(6, s1 - 6); !link.ends_with("/exe") && who != "self" && who != "thread-self") {
+            const std::int32_t pid = global_of_view(atoi_safe(who));
+            const std::uint64_t ns = k_.procs().ns_of(pid)[kernel::NsKind::mnt];
+            if (pid != ids().pid && k_.procs().has(pid) && ns != me().ns[kernel::NsKind::mnt]) {
+                if (!may_look_into(pid)) return abs;
+                const std::string at = k_.files().view_of_ns(ns);
+                if (at.empty()) return abs;
+                tgt = tgt == "/" ? at : at + tgt;
+            }
+        }
         if (s2 != std::string::npos) tgt += abs.substr(s2);
         return kernel::FileNamespace::normalize(tgt);
     }
@@ -3354,6 +3388,9 @@ private:
             if (const Errno e = dot_prefix_error(r, path_arg, at); e != Errno::ok)
                 return eno(e);
         std::string abs = walked ? resolve_raw(r, *walked, at) : resolve_arg(r, path_arg, at);
+        if (!wire::has_for(arch_, flags, wire::OpenFlag::nofollow) && !wire::has_for(arch_, flags, wire::OpenFlag::path))
+            if (const int fd = magic_fd_of(abs); fd >= 0)
+                if (auto again = reopen_memfd(fd, flags)) return std::move(*again);
         if constexpr (requires { mem_.host_tid_of(0); })
             if (!wire::has_for(arch_, flags, wire::OpenFlag::nofollow))
                 if (auto ns = open_ns_file(abs, flags, path_arg)) return std::move(*ns);
@@ -3644,7 +3681,10 @@ private:
             if (!host::has_dev_full() && vpw.ends_with("/full"))
                 if (const auto dev = k_.files().produce(vpw); dev && dev->chr == 0x107) return full_open(vpw, flags, path_arg);
 #endif
-            if (((flags & 3) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && !virtual_is_writable(vpw))
+            // (by procfs' own name for it: bwrap writes its limits through the
+            // /proc of the root it has left, /oldroot/proc)
+            const std::string own = vpw.starts_with("/proc/") ? vpw : k_.files().produced_as(vpw);
+            if (((flags & 3) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && !virtual_is_writable(vpw) && !virtual_is_writable(own))
                 return eno(Errno::eacces);
             if ((flags & 3) != 1 /*not O_WRONLY*/ && virtual_is_write_only(vpw))
                 return eno(Errno::eacces);
@@ -3686,14 +3726,18 @@ private:
                             pending_map_ = {global_of_view(pid), leaf + 1};
                     }
             }
-            if (for_write && (vp == "/proc/sys/kernel/hostname" || vp == "/proc/sys/kernel/domainname")) {
+            if (for_write && (own == "/proc/sys/kernel/hostname" || own == "/proc/sys/kernel/domainname")) {
                 // needs CAP_SYS_ADMIN, like sethostname
                 if (!creds::capable(me(), 21)) return eno(Errno::eacces);
-                pending_map_ = {ids().pid, vp.ends_with("hostname") ? "hostname" : "domainname"};
+                pending_map_ = {ids().pid, own.ends_with("hostname") ? "hostname" : "domainname"};
             }
-            if (for_write && sysctl_is_kept(vp)) {
-                if (me().uids[1] != 0) return eno(Errno::eacces);
-                pending_map_ = {ids().pid, "sysctl:" + vp};
+            if (for_write && sysctl_is_kept(own)) {
+                // (in a user namespace of its own a program is root there by
+                // what it may do; bwrap sets the limit to 1 in its new one)
+                const std::uint64_t un = me().ns[kernel::NsKind::user];
+                const bool theirs = un && own.starts_with("/proc/sys/user/");
+                if (theirs ? !creds::capable(me(), 24 /*CAP_SYS_RESOURCE*/) : me().uids[1] != 0) return eno(Errno::eacces);
+                pending_map_ = {ids().pid, "sysctl:" + kernel::ProcessTable::sysctl_in(own, un)};
             }
             // A map is written once, and setgroups can't be allowed again
             // after "deny" or denied after the gid map: the kernel refuses
@@ -4374,6 +4418,8 @@ private:
                         if constexpr (requires { mem_.cwd_of_pid(pid); })
                             if (pid != id.pid)
                                 if (std::string c = mem_.cwd_of_pid(pid); !c.empty()) return c;
+                        if (pid != id.pid)
+                            if (const std::string c{k_.files().cwd_of(pid)}; !c.empty()) return c;
                         return std::string{k_.files().cwd()};
                     }
                     if (tail == "root") {
@@ -4817,6 +4863,13 @@ private:
 #if defined(__linux__)
                 ei.keep_argv0 = loader_takes_argv0(ei.interp_host);
                 if (loader_loses_auxv(ei.interp_host)) ei.prog_host = pc.host_path;
+                // Started through a link to somewhere else: $ORIGIN is where
+                // the program itself is. glibc's loader takes the kernel's
+                // word for that, or else the name it was given: Debian 12's
+                // /usr/bin/java looked for its libraries below /usr.
+                if (ei.keep_argv0 && real != abs &&
+                    real.substr(0, real.rfind('/')) != abs.substr(0, abs.rfind('/')) && uses_origin(pc.host_path))
+                    ei.load_as = k_.files().as_seen(real).value_or(real);
 #endif
                 return ei;
             }
@@ -4895,6 +4948,25 @@ private:
     // says so in its help text; musl's compares the option's name. Read off
     // the file once (and again if it changes): running it to ask would run
     // the guest's code outside the guest.
+    // Does this program look for its libraries from where it is? Only then is
+    // it loaded by its own path (getauxval's AT_EXECFN is that then, which a
+    // program that is many by its name would mind).
+    std::unordered_map<std::string, bool> origin_;
+    [[nodiscard]] bool uses_origin(const std::string& host) {
+        struct ::stat st{};
+        if (kernel::StatOnce::stat(host, st) != 0) return false;
+        const std::string key = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_mtime) + ":" + std::to_string(st.st_size);
+        if (const auto it = origin_.find(key); it != origin_.end()) return it->second;
+        bool uses = false;
+        if (std::FILE* in = host::fopen_cloexec(host.c_str(), "rb")) {
+            // (its strings are with the first things in it)
+            std::string all(static_cast<std::size_t>(std::clamp<long long>(st.st_size, 0, 8 << 20)), '\0');
+            all.resize(std::fread(all.data(), 1, all.size(), in));
+            std::fclose(in);
+            uses = all.find("$ORIGIN") != std::string::npos || all.find("${ORIGIN}") != std::string::npos;
+        }
+        return origin_[key] = uses;
+    }
     struct LoaderFacts { std::uint64_t dev, ino, size; std::int64_t mtime; bool argv0, loses_auxv; };
     std::map<std::string, LoaderFacts> loaders_;
     [[nodiscard]] bool loader_takes_argv0(const std::string& host) { return loader_facts(host).argv0; }
@@ -6046,6 +6118,10 @@ private:
                 if (const auto* v = lo.get_if<Virtualize>(); v && v->ret >= 0) note_removed(abs);
                 return lo;
             }
+            if (!removedir_flag(r, path_arg, at, rmdir_syscall) && k_.files().keep_mounted(pc.host_path)) {
+                note_removed(abs);
+                return val(0);
+            }
         }
         Redirect o{PathArg{path_arg, std::move(pc.host_path)}};
         if (wi == Wi::remove) o.removed = abs;
@@ -6301,6 +6377,7 @@ private:
         // (and a sticky directory anyone may write: see seed_sticky)
         if ((mode & 01002u) == 01002u) { landed = 0xffffffffu; note_sticky(target); }
         k_.files().meta().set_mode(target, mode, landed);
+        each_other_name(target, [&](const std::string& p) { k_.files().meta().set_mode(p, mode, landed); });
         return val(0);
     }
 
@@ -6387,7 +6464,9 @@ private:
             ::close(own);
         }
         if ((mode & 01002u) == 01002u) { landed = 0xffffffffu; note_sticky(std::string{gp}); }
-        k_.files().meta().set_mode(std::string{gp}, mode, landed);
+        const std::string name{gp};
+        k_.files().meta().set_mode(name, mode, landed);
+        each_other_name(name, [&](const std::string& p) { k_.files().meta().set_mode(p, mode, landed); });
         return val(0);
     }
 
@@ -6477,6 +6556,7 @@ private:
         if (k_.files().read_only(target)) return eno(Errno::erofs);
         if (Errno e = chown_allowed(target, nu, ng); e != Errno::ok) return eno(e);
         k_.files().meta().set_owner(target, nu, ng);
+        each_other_name(target, [&](const std::string& p) { k_.files().meta().set_owner(p, nu, ng); });
         // A chown of a non-directory drops set-user-ID, and set-group-ID
         // when group exec is set -- for root too (chown(2): "since Linux
         // 2.2.13, root is treated like other users"), which is why tar and
@@ -6504,6 +6584,7 @@ private:
                         (void)::chmod(tpc.host_path.c_str(), static_cast<mode_t>(nm & 0777u) |
                                       (host_path_is_regular(tpc.host_path) ? 0600u : 0u));
                     k_.files().meta().set_mode(target, nm);
+                    each_other_name(target, [&](const std::string& p) { k_.files().meta().set_mode(p, nm); });
                 }
             }
         }
@@ -7018,6 +7099,64 @@ private:
         return val(0);
     }
 
+    // SCM_CREDENTIALS in a message being sent: who the caller says it is has to
+    // be so, unless it may be anybody. The host has nothing to compare: it is
+    // told its own ids for them, by the backend, which kept what was said.
+    [[nodiscard]] Errno sent_creds_allowed() {
+        if constexpr (requires { mem_.sent_creds(); }) {
+            const auto said = mem_.sent_creds();
+            if (!said) return Errno::ok;
+            const std::uint32_t uid = in_ns(said->uid, false), gid = in_ns(said->gid, true);
+            if (uid >= 0xfffffffeu || gid >= 0xfffffffeu) return Errno::einval;
+            const auto& p = me();
+            const auto one_of = [](const auto& ids, std::uint32_t id) { return ids[0] == id || ids[1] == id || ids[2] == id; };
+            const std::int32_t whose = global_of_view(said->pid);
+            // (to name another takes that capability where the pid namespace is from)
+            const std::uint64_t pns = p.ns[kernel::NsKind::pid], un = p.ns[kernel::NsKind::user];
+            const bool admin = creds::capable(p, 21 /*CAP_SYS_ADMIN*/) && (un == 0 || (pns && k_.procs().ns().owner(pns) == un));
+            if ((whose != ids().pid && !admin) ||
+                (!one_of(p.uids, uid) && !creds::capable(p, 7 /*CAP_SETUID*/)) ||
+                (!one_of(p.gids, gid) && !creds::capable(p, 6 /*CAP_SETGID*/)))
+                return Errno::eperm;
+            if (whose != ids().pid && !k_.procs().has(whose)) return Errno::esrch;
+        }
+        return Errno::ok;
+    }
+
+    // open("/proc/self/fd/N") of a memfd. Android's policy lets nobody open
+    // one again, and Firefox then shares memory in a way its own processes
+    // don't accept from each other: a window, and no page in it. The nearest
+    // there is, is the fd itself once more. (It can still be written through,
+    // which a read-only one could not; and the offset is shared.)
+    [[nodiscard]] std::optional<Outcome> reopen_memfd(int fd, std::uint64_t flags) {
+#if defined(__linux__)
+        if constexpr (requires { mem_.host_tid(); }) {
+            static const bool refused = [] {
+                if (std::getenv("LINUXITY_TEST_NO_MEMFD_REOPEN")) return true;
+                const int m = static_cast<int>(::syscall(SYS_memfd_create, "linuxity-probe", 1u /*MFD_CLOEXEC*/));
+                if (m < 0) return false;
+                const int again = ::open(("/proc/self/fd/" + std::to_string(m)).c_str(), O_RDONLY | O_CLOEXEC);
+                const bool no = again < 0 && errno == EACCES;
+                if (again >= 0) ::close(again);
+                ::close(m);
+                return no;
+            }();
+            if (!refused || wire::has(flags, wire::OpenFlag::trunc)) return std::nullopt;
+            const std::string at = "/proc/" + std::to_string(mem_.host_tid());
+            char to[64];
+            const auto n = ::readlink((at + "/fd/" + std::to_string(fd)).c_str(), to, sizeof to);
+            if (n < 7 || std::string_view{to, static_cast<std::size_t>(n)}.substr(0, 7) != "/memfd:") return std::nullopt;
+            const std::uint64_t dup = wire::has_for(arch_, flags, wire::OpenFlag::cloexec) ? static_cast<std::uint64_t>(wire::Fcntl::dupfd_cloexec)
+                                                                                                  : static_cast<std::uint64_t>(wire::Fcntl::dupfd);
+            GuestCalls gc;
+            gc.steps = {{Sysno::fcntl, {static_cast<std::uint64_t>(fd), dup, 0, 0, 0, 0}}};
+            return gc;
+        }
+#endif
+        (void)fd, (void)flags;
+        return std::nullopt;
+    }
+
     // The fd number if `p` is this process's /proc/self/fd/N magic link,
     // else -1. Only the caller's own fds: /proc/<other>/fd/N names another
     // process's descriptor, which linuxity cannot reach from here.
@@ -7384,9 +7523,14 @@ private:
         // For a bind we want the WRITABLE upper layer (create the node there)
         // and materialize its parent chain; for a connect we want wherever the
         // socket currently lives. classify(for_write=for_bind) yields that.
+        // (A connect goes through links, and by the guest's mounts: left to the
+        // host, Flatpak's $XDG_RUNTIME_DIR/wayland-0 -> ../../flatpak/wayland-0
+        // led to a directory of the host's own.)
         auto pc = k_.files().classify(guest_path, /*for_write=*/for_bind,
-                                      /*follow=*/false,
+                                      /*follow=*/!for_bind,
                                       for_bind ? Wi::parents_only : Wi::copy_leaf);
+        if (!for_bind && pc.realm == kernel::Realm2::absent)
+            return eno(pc.error == Errno::ok ? Errno::enoent : pc.error);
         if (pc.realm == kernel::Realm2::virtual_file || pc.host_path.empty())
             return fwd();
         std::string host_path = std::move(pc.host_path);
@@ -8517,13 +8661,32 @@ private:
     [[nodiscard]] Errno user_ns_room(std::uint64_t flags) {
         if (!(flags & 0x10000000)) return Errno::ok;
         if (!map_files_.empty()) apply_map_writes();
-        const std::string* v = k_.procs().sysctl("/proc/sys/user/max_user_namespaces");
-        if (!v) return Errno::ok;
-        std::set<std::uint64_t> live;
-        for (const std::int32_t pid : k_.procs().pids())
-            if (const auto* q = k_.procs().find(pid); q && q->ns[kernel::NsKind::user])
-                live.insert(q->ns[kernel::NsKind::user]);
-        return live.size() >= std::strtoull(v->c_str(), nullptr, 10) ? Errno::enospc : Errno::ok;
+        // the caller's namespace, and each it is in: none may have more made in it than it says
+        for (std::uint64_t at = me().ns[kernel::NsKind::user];;) {
+            const auto* const u = at ? k_.procs().ns().user_ns(at) : nullptr;
+            const std::uint64_t in = u ? at : 0;
+            if (const std::string* v = k_.procs().sysctl(kernel::ProcessTable::sysctl_in("/proc/sys/user/max_user_namespaces", in))) {
+                std::set<std::uint64_t> live;
+                for (const std::int32_t pid : k_.procs().pids())
+                    if (const auto* q = k_.procs().find(pid))
+                        for (std::uint64_t n = q->ns[kernel::NsKind::user]; n && n != in;) {
+                            const auto* const nu = k_.procs().ns().user_ns(n);
+                            if (!nu) break;
+                            std::uint64_t up = nu->parent;
+                            bool below = in == 0;
+                            for (std::uint64_t k = up; k && !below;) {
+                                below = k == in;
+                                const auto* const ku = k_.procs().ns().user_ns(k);
+                                k = ku ? ku->parent : 0;
+                            }
+                            if (below) live.insert(n);
+                            n = up;
+                        }
+                if (live.size() >= std::strtoull(v->c_str(), nullptr, 10)) return Errno::enospc;
+            }
+            if (!in) return Errno::ok;
+            at = u->parent;
+        }
     }
     // unshare(flags)
     [[nodiscard]] Outcome do_unshare(const Regs& r) {
@@ -9772,12 +9935,61 @@ public:
         return kernel::ProcessTable::pid_ns(k_.procs().ns_of(me().pid)) != 0;
     }
     void note_linked(const std::string& src, const std::string& dst) {
+        {
+            const auto it = link_group_.find(src);
+            const auto g = it != link_group_.end() ? it->second : std::make_shared<std::set<std::string>>(std::set{src});
+            g->insert(dst);
+            link_group_[src] = link_group_[dst] = g;
+        }
         auto& m = k_.files().meta();
         const auto rec = m.lookup(src);
         if (!rec) return;
         const bool hu = rec->have & kernel::MetaRecord::kUid, hg = rec->have & kernel::MetaRecord::kGid;
         if (hu || hg) m.set_owner(dst, hu ? rec->uid : 0xffffffffu, hg ? rec->gid : 0xffffffffu);
         if (rec->have & kernel::MetaRecord::kMode) m.set_mode(dst, rec->mode);
+    }
+
+    // The other names of the file `name` is, of those linked while we ran. Its
+    // mode and owner are one, and kept by name: rpm makes a file 0200, links
+    // its other names to it and then sets the mode, through one of them. The
+    // others stayed 0200, and GIMP on Fedora aborted at an icon it can't read.
+    std::unordered_map<std::string, std::shared_ptr<std::set<std::string>>> link_group_;
+    template <class F> void each_other_name(const std::string& name, F&& f) {
+        const auto it = link_group_.find(name);
+        if (it == link_group_.end()) return;
+        const auto id = [&](const std::string& p) {
+            struct ::stat st{};
+            const auto pc = k_.files().classify(p, false, false);
+            const bool there = pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty() && ::lstat(pc.host_path.c_str(), &st) == 0;
+            return there ? std::pair<std::uint64_t, std::uint64_t>{st.st_dev, st.st_ino} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        };
+        const auto group = it->second;
+        const auto me_id = id(name);
+        for (auto p = group->begin(); p != group->end();) {
+            if (*p != name) {
+                if (me_id.second == 0 || id(*p) != me_id) {     // it is another file by now, or none
+                    link_group_.erase(*p);
+                    p = group->erase(p);
+                    continue;
+                }
+                f(*p);
+            }
+            ++p;
+        }
+    }
+    void links_moved(const std::string& from, const std::string& to) {
+        if (link_group_.empty()) return;
+        std::vector<std::pair<std::string, std::shared_ptr<std::set<std::string>>>> moved;
+        for (const auto& [p, g] : link_group_)
+            if (p == from || (p.starts_with(from) && p[from.size()] == '/')) moved.emplace_back(p, g);
+        for (const auto& [p, g] : moved) {
+            const std::string now = to + p.substr(from.size());
+            g->erase(p);
+            link_group_.erase(p);
+            if (const auto old = link_group_.find(now); old != link_group_.end()) old->second->erase(now);
+            g->insert(now);
+            link_group_[now] = g;
+        }
     }
 
     // Is `real` a file of the image that some process is running? (Copied up
@@ -9813,6 +10025,7 @@ public:
     void note_moved(const std::string& from, const std::string& to) {
         namespace ll = kernel::landlock;
         k_.files().meta().rename(from, to);
+        links_moved(from, to);
         k_.files().moved(from, to);
         // (a file of the image that was renamed stayed where it was as well)
         hide_lower(from);

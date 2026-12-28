@@ -39,6 +39,8 @@ fi
 # rolling distro first without bringing all of it up to date.
 one() {
   for p in "$@"; do
+    # (a name with a / is Gentoo's)
+    case $PM:$p in emerge:*) ;; */*) continue ;; esac
     case $PM in
       pacman) i=0; while [ -e /var/lib/pacman/db.lck ] && [ $i -lt 180 ]; do sleep 1; i=$((i+1)); done
               pacman -S --noconfirm --needed "$p" 2>/dev/null && return 0 ;;
@@ -92,6 +94,8 @@ emerge_one() {
 lib() { ls /usr/lib/"$1" /usr/lib64/"$1" /usr/lib/*/"$1" /lib/"$1" >/dev/null 2>&1; }
 
 ready() {
+  # (so that the user's own `apt install firefox` finds one)
+  [ "$PM" != apt ] || ! lx_no_snaps || apt-get update || bad="$bad package-lists"
   # the session's bus: settings, single windows, file managers' volumes
   has dbus-daemon || one dbus-daemon dbus-1-daemon dbus sys-apps/dbus || bad="$bad dbus"
   # GTK 4 draws with OpenGL ES, and asks no package manager for it
@@ -122,27 +126,24 @@ xwayland() {
   has Xwayland
 }
 
-# Ubuntu's firefox is only a pointer to a snap, and there is no snapd to run
-# one here. Mozilla has a repository of its own.
-mozilla() {
-  f=/etc/apt/keyrings/packages.mozilla.org.asc
-  has gpg || one gpg gnupg
-  mkdir -p /etc/apt/keyrings
-  lx_say "Ubuntu has Firefox as a snap only: adding Mozilla's own repository"
-  for get in "curl -fsSL -o $f" "wget -qO $f"; do
-    has "${get%% *}" || { one ca-certificates; one "${get%% *}"; }
-    $get https://packages.mozilla.org/apt/repo-signing-key.gpg && [ -s $f ] && break
-  done
-  [ -s $f ] || { rm -f $f; lx_say "could not fetch Mozilla's key: is there a network?"; return 1; }
-  want=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
-  # (gpg 2.4 looks at no key without a home to keep it in)
-  g=$(mktemp -d) && GNUPGHOME=$g gpg -n -q --import --import-options import-show $f 2>/dev/null | grep -q "$want"; ok=$?
-  rm -rf "$g"
-  [ $ok = 0 ] ||
-    { rm -f $f; lx_say "what came is not signed with Mozilla's key"; return 1; }
-  echo "deb [signed-by=$f] https://packages.mozilla.org/apt mozilla main" > /etc/apt/sources.list.d/mozilla.list
-  printf 'Package: firefox*\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' > /etc/apt/preferences.d/mozilla
-  apt-get update && one firefox
+# (what an environment made before this was known has instead is an "upgrade"
+# to a lower number)
+no_snap() {
+  ! lx_no_snaps || apt-get update || return 1
+  DEBIAN_FRONTEND=noninteractive apt-get -y -o DPkg::Lock::Timeout=180 --allow-downgrades install "$1" || return 1
+  case $(dpkg-query -W -f '${Version}' "$1") in *snap*) lx_say "only the snap of $1 is to be had"; return 1 ;; esac
+}
+
+# What a distro hasn't got (RHEL 10 and its kin have no GIMP, Inkscape or
+# LibreOffice at all) Flathub has, for every one that has flatpak. It is
+# started by its name like any other. $1: its id there, $2: that name.
+flathub() {
+  has flatpak || one flatpak sys-apps/flatpak || return 1
+  lx_say "$(os PRETTY_NAME) has no $2: installing Flathub's"
+  flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo &&
+    flatpak install --system -y --noninteractive flathub "$1" || return 1
+  mkdir -p /usr/local/bin
+  printf '#!/bin/sh\nexec flatpak run %s "$@"\n' "$1" > "/usr/local/bin/$2" && chmod 755 "/usr/local/bin/$2"
 }
 
 install() {
@@ -150,15 +151,21 @@ install() {
   for n in "$@"; do
     case $n in
       firefox) case $(os ID) in
-          ubuntu) mozilla ;;
+          ubuntu) no_snap firefox ;;
           gentoo) one www-client/firefox-bin ;;
           *) one firefox firefox-esr MozillaFirefox ;;
         esac ;;
-      libreoffice) one libreoffice libreoffice-fresh app-office/libreoffice-bin ;;
+      thunderbird) case $(os ID)-$(os VERSION_CODENAME) in
+          ubuntu-jammy) one thunderbird ;;
+          ubuntu-*) no_snap thunderbird ;;
+          gentoo*) one mail-client/thunderbird-bin ;;
+          *) one thunderbird MozillaThunderbird ;;
+        esac ;;
+      libreoffice) one libreoffice libreoffice-fresh app-office/libreoffice-bin || flathub org.libreoffice.LibreOffice libreoffice ;;
       pcmanfm) one pcmanfm thunar Thunar nautilus x11-misc/pcmanfm ;;
       geany) one geany dev-util/geany gnome-text-editor ;;
-      gimp) one gimp media-gfx/gimp ;;
-      inkscape) one inkscape media-gfx/inkscape ;;
+      gimp) one gimp media-gfx/gimp || flathub org.gimp.GIMP gimp ;;
+      inkscape) one inkscape media-gfx/inkscape || flathub org.inkscape.Inkscape inkscape ;;
       *) one "$n" ;;
     esac || no="$no $n"
     fresh=

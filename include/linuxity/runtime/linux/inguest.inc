@@ -1313,6 +1313,8 @@ private:
         fs.meta().for_each_path([&](const std::string& p) { ig_note_record(fs, p); });
         fs.for_each_whiteout([&](const std::string& p) { ig_own_.add_whiteout(p); });
         fs.links().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
+        // (a file that is mounted somewhere is not the blob's to remove: keep_mounted)
+        for (const auto& m : ms) if (!m.base.empty()) ig_own_.add_leaf(m.base);
         sys.for_each_sock_placeholder([&](const std::string& p) { ig_own_.add_leaf(p); });
         ig_own_.clear_exc_end();
         ig_meta_log_.clear();

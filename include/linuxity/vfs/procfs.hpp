@@ -1359,7 +1359,8 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
             };
             for (const Knob& k : kKnobs) {
                 if (abs != k.path) continue;
-                if (const std::string* set = procs.sysctl(abs)) return ok(text_file(*set + "\n"));
+                if (const std::string* set = procs.sysctl(kernel::ProcessTable::sysctl_in(abs, procs.ns_of(procs.reader())[kernel::NsKind::user])))
+                    return ok(text_file(*set + "\n"));
                 std::string v;
                 if (k.from_host) {
                     if (std::FILE* f = host::fopen_cloexec(k.path, "r")) {

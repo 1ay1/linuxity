@@ -517,7 +517,21 @@ public:
         if (p.pid == 0) p.pid = pid;          // first mention of this pid
         p.pgid = pgid ? pgid : pid;
     }
-    void remove(std::int32_t pid) { if (pid != init_pid_) procs_.erase(pid); }
+    void remove(std::int32_t pid) {
+        if (pid == init_pid_) return;
+        // what it sent may be read after it is gone, and names it
+        if (const auto it = procs_.find(pid); it != procs_.end()) {
+            gone_ids_[pid] = {it->second.uids[1], it->second.gids[1]};
+            if (gone_ids_.size() > 4096) gone_ids_.erase(gone_ids_.begin());
+        }
+        procs_.erase(pid);
+    }
+    // The {uid, gid} of a process, or that it had.
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> ids_even_gone(std::int32_t pid) const {
+        if (const ProcInfo* p = find(pid)) return {p->uids[1], p->gids[1]};
+        const auto it = gone_ids_.find(pid);
+        return it == gone_ids_.end() ? std::pair<std::uint32_t, std::uint32_t>{0, 0} : it->second;
+    }
 
     [[nodiscard]] bool has(std::int32_t pid) const { return find(pid) != nullptr; }
     // The supplementary groups `pid` holds. fork copies the parent's (see
@@ -745,6 +759,11 @@ public:
     }
     // Limits root has set by their /proc/sys path (the ones linuxity keeps).
     void set_sysctl(std::string path, std::string value) { sysctls_[std::move(path)] = std::move(value); }
+    // Those below /proc/sys/user are each user namespace's own: its root may
+    // set them there, and they hold for it and what is made in it.
+    [[nodiscard]] static std::string sysctl_in(std::string_view path, std::uint64_t user_ns) {
+        return user_ns && path.starts_with("/proc/sys/user/") ? std::to_string(user_ns) + std::string{path} : std::string{path};
+    }
     [[nodiscard]] const std::string* sysctl(std::string_view path) const {
         const auto it = sysctls_.find(path);
         return it == sysctls_.end() ? nullptr : &it->second;
@@ -930,6 +949,7 @@ private:
     HostFacts host_facts_;
     GroupOf group_of_;
     mutable std::map<std::int32_t, ProcInfo> scratch_;
+    std::map<std::int32_t, std::pair<std::uint32_t, std::uint32_t>> gone_ids_;
 };
 
 } // namespace lx::kernel
