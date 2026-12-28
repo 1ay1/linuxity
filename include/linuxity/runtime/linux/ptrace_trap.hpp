@@ -290,6 +290,7 @@ public:
         (void)::pipe2(seccomp_pipe, O_CLOEXEC);
         // (the netns probe above forks too, and that child is none of the guest's)
         born_narrow_ = colo_.narrow();
+        const ::pid_t tracer = ::getpid();
         ::pid_t pid;
         {
             const host::KeepChildNarrow keep;
@@ -335,6 +336,12 @@ public:
             // but before the tracer is armed would ENOSYS-fail.
             const int pre_pid = static_cast<int>(::syscall(SYS_getpid));
             const int pre_tid = static_cast<int>(::syscall(SYS_gettid));
+            // Until the parent arms PTRACE_O_EXITKILL nothing ends us with it:
+            // one killed in between left a child stopped for good below, with
+            // the instance's lock among its fds, and the environment did not
+            // start again.
+            (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (::getppid() != tracer) ::_exit(127);
             // TRACEME before the filter: ptrace itself is trapped (guests
             // tracing guests), so after it TRACEME would ENOSYS-fail
             ::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr);
@@ -384,6 +391,7 @@ public:
                 // a hang.
                 ::syscall(SYS_tkill, pre_tid, SIGSTOP);
             }
+            (void)::prctl(PR_SET_PDEATHSIG, 0);       // (armed by now, and the guest could see it)
             std::vector<char*> cargv;
             if (stub) {
                 cargv.push_back(const_cast<char*>(exec_path.c_str()));

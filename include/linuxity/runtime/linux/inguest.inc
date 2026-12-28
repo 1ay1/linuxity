@@ -54,7 +54,7 @@ public:
         // fanotify watch was there again once the watch was gone)
         if (resumed || fs.layout_version() != ig_layout_seen_ ||
             fs.links().version() != ig_links_seen_ ||
-            sys.sock_placeholder_count() != ig_socks_seen_ || ig_own_.own_stale()) {
+            sys.sock_placeholders_version() != ig_socks_seen_ || ig_own_.own_stale()) {
             ig_rebuild(k, sys);
             return;
         }
@@ -1415,7 +1415,7 @@ private:
         ig_layout_seen_ = fs.layout_version();
         ig_links_seen_ = fs.links().version();
         ig_dirs_seen_ = fs.dirs_version();
-        ig_socks_seen_ = sys.sock_placeholder_count();
+        ig_socks_seen_ = sys.sock_placeholders_version();
         const char* const why = ig_off_why(fs, sys, ms.empty());
         const bool off = why != nullptr;
         ig_own_.set_off_op(kIgOpFutimens, fs.meta().any_flags());

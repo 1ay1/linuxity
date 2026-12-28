@@ -22,10 +22,14 @@
 #ifndef LX_KERNEL_SOCKET_NS_HPP
 #define LX_KERNEL_SOCKET_NS_HPP
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lx::kernel {
 
@@ -35,6 +39,56 @@ namespace lx::kernel {
 [[nodiscard]] inline std::atomic<bool>& own_x11() {
     static std::atomic<bool> on{false};
     return on;
+}
+
+// Sockets a service of this instance is about to listen on: its buses, its X
+// display. The program an instance is started for runs at the same time as
+// those, and one that connected first was told there was no bus (four cold
+// starts out of five). systemd listens before it starts either; here whoever
+// is early waits in connect() until the service answers (abi/syscall.hpp,
+// do_connect_un), and everybody else pays nothing.
+class SocketsDue {
+public:
+    // `starts`: a connection to it sets something going (an X server), so it
+    // is not to be tried.
+    void expect(std::string service, std::string path, bool starts) {
+        const std::lock_guard g{mu_};
+        drop([&](const Due& d) { return d.path == path; });
+        due_.push_back({std::move(service), std::move(path), starts, Clock::now() + std::chrono::seconds{10}});
+        any_.store(true, std::memory_order_release);
+    }
+    void ended(std::string_view service) {
+        const std::lock_guard g{mu_};
+        drop([&](const Due& d) { return d.service == service; });
+    }
+    void up(std::string_view path) {
+        const std::lock_guard g{mu_};
+        drop([&](const Due& d) { return d.path == path; });
+    }
+    [[nodiscard]] bool none() const noexcept { return !any_.load(std::memory_order_acquire); }
+    enum class Is : std::uint8_t { other, due, due_starts };
+    [[nodiscard]] Is what(std::string_view path) {
+        const std::lock_guard g{mu_};
+        drop([now = Clock::now()](const Due& d) { return now > d.until; });      // (it never came)
+        for (const Due& d : due_)
+            if (d.path == path) return d.starts ? Is::due_starts : Is::due;
+        return Is::other;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Due { std::string service, path; bool starts; Clock::time_point until; };
+    template <class F> void drop(F&& f) {
+        std::erase_if(due_, f);
+        any_.store(!due_.empty(), std::memory_order_release);
+    }
+    std::mutex mu_;
+    std::vector<Due> due_;
+    std::atomic<bool> any_{false};
+};
+[[nodiscard]] inline SocketsDue& sockets_due() {
+    static SocketsDue s;
+    return s;
 }
 
 // How this host wants AF_UNIX sockets named.

@@ -177,6 +177,9 @@ install() {
     fresh=
   done
   ready
+  # (now, not when the first X11 program is opened: that one stood still for
+  # as long as this takes, and did not open at all without a network)
+  xwayland || lx_say "no Xwayland: programs that only know X11 will not open"
   [ -z "$no" ] || { lx_say "not to be had for $(os PRETTY_NAME):$no"; return 1; }
 }
 

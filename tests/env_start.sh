@@ -37,6 +37,38 @@ for round in 1 2 3 4 5; do
 done
 echo "ok   asked by eight at once, five times: up each time, once"
 
+# -- the program it is started for finds the session's bus, however slow that
+#    one is to listen
+mkdir -p "$d/root/usr/bin"
+cat > "$d/bus.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int c, char** v) {
+    struct sockaddr_un a = {AF_UNIX, {0}};
+    const char* p = c > 2 ? v[2] : getenv("DBUS_SESSION_BUS_ADDRESS");     /* the daemon's argument, or a client's */
+    if (!p || !(p = strstr(p, "unix:path="))) { fprintf(stderr, "no address\n"); return 3; }
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", p + 10);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c < 3) { if (connect(s, (void*)&a, sizeof a) == 0) return 0; perror(a.sun_path); return 1; }
+    usleep(200000);
+    if (bind(s, (void*)&a, sizeof a)) return 1;
+    usleep(100000);
+    if (listen(s, 8)) return 1;
+    for (;;) close(accept(s, 0, 0));
+}
+C
+cc -static -O1 -o "$d/root/usr/bin/dbus-daemon" "$d/bus.c" || fail "cannot build the bus"
+cp "$d/root/usr/bin/dbus-daemon" "$d/root/bin/ask"
+for round in 1 2 3; do
+    "$L" lx @box -T /bin/ask || fail "a program started with the environment found no bus"
+    "$L" stop box >/dev/null 2>&1 || fail "cannot stop it"
+done
+echo "ok   a program that is up before the session's bus waits for it"
+
 # -- its instance is killed: what it left (a pid file, a socket) is not in the way
 "$L" start box >/dev/null 2>&1 || fail "does not start"
 pid=$(cat "$LINUXITY_HOME/envs/box/run/pid")
@@ -45,6 +77,18 @@ n=0; while kill -0 "$pid" 2>/dev/null && [ $n -lt 200 ]; do n=$((n+1)); nap; don
 running box && fail "a killed instance is still listed as running"
 "$L" lx @box -T /bin/ok || fail "does not start after its instance was killed"
 echo "ok   starts after its instance was killed"
+
+# ... at whatever moment, one it is starting a program or a service at included
+for round in $(seq 40); do
+    rm -f "$LINUXITY_HOME/envs/box/run/pid"
+    ("$L" start box >/dev/null 2>&1 &)
+    n=0; while ! [ -s "$LINUXITY_HOME/envs/box/run/pid" ] && [ $n -lt 5000 ]; do n=$((n+1)); done
+    n=0; while [ $n -lt $((round * 60)) ]; do n=$((n+1)); done
+    kill -KILL "$(cat "$LINUXITY_HOME/envs/box/run/pid" 2>/dev/null)" 2>/dev/null
+    timeout 20 "$L" lx @box -T /bin/ok || fail "round $round: does not start after its instance was killed while starting"
+    "$L" stop box >/dev/null 2>&1
+done
+echo "ok   ... killed at any moment of its start"
 
 # -- another environment's instance has the number in its pid file (a phone
 #    after the app was ended: all come back, with each other's old numbers)

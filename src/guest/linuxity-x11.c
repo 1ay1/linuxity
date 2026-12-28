@@ -239,14 +239,15 @@ int main(void) {
     (void)chmod("/tmp/.X11-unix", 01777);
     memset(&at, 0, sizeof at);
     at.sun_family = AF_UNIX;
-    snprintf(at.sun_path, sizeof at.sun_path, "/tmp/.X11-unix/X0");
+    /* (there under its name only once anybody can connect to it) */
+    snprintf(at.sun_path, sizeof at.sun_path, "/tmp/.X11-unix/.X0-new");
     lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     (void)unlink(at.sun_path);
-    if (lfd < 0 || bind(lfd, (struct sockaddr*)&at, sizeof at) != 0 || listen(lfd, 128) != 0) {
-        say("linuxity-x11: cannot listen at %s: %s", at.sun_path, strerror(errno));
+    if (lfd < 0 || bind(lfd, (struct sockaddr*)&at, sizeof at) != 0 || listen(lfd, 128) != 0 || chmod(at.sun_path, 0777) != 0 ||
+        rename(at.sun_path, "/tmp/.X11-unix/X0") != 0) {
+        say("linuxity-x11: cannot listen at /tmp/.X11-unix/X0: %s", strerror(errno));
         return 1;
     }
-    (void)chmod(at.sun_path, 0777);
     for (;;) {
         struct pollfd p = {server ? -1 : lfd, POLLIN, 0};
         const int r = poll(&p, 1, 1000);

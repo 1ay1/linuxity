@@ -282,6 +282,8 @@ private:
         bool restart_after_stop{false};
         std::chrono::steady_clock::time_point started{}, next_start{};
         int quick_exits{0};
+        std::string listens{};              // the socket it is there for (kernel::SocketsDue)
+        bool starts{false};                 // ... which is not to be tried
     };
     struct BridgeConn {
         int fd;
@@ -720,9 +722,11 @@ private:
         }
         std::string why;
         sv.stopping = false;
+        if (!sv.listens.empty()) kernel::sockets_due().expect(sv.cfg.name, sv.listens, sv.starts);
         sv.pid = start_session(std::move(spec), why);
         sv.started = std::chrono::steady_clock::now();
         if (!sv.pid) {
+            kernel::sockets_due().ended(sv.cfg.name);
             sv.state = SvcState::failed;
             env::status().event("service", "service " + sv.cfg.name + " failed to start: " + why,
                                 [&](env::Json& j) { j.kv("name", sv.cfg.name).kv("state", "failed").kv("error", why); });
@@ -737,6 +741,7 @@ private:
         auto it = services_.find(name);
         if (it == services_.end()) return;
         Svc& sv = it->second;
+        kernel::sockets_due().ended(name);
         sv.pid = 0;
         sv.last_code = code;
         const bool quick = std::chrono::steady_clock::now() - sv.started < std::chrono::seconds(2);
@@ -962,6 +967,8 @@ private:
         sv.cfg.name = kX11;
         sv.cfg.user = "root";       // it installs Xwayland where there is none
         sv.cfg.command = {helpers_path_ + "/linuxity-x11"};
+        sv.listens = "/tmp/.X11-unix/X0";
+        sv.starts = true;
         sv.cfg.cwd = "/";
         services_[kX11] = std::move(sv);
         x11_ = true;
@@ -995,6 +1002,7 @@ private:
         sv.cfg.command = {daemon, "--session", "--address=" + address, "--nofork", "--nopidfile"};
         sv.cfg.cwd = "/";
         sv.cfg.restart = env::Restart::on_failure;
+        sv.listens = address.substr(std::string_view{"unix:path="}.size());
         bus_ = address;
         bus_uid_ = u->uid;
         if (sv.pid) { stop_service(sv); sv.restart_after_stop = true; }
@@ -1013,6 +1021,7 @@ private:
         if (daemon.empty()) return;
         Svc sv;
         sv.cfg.name = kSystemBus;
+        sv.listens = "/run/dbus/system_bus_socket";
         sv.cfg.user = "root";
         sv.cfg.cwd = "/";
         sv.cfg.restart = env::Restart::on_failure;

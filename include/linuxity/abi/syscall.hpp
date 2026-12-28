@@ -171,7 +171,10 @@ public:
     template <class F> void for_each_sock_placeholder(F&& f) const {
         for (const auto& p : sock_placeholders_) f(p);
     }
-    [[nodiscard]] std::size_t sock_placeholder_count() const noexcept { return sock_placeholders_.size(); }
+    // (another one whenever the set is)
+    [[nodiscard]] std::uint64_t sock_placeholders_version() const noexcept {
+        return (std::uint64_t{socks_moved_} << 32) + sock_placeholders_.size();
+    }
     // A guest landlock domain is enforced by the dispatcher, so the fast
     // path stays off once one exists.
     [[nodiscard]] bool landlock_active() const noexcept { return ll_layers_ > 0; }
@@ -1219,7 +1222,7 @@ private:
                 return do_sockaddr_un(r, /*for_bind=*/true);
             case Sysno::connect:
                 if (dns_redirect(r.arg[1], r.arg[2])) return fwd();
-                return do_sockaddr_un(r, /*for_bind=*/false);
+                return do_connect_un(r);
 
             // -- prctl(PR_SET_DUMPABLE, 0): a security-conscious guest
             //    (gpg-agent, dirmngr, ssh-agent) makes itself non-dumpable so
@@ -7468,6 +7471,36 @@ private:
         }
     }
 
+    // connect(). To a socket of a service that is only just starting
+    // (kernel::SocketsDue): once it listens.
+    [[nodiscard]] Outcome do_connect_un(const Regs& r) {
+#if defined(__linux__)
+        auto& due = kernel::sockets_due();
+        if (due.none()) return do_sockaddr_un(r, /*for_bind=*/false);
+        un_path_.clear();
+        Outcome o = do_sockaddr_un(r, /*for_bind=*/false);
+        std::string_view path = un_path_;
+        if (path.starts_with("/var/run/")) path.remove_prefix(4);
+        const auto is = due.what(path);
+        if (is == kernel::SocketsDue::Is::other) return o;
+        if (const auto* to = o.template get_if<SockRewrite>()) {
+            ::sockaddr_un at{};
+            at.sun_family = AF_UNIX;
+            std::memcpy(at.sun_path, to->host_path.data(), std::min(to->host_path.size(), sizeof at.sun_path));
+            // (a datagram socket finds it, and is never a client of it)
+            const bool starts = is == kernel::SocketsDue::Is::due_starts;
+            const int fd = ::socket(AF_UNIX, (starts ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            const bool there = ::connect(fd, reinterpret_cast<const ::sockaddr*>(&at), static_cast<::socklen_t>(to->new_len)) == 0 ||
+                               errno == EPROTOTYPE || errno == EAGAIN;
+            if (fd >= 0) ::close(fd);
+            if (there || fd < 0) { due.up(path); return o; }
+        }
+        return Virtualize::retry_after(2'000'000);
+#else
+        return do_sockaddr_un(r, /*for_bind=*/false);
+#endif
+    }
+
     [[nodiscard]] Outcome do_sockaddr_un(const Regs& r, bool for_bind) {
         constexpr std::uint16_t kAfUnix = 1;
         const std::uint64_t addr = r.arg[1];
@@ -7503,6 +7536,7 @@ private:
         const bool rooted = !k_.files().root().empty() && !k_.files().is_host_side_path(guest_path);
         if (guest_path.front() != '/' || rooted)
             guest_path = k_.files().absolutize(guest_path, k_.files().cwd());
+        un_path_ = guest_path;
 
         // ALREADY TRANSLATED? The rewrite below overwrites the guest's
         // sockaddr IN PLACE (it is the caller's own buffer, and the bytes
@@ -9199,6 +9233,8 @@ private:
     Restore restore_after_{};
     // guest paths of abstract-socket placeholders (see do_sockaddr_un)
     std::unordered_set<std::string> sock_placeholders_;
+    std::uint32_t socks_moved_{0};
+    std::string un_path_;               // what do_sockaddr_un was last asked for
     std::unordered_map<std::uint64_t, std::string> sock_names_, sock_peers_;
     struct EmuFifo {
         int anchor{-1};
@@ -10100,6 +10136,20 @@ public:
         }
     }
 
+    // The same for the names of sockets that live in the abstract namespace;
+    // and one that something else was renamed over is no socket any more.
+    void socks_moved(const std::string& from, const std::string& to) {
+        if (sock_placeholders_.empty() || from == to) return;
+        std::vector<std::string> now;
+        const auto changed = std::erase_if(sock_placeholders_, [&](const std::string& p) {
+            const bool goes = kernel::landlock::under(p, from);
+            if (goes) now.push_back(to + p.substr(from.size()));
+            return goes || p == to;
+        });
+        for (auto& p : now) sock_placeholders_.insert(std::move(p));
+        if (changed) ++socks_moved_;
+    }
+
     // Is `real` a file of the image that some process is running? (Copied up
     // since or not: the process still runs the image's.)
     [[nodiscard]] bool text_busy(const std::string& real) {
@@ -10135,6 +10185,7 @@ public:
         namespace ll = kernel::landlock;
         k_.files().meta().rename(from, to);
         links_moved(from, to);
+        socks_moved(from, to);
         if (all) k_.files().moved(from, to);
         // (a file of the image that was renamed stayed where it was as well)
         hide_lower(from);
