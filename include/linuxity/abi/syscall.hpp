@@ -11411,7 +11411,14 @@ public:
                 if (f) std::fclose(f);
             }
             if (inodes.empty() && !table_hidden) return Errno::ok;   // nobody bound it: the host says ECONNREFUSED
-            const auto named_so = [&](int pidfd, int fd) {
+            const auto open_task = [&]([[maybe_unused]] int host) {
+#if defined(__linux__)
+                if (table_hidden) return static_cast<int>(::syscall(SYS_pidfd_open, host, 0));
+#endif
+                return -1;
+            };
+            const auto named_so = [&]([[maybe_unused]] int pidfd, [[maybe_unused]] int fd) {
+#if defined(__linux__)
                 const int h = pidfd < 0 ? -1 : static_cast<int>(::syscall(SYS_pidfd_getfd, pidfd, fd, 0));
                 ::sockaddr_un un{};
                 ::socklen_t n = sizeof un;
@@ -11419,6 +11426,9 @@ public:
                                   std::memcmp(&un, sa.data(), len) == 0;
                 if (h >= 0) ::close(h);
                 return same;
+#else
+                return false;
+#endif
             };
             // which of our processes holds it
             for (const std::int32_t pid : k_.procs().pids()) {
@@ -11427,7 +11437,7 @@ public:
                 const std::string dir = "/proc/" + std::to_string(host) + "/fd";
                 DIR* dd = ::opendir(dir.c_str());
                 if (!dd) continue;
-                const int pidfd = table_hidden ? static_cast<int>(::syscall(SYS_pidfd_open, host, 0)) : -1;
+                const int pidfd = open_task(host);
                 bool held = false;
                 while (const auto* e = ::readdir(dd)) {
                     char tgt[64];
