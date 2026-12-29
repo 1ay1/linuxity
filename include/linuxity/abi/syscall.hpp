@@ -227,13 +227,35 @@ public:
     // now, for a backend whose guest answers them itself. None while the
     // caller is in a user namespace of its own making: another process's
     // write to its id map changes the answers there.
-    struct CallerIdent { std::int32_t pid; std::uint32_t uid, euid, gid, egid, fsuid, fsgid; };
+    struct CallerIdent { std::int32_t pid; std::uint32_t uid, euid, gid, egid, fsuid, fsgid, suid, sgid; };
     [[nodiscard]] std::optional<CallerIdent> caller_ident() {
         if (me().ns[kernel::NsKind::user]) return std::nullopt;
         const auto i = ids();
         const auto pns = kernel::ProcessTable::pid_ns(k_.procs().ns_of(i.pid));
         const auto c = caller_ids();
-        return CallerIdent{static_cast<std::int32_t>(k_.procs().pid_in(pns, i.pid)), c.uid, c.euid, c.gid, c.egid, me().uids[3], me().gids[3]};
+        return CallerIdent{static_cast<std::int32_t>(k_.procs().pid_in(pns, i.pid)), c.uid, c.euid, c.gid, c.egid, me().uids[3], me().gids[3],
+                           me().uids[2], me().gids[2]};
+    }
+    // No file that may set them (/proc/sys/kernel/hostname) is being written.
+    [[nodiscard]] bool uts_settled() const noexcept { return map_files_.empty() && pending_map_.second.empty(); }
+    // What uname answers in the UTS namespace `id`.
+    struct Uts { char sysname[65], nodename[65], release[65],
+                      version[65], machine[65], domainname[65]; };
+    [[nodiscard]] Uts uts_of(std::uint64_t uts_id) {
+        Uts u{};
+        auto set = [](char (&dst)[65], const char* s) {
+            std::size_t i = 0; for (; s[i] && i < 64; ++i) dst[i] = s[i]; dst[i] = 0;
+        };
+        set(u.sysname,  "Linux");
+        const auto& m = machine();
+        // the initial one is the machine's name
+        const auto& names = k_.procs().ns().uts(uts_id);
+        set(u.nodename, uts_id ? names.first.c_str() : m.nodename.c_str());
+        set(u.release,  m.release.c_str());
+        set(u.version,  "#1 linuxity portable Linux ABI");
+        set(u.machine,  m.machine_arch.c_str());
+        set(u.domainname, names.second.c_str());
+        return u;
     }
     // Where /proc/self/exe leads for the caller, for the same backend. Empty
     // when that isn't for it to say: a chroot has a /proc of its own, or none.
@@ -9330,23 +9352,8 @@ private:
     // struct utsname: 6 fixed-size NUL-terminated char[65] fields. We
     // synthesize linuxity's identity and copy it into the guest buffer.
     Outcome do_uname(UAddr buf) {
-        struct Uts { char sysname[65], nodename[65], release[65],
-                          version[65], machine[65], domainname[65]; };
-        Uts u{};
-        auto set = [](char (&dst)[65], const char* s) {
-            std::size_t i = 0; for (; s[i] && i < 64; ++i) dst[i] = s[i]; dst[i] = 0;
-        };
-        set(u.sysname,  "Linux");
         if (!map_files_.empty()) apply_map_writes();
-        const auto& m = machine();
-        // the caller's UTS namespace; the initial one is the machine's name
-        const auto uts_id = me().ns[kernel::NsKind::uts];
-        const auto& names = k_.procs().ns().uts(uts_id);
-        set(u.nodename, uts_id ? names.first.c_str() : m.nodename.c_str());
-        set(u.release,  m.release.c_str());
-        set(u.version,  "#1 linuxity portable Linux ABI");
-        set(u.machine,  m.machine_arch.c_str());
-        set(u.domainname, names.second.c_str());
+        const Uts u = uts_of(me().ns[kernel::NsKind::uts]);
         if (!mem_.copy_out(buf, {reinterpret_cast<const std::byte*>(&u), sizeof u}))
             return val(-static_cast<std::int64_t>(Errno::efault));
         return val(0);
@@ -10946,6 +10953,11 @@ public:
             auto vf = k_.files().produce(vp);
             if (!vf || vf->is_dir || !vf->redirect_host.empty() || !vf->symlink_target.empty())
                 return;
+            if (vf->bytes.empty() && is_proc_maps(vp)) {   // (as at the open: path_open_flags)
+                const std::string m = guest_maps();
+                const auto b = std::as_bytes(std::span{m});
+                vf->bytes.assign(b.begin(), b.end());
+            }
             int w = -1;
             if constexpr (requires { mem_.host_tid(); }) {
                 char link[64];

@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 16                                // LX_IG_VERSION
+    .word 17                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header
@@ -394,7 +394,7 @@ lx_ig_boot_probe:
     b.ne 12f
     add x0, x11, #0x10, lsl #12             // LX_IG_PROC_OFF
     add x1, x10, #32
-    mov x2, #704                            // LX_IG_MAIL_PROC
+    mov x2, #720                            // LX_IG_MAIL_PROC
 13: ldp x3, x4, [x1], #16
     stp x3, x4, [x0], #16
     subs x2, x2, #16

@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 16u
+#define LX_IG_VERSION 17u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -112,11 +112,15 @@
 #define LX_IG_EVENTS     256u    /* fd events a process can hold unapplied */
 #define LX_IG_SUBSTS     512u    /* files with a rewritten copy (or known to need none) */
 #define LX_IG_SUBST_PATH 160u
+#define LX_IG_SUBST_ORIG 256u
+#define LX_IG_COPIES     1024u
+#define LX_IG_UTS        390u    /* struct new_utsname */
 #define LX_IG_PIDS       2048u
 #define LX_IG_WAITED     64u
 #define LX_IG_NAMES      64u     /* files made and removed, not yet on record */
 #define LX_IG_HOST_NODES 5u
 #define LX_IG_NO_SELINUX 0x100u  /* there is no /sys/fs/selinux */
+#define LX_IG_OWN_MAPS   0x200u  /* /proc/self/maps is linuxity's to write */
 
 /* The handler's "run the real syscall" answer. */
 #define LX_IG_FALLBACK   (-0x7fffffffffffffffLL - 1)
@@ -167,11 +171,12 @@ struct lx_ig_cwd {
 struct lx_ig_subst {
     uint32_t seq;     /* seqlock; 0: never used */
     uint16_t len;
-    uint16_t pad;
+    uint16_t olen;    /* of orig; 0: too long to be here */
     uint64_t dev, ino;
     int64_t  size, mtime, mtime_ns;
     uint64_t cdev, cino;   /* the copy's own */
     char path[LX_IG_SUBST_PATH];
+    char orig[LX_IG_SUBST_ORIG];   /* the file it is a copy of, by its host path */
 };
 
 /* What the supervisor has on record for a guest path (a chown, a chmod the
@@ -209,7 +214,7 @@ struct lx_ig_table {
                             higher one is nobody's */
     uint32_t host_nodes; /* bit per file of host_node()'s (handler.c), in its order:
                             the name leads to the host's own file, and an open of
-                            it is just that; and LX_IG_NO_SELINUX */
+                            it is just that; and LX_IG_NO_SELINUX, LX_IG_OWN_MAPS */
     uint32_t thread_ok;  /* the host has clone3 and lets anybody call it */
     uint32_t n_cpus, pad2; /* how many CPUs the guest is told of (0: ask) */
     uint64_t cpus[LX_IG_CPU_WORDS]; /* where a task held on one CPU may run by what
@@ -223,7 +228,14 @@ struct lx_ig_table {
     struct lx_ig_mount mounts[LX_IG_MAX_MOUNTS];
     char fs_list[256];  /* the host file that is the guest's /proc/filesystems, where
                            the host's own can't be read (Android); "": it can */
-    char pad1[19640];   /* dirs, exc and own start on 64 KB */
+    /* For a process's own /proc/self/maps, written where it is asked for: */
+    char stub[256];     /* the program every guest is started with (host/exec_stub):
+                           not a file the guest is to see; "": none */
+    char dso_dir[256];  /* where the rewritten copies are; "": there are none */
+    uint16_t copies[LX_IG_COPIES];  /* subst[] by a copy's own inode: slot + 1 */
+    char uts[LX_IG_UTS];  /* what uname answers, all but in a UTS namespace */
+    uint16_t uts_ok;
+    char pad1[16688];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
     struct lx_ig_subst subst[LX_IG_SUBSTS];
@@ -288,6 +300,7 @@ struct lx_ig_proc {
     int32_t  pid;
     uint32_t uid, euid, gid, egid;
     uint32_t fsuid, fsgid;   /* whom file permissions are judged for */
+    uint32_t suid, sgid, pad3[2];
     /* While held_ok: bit fd of held[] is set when the supervisor's own
        table has anything for fd number `fd` of the owner (a path, a
        listing, ...). A number with its bit clear and no entry in the fd map
@@ -332,7 +345,11 @@ enum { LX_IG_FD_NONE = 0, LX_IG_FD_HOST = 1, LX_IG_FD_NAMED = 2 };
 #define LX_IG_FD_UPPER  64u   /* opened in the upper layer (else the lower, or a bind mount) */
 #define LX_IG_FD_COPY  128u   /* the fd is linuxity's rewritten copy of the file at
                                  path (dev/ino are the copy's): its stat is the file's */
+/* of a NAMED one, in ref: made up, and a stat of it is that of an empty file
+   of root's, or (OWN) of whoever has the fd */
 #define LX_IG_REF_SYNTH 0x80000000u
+#define LX_IG_REF_OWN   0x80000001u
+#define LX_IG_REF_MEM   0x80000002u  /* OWN, and open for writing, which it isn't to say */
 struct lx_ig_fd {
     uint32_t seq;       /* seqlock */
     uint8_t  kind;      /* HOST: a host file or dir at path. NONE: something
@@ -355,7 +372,7 @@ struct lx_ig_fd {
    ask (LX_IG_ATTACH_CMD). `base` is written last and names the region; 0:
    nothing was left. */
 #define LX_IG_MAIL_MAGIC  0x4c49414d5846584cULL
-#define LX_IG_MAIL_PROC   704u     /* bytes of lx_ig_proc, all that is before crit[] */
+#define LX_IG_MAIL_PROC   720u     /* bytes of lx_ig_proc, all that is before crit[] */
 #define LX_IG_MAIL_FDS    13u
 struct lx_ig_mail {
     uint32_t state;    /* of the start-up code: 0 new, 1 there, 2 never, 3 at it */
@@ -512,6 +529,11 @@ static inline uint64_t lx_ig_hash(const char* s, uint32_t n) {
         h = lx_ig_mix(h, w);
     }
     return lx_ig_finish(h, lx_ig_tail(s + i, n - i), n);
+}
+
+/* Where in copies[] the search for the copy with inode number `cino` starts. */
+static inline uint32_t lx_ig_copy_slot(uint64_t cino) {
+    return LX_IG_CAST(uint32_t, cino * 0x9e3779b97f4a7c15ULL >> 40) & (LX_IG_COPIES - 1);
 }
 
 /* Where in dirs[] or own[] try number k (below NEAR_PROBES + PROBES) for hash

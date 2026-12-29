@@ -79,7 +79,7 @@ struct Origin {
 
 // Which calls rewrite() finds and what it makes of them: raise it when
 // either changes, so copies made before are not used.
-inline constexpr std::uint64_t kRewriter = 4;
+inline constexpr std::uint64_t kRewriter = 5;
 
 // Where a process maps its region.
 [[nodiscard]] inline std::uint64_t fixed_base() {

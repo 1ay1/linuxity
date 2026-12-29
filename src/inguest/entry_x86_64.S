@@ -4,7 +4,7 @@
     .globl lx_ig_header
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .long 16                                // LX_IG_VERSION
+    .long 17                                // LX_IG_VERSION
     .long lx_ig_common - lx_ig_header
     .long lx_ig_guard_start - lx_ig_header
     .long lx_ig_guard_end - lx_ig_header
@@ -386,7 +386,7 @@ lx_ig_boot_probe:
     jne 4f
     lea 0x10000(%r12), %rdi                 // LX_IG_PROC_OFF
     lea 32(%rbx), %rsi
-    mov $704, %ecx                          // LX_IG_MAIL_PROC
+    mov $720, %ecx                          // LX_IG_MAIL_PROC
     cld
     rep movsb
     mov 24(%rbx), %edx

@@ -71,7 +71,8 @@ namespace lx::runtime::inguest {
         case S::utimensat: case S::fgetxattr: case S::flistxattr:
         case S::chdir: case S::fchdir: case S::kill: case S::tkill: case S::tgkill:
         case S::rename: case S::renameat: case S::renameat2: case S::link: case S::linkat: case S::mmap:
-        case S::sched_getaffinity:
+        case S::sched_getaffinity: case S::getppid: case S::getresuid: case S::getresgid: case S::uname:
+        case S::getsockname: case S::getpeername:
             return true;
         default:
             return false;
@@ -93,7 +94,7 @@ struct Region {
     std::uint64_t mail{0};           // where its process page was left for it (lx_ig_mail), until read
     bool self{false};                // mapped by a rewritten library's start-up code
     // what the proc page says of the owner: ids_ok, pid, uid, euid, gid, egid
-    std::array<std::uint32_t, 8> ident{};
+    std::array<std::uint32_t, 10> ident{};
     // the proc page's held[] (see inguest_abi.h), once it has been written
     std::array<std::uint64_t, LX_IG_FDS / 64> held{};
     bool held_ok{false};
@@ -126,7 +127,11 @@ inline const Layout& layout() {
         if (b.size() < sizeof(lx_ig_header) || b.size() > LX_IG_CODE_MAX) return out;
         lx_ig_header h;
         std::memcpy(&h, b.data(), sizeof h);
-        if (h.magic != LX_IG_MAGIC || h.version != LX_IG_VERSION) return out;
+        if (h.magic != LX_IG_MAGIC || h.version != LX_IG_VERSION) {
+            // (the number is in src/inguest/entry_*.S too: every call would trap, and nobody know why)
+            std::fputs("linuxity: the in-guest handler is of another version than this build\n", stderr);
+            return out;
+        }
         out.common = h.common;
         out.guard_start = h.guard_start;
         out.guard_end = h.guard_end;

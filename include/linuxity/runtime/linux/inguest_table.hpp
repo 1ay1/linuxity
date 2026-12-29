@@ -181,7 +181,8 @@ public:
     // it needs none), which is file (cdev, cino). False when there is no
     // room: the loader then gets the file as it is.
     bool add_subst(std::uint64_t dev, std::uint64_t ino, std::int64_t size, std::int64_t mtime,
-                   std::int64_t mtime_ns, std::string_view copy, std::uint64_t cdev, std::uint64_t cino) {
+                   std::int64_t mtime_ns, std::string_view copy, std::uint64_t cdev, std::uint64_t cino,
+                   std::string_view orig) {
         if (!t_ || copy.size() >= LX_IG_SUBST_PATH) return false;
         const std::uint32_t i = static_cast<std::uint32_t>(ino * 0x9e3779b97f4a7c15ULL >> 40) & (LX_IG_SUBSTS - 1);
         lx_ig_subst* slot = nullptr;
@@ -201,9 +202,38 @@ public:
         s.len = static_cast<std::uint16_t>(copy.size());
         std::memcpy(s.path, copy.data(), copy.size());
         s.path[copy.size()] = 0;
+        s.olen = static_cast<std::uint16_t>(orig.size() < sizeof s.orig ? orig.size() : 0);
+        std::memcpy(s.orig, orig.data(), s.olen);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         store(&s.seq, q + 2);
+        if (copy.empty()) return true;
+        // by the copy's inode too, which is what a mapping of it shows
+        const auto mine = static_cast<std::uint16_t>(&s - t_->subst + 1);
+        const std::uint32_t at = lx_ig_copy_slot(cino);
+        std::uint16_t* to = &t_->copies[at];
+        for (std::uint32_t k = 0; k < LX_IG_PROBES; ++k) {
+            std::uint16_t& c = t_->copies[(at + k) & (LX_IG_COPIES - 1)];
+            if (c == mine || c == 0 || t_->subst[c - 1].cino == cino) { to = &c; break; }
+        }
+        __atomic_store_n(to, mine, __ATOMIC_RELEASE);
         return true;
+    }
+    // What the blob needs to write a process's own maps, and what uname says.
+    void set_maps_names(std::string_view stub, std::string_view dso_dir) {
+        if (!t_ || stub.size() >= sizeof t_->stub || dso_dir.size() >= sizeof t_->dso_dir) return;
+        begin();
+        std::memcpy(t_->stub, stub.data(), stub.size());
+        t_->stub[stub.size()] = 0;
+        std::memcpy(t_->dso_dir, dso_dir.data(), dso_dir.size());
+        t_->dso_dir[dso_dir.size()] = 0;
+        end();
+    }
+    void set_uts(std::span<const std::byte> u) {
+        if (!t_ || (u.size() != LX_IG_UTS && !u.empty())) return;
+        begin();
+        if (!u.empty()) std::memcpy(t_->uts, u.data(), u.size());
+        t_->uts_ok = !u.empty();
+        end();
     }
     // the table, then one page of counters the guests write
     static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + LX_IG_STATS_SIZE;

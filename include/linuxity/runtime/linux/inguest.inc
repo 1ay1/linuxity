@@ -247,6 +247,7 @@ public:
         if ((sc == S2::seccomp && (strict || (ar.arg[0] == 1 && ar.arg[2]))) ||
             (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/ && (strict || ar.arg[2])))
             if (ig_filtered_.insert(tg).second) ig_bar_changed(tg);
+        ig_note_uts(sys, sc == S2::sethostname || sc == S2::setdomainname);
         if (sc == S2::setns || (sc == S2::unshare && (ar.arg[0] & 0x7e020080 /*any CLONE_NEW...*/))) {
             ig_ns_used_ = true;
             ig_set_apart(tg);
@@ -630,7 +631,7 @@ public:
         if (ig_table_)
             (void)ig_own_.add_subst(static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
                                     static_cast<std::int64_t>(st.st_size), static_cast<std::int64_t>(st.st_mtim.tv_sec),
-                                    static_cast<std::int64_t>(st.st_mtim.tv_nsec), c->path, c->dev, c->ino);
+                                    static_cast<std::int64_t>(st.st_mtim.tv_nsec), c->path, c->dev, c->ino, host);
         return c->path.empty() ? nullptr : &c->path;
     }
     // The current process's host maps, as the guest is to read them: a
@@ -1121,16 +1122,34 @@ private:
     template <class S>
     void ig_note_ident(inguest::Region& reg, abi::Sysno sc, S& sys) {
         if constexpr (requires { sys.caller_ident(); }) {
-            std::array<std::uint32_t, 8> now{};
+            static_assert(offsetof(lx_ig_proc, sgid) == offsetof(lx_ig_proc, ids_ok) + 36);
+            std::array<std::uint32_t, 10> now{};
             using S2 = abi::Sysno;
             const bool moving = sc == S2::unshare || sc == S2::setns || sc == S2::execve || sc == S2::execveat;
             if (reg.owner && !moving)
                 if (const auto c = sys.caller_ident())
-                    now = {1u, static_cast<std::uint32_t>(c->pid), c->uid, c->euid, c->gid, c->egid, c->fsuid, c->fsgid};
+                    now = {1u, static_cast<std::uint32_t>(c->pid), c->uid, c->euid, c->gid, c->egid, c->fsuid, c->fsgid,
+                           c->suid, c->sgid};
             if (now == reg.ident) return;
             if (ig_put(cur_, ig_proc_field(reg.base, offsetof(lx_ig_proc, ids_ok)), now)) reg.ident = now;
         }
     }
+
+    // What uname answers, for the blob. While a file that sets the names is
+    // open for writing (/proc/sys/kernel/hostname) the dispatcher is asked,
+    // which then looks at what was written.
+    template <class S>
+    void ig_note_uts(S& sys, bool set) {
+        if constexpr (requires { sys.uts_of(0); }) {
+            const bool ok = sys.uts_settled();
+            if (!set && ok == ig_uts_ok_) return;
+            ig_uts_ok_ = ok;
+            if (!ok) return ig_own_.set_uts({});
+            const auto u = sys.uts_of(0);
+            ig_own_.set_uts(std::as_bytes(std::span{&u, 1}));
+        }
+    }
+    bool ig_uts_ok_{false};
 
     // Seqlock write of one entry into the current task's memory.
     void ig_write_fd(std::uint64_t base, int fd, lx_ig_fd e) {
@@ -1330,6 +1349,7 @@ private:
             if (::process_vm_readv(tg, &l, 1, r, head < n ? 2 : 1, 0) != static_cast<ssize_t>(l.iov_len)) return;
         }
         const auto held_before = reg.held;
+        std::array<std::uint64_t, LX_IG_FDS / 64> dropped{};   // bits the blob has cleared itself
         ig_draining_ = &reg;
         const std::int32_t g = gpid_of(tg);
         auto& fs = k.files();
@@ -1365,6 +1385,7 @@ private:
             }
             if (whole) done = i + 1;
             if (ev.op == LX_IG_EV_NOOP || ev.op == LX_IG_EV_CHDIR || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
+            if (ev.op == LX_IG_EV_CLOSE) dropped[static_cast<std::size_t>(ev.fd) / 64] |= std::uint64_t{1} << (ev.fd % 64);
             if (all && ig_last_[static_cast<std::size_t>(ev.fd)] != i - rd + 1) continue;
             if (ig_older(reg, ev.fd, i)) continue;   // the dispatcher rebound it since, or it is done
             if (!whole) reg.fd_mark[ev.fd] = i + 1;
@@ -1383,9 +1404,10 @@ private:
             if (!same) fs.apply_guest_fd(g, ev.fd, &p, lazy);
         }
         ig_draining_ = nullptr;
-        // An fd opened and closed since the last look leaves held[] as it was.
+        // An fd opened and closed since the last look leaves held[] as it
+        // was; one closed and opened, without the bit it is to have.
         for (std::size_t w = 0; reg.held_ok && w < reg.held.size(); ++w)
-            if (reg.held[w] != held_before[w]) ig_write_held(reg, tg, w);
+            if (reg.held[w] != held_before[w] || (reg.held[w] & dropped[w])) ig_write_held(reg, tg, w);
         if (done != rd) (void)ig_put(tg, pb + offsetof(lx_ig_proc, ev_rd), done);
         if (done != wr) {
             // something unfinished: look again at the next trap
@@ -1449,6 +1471,7 @@ private:
         }
         if (const auto pc = fs.classify("/sys/fs/selinux"); pc.realm == kernel::Realm2::absent && pc.error == Errno::enoent)
             bits |= LX_IG_NO_SELINUX;
+        if (fs.classify("/proc/self/maps").realm == kernel::Realm2::virtual_file) bits |= LX_IG_OWN_MAPS;
         return bits;
     }
 
@@ -1518,6 +1541,8 @@ private:
         ig_own_.set_mounts(ms);
         ig_own_.set_host_owners(fs.host_owners());
         ig_own_.set_host_nodes(ig_host_nodes(fs));
+        ig_own_.set_maps_names(host::exec_stub(), ig_dso_ok() ? ig_dso_.dir() : std::string{});
+        ig_note_uts(sys, true);
         ig_own_.clear_exc_begin();
         ig_flagged_.clear();
         fs.meta().for_each_path([&](const std::string& p) { ig_note_record(fs, p); });
