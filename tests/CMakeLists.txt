@@ -309,6 +309,14 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME nameless COMMAND sh -c
         "[ -n \"$LINUXITY_TEST_ROOT\" ] && [ -x \"$LINUXITY_TEST_ROOT/usr/bin/python3\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /usr/bin/python3 /mnt/nameless_guest.py")
     set_tests_properties(nameless PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # A filesystem one guest process serves and others use (FUSE).
+    add_test(NAME fuse COMMAND sh -c
+        "[ -n \"$LINUXITY_TEST_ROOT\" ] && [ -x \"$LINUXITY_TEST_ROOT/usr/bin/python3\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /usr/bin/python3 /mnt/fuse_guest.py")
+    set_tests_properties(fuse PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # An fd passed over a socket keeps its file's name and owner.
+    add_test(NAME handed COMMAND sh -c
+        "[ -n \"$LINUXITY_TEST_ROOT\" ] && [ -x \"$LINUXITY_TEST_ROOT/usr/bin/python3\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /usr/bin/python3 /mnt/handed_guest.py")
+    set_tests_properties(handed PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # A SIGTRAP somebody sent is a signal like any other, not one of ptrace's stops.
     add_test(NAME sigtrap_sent COMMAND sh -c
         "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /bin/sh /mnt/sigtrap_guest.sh")

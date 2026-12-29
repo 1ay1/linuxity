@@ -1184,6 +1184,8 @@ private:
         std::snprintf(link, sizeof link, "/proc/%d/fd/%d", cur_, fd);
         struct ::stat st{};
         if (::stat(link, &st) != 0) return e;
+        // a file on a FUSE mount: what was written goes to its daemon at the close
+        if (gp[0] == '/' && kernel::fuse::shown(fs.classify(gp).host_path)) return e;
         if (gp[0] != '/' || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) ||
             fs.classify(gp).realm != kernel::Realm2::host_backed) {
             // Not a host file or dir the blob can answer for. If the name is

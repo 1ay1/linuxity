@@ -63,6 +63,8 @@ struct MountEntry {
     std::string fstype{};     // for mountinfo; empty = what holds host_base
     std::string source{};
     std::shared_ptr<void> scratch{};   // the dir behind a tmpfs, while a mount uses it
+    std::string options{};    // the filesystem's own, for mountinfo ("user_id=1000")
+    std::uint32_t minor{0};   // its device is 0:minor; 0 = that of its directory
 
     [[nodiscard]] bool ro() const noexcept { return (attrs & mnt_attr::kRdonly) != 0; }
 };

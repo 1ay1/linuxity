@@ -926,6 +926,7 @@ public:
         std::string root{"/"};    // which part of the filesystem is mounted
         std::string dev;          // "major:minor" of `host`
         std::string opts;         // rw,nosuid,...
+        std::string super;        // the filesystem's own options ("user_id=1000")
         std::string group;        // "shared:1 master:2 "
         bool ours{false};         // linuxity's own, not a guest's mount
     };

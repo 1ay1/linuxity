@@ -42,6 +42,7 @@
 #include "linuxity/kernel/fork_state.hpp"
 #include "linuxity/kernel/journal_tail.hpp"
 #include "linuxity/kernel/fsnotify.hpp"
+#include "linuxity/kernel/fuse.hpp"
 #include "linuxity/kernel/mount_table.hpp"
 
 #include <cstdint>
@@ -434,6 +435,12 @@ public:
     // chdir/fchdir/getcwd and every relative-path absolutize act on the RIGHT
     // process's cwd. A pid with no record inherits the tree default "/".
     void set_current_pid(std::int32_t pid) const noexcept { cur_pid_ = pid; }
+    // The host's /proc directory of the task whose call this is.
+    void set_self_proc(int host_tid) {
+        if (host_tid == self_tid_) return;
+        self_tid_ = host_tid;
+        self_proc_ = "/proc/" + std::to_string(host_tid);
+    }
     // Between calls the supervisor works for itself: with init's cwd, root and
     // fds, in the initial mount namespace -- not those of whoever made the
     // last call, who may be in a chroot or a mount namespace of its own. And
@@ -927,6 +934,15 @@ public:
             // resolve to the host path so open/read/write/mmap ride the true
             // character device with native semantics.
             if (!vf->redirect_host.empty()) {
+                // The caller's own fd: by its task, since linuxity looks at the
+                // path too, and /proc/self is linuxity there (its fd 14 was a
+                // directory, and so the guest's file was one).
+                if (!self_proc_.empty())
+                    for (const std::string_view self : {"/proc/self/fd/", "/proc/thread-self/fd/"})
+                        if (vf->redirect_host.starts_with(self)) {
+                            vf->redirect_host = self_proc_ + "/fd/" + vf->redirect_host.substr(self.size());
+                            break;
+                        }
                 // /sys/class/hwmon/hwmon4 is a host symlink into /sys/devices;
                 // a following lookup lands on its target, kept inside /sys or
                 // /dev so a redirect can't lead the guest elsewhere. Never for
@@ -2036,7 +2052,9 @@ private:
     // through a mount the guest made is named as linuxity's own mounts name
     // it (a bind of the rootfs), or by its scratch dir (a tmpfs).
     [[nodiscard]] std::string record_key(const std::string& name) const {
-        if (name.empty() || name.front() != '/') return name;   // a scratch key already
+        // (a scratch key already: in a sandbox with a root of its own it would
+        // be taken for a file of that)
+        if (name.empty() || name.front() != '/' || name.starts_with(MetaStore::kScratch)) return name;
         const std::string abs = in_real_dir(name);
         const Mount* m = deepest(abs);
         if (!m || m->producer) return abs;
@@ -2062,7 +2080,7 @@ private:
                 (!own || b.host_base.size() > own->host_base.size()))
                 own = &b;
 #if defined(__linux__)
-        if (own && private_tmp(own->host_base)) own = nullptr;   // (as above)
+        if (own && (private_tmp(own->host_base) || fuse::shown(host))) own = nullptr;   // (as above)
 #endif
         return own ? Table::join(own->prefix, Table::below(host, own->host_base))
                    : std::string{MetaStore::kScratch} + host;
@@ -2687,6 +2705,8 @@ private:
     struct Pinned { std::string abs; bool follow; WriteIntent wi; PathClass pc; };
     mutable std::vector<Pinned> pinned_;
     struct Probed { std::string path, target; Probe is; };
+    std::string self_proc_;
+    int self_tid_{0};
     mutable std::vector<Probed> probed_;
     mutable int pins_{0};
 public:
@@ -2722,6 +2742,29 @@ public:
             if (!b.guest && !b.producer && private_tmp(b.host_base) && under(host, b.host_base))
                 return Table::join(b.prefix, Table::below(host, b.host_base));
         return {};
+    }
+    // What the current namespace calls the file at this host path, "" if no
+    // mount shows it (or something else is in its place).
+    [[nodiscard]] std::string name_of_host(const std::string& host) const {
+        struct ::stat want{};
+        if (host.empty() || host.front() != '/' || ::lstat(host.c_str(), &want) != 0) return {};
+        std::string best;
+        std::size_t depth = 0;
+        for (const auto& m : mt_.list()) {
+            if (m.producer) continue;
+            for (const std::string* base : {&m.upper, &m.host_base}) {
+                if (base->empty() || !under(host, *base) || (!best.empty() && base->size() <= depth)) continue;
+                std::string name = Table::join(m.prefix, Table::below(host, *base));
+                const auto pc = classify(name, /*for_write=*/false, /*follow=*/false);
+                struct ::stat st{};
+                if (pc.realm != Realm2::host_backed || ::lstat(pc.host_path.c_str(), &st) != 0 ||
+                    st.st_dev != want.st_dev || st.st_ino != want.st_ino)
+                    continue;
+                best = std::move(name);
+                depth = base->size();
+            }
+        }
+        return best;
     }
     // Is this host path in a directory linuxity made for the guest: the
     // private /tmp, or a tmpfs the guest mounted? The guest's users are the
@@ -2771,6 +2814,10 @@ public:
     // The files and directories of the upper layers that a mount shows which
     // isn't in the first namespace, each once.
     [[nodiscard]] std::vector<std::string> mounted_elsewhere() const { return mt_.shown_elsewhere(); }
+    // A directory of linuxity's own was filled in behind a mount (FUSE).
+    void host_tree_changed() const { forget_links(); }
+    // The name records of a file in such a directory are kept under.
+    [[nodiscard]] std::string key_of(const std::string& host) const { return key_of_host(host); }
     // Is there a tree of mounts only an fd knows?
     [[nodiscard]] bool has_detached_mounts() const { return mt_.any_detached(); }
     // Where those are: every name in one begins with it.

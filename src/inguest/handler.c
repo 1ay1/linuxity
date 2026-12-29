@@ -2257,6 +2257,12 @@ static long do_dup(const struct env* e, uint64_t* f, long nr) {
     if (target == src && nr == NR_dup2)   /* no change, if it is open */
         return fd_same(e, src, &ent, &st) != 0 ? FALLBACK : src;
     if (ent.kind != LX_IG_FD_HOST && ent.kind != LX_IG_FD_NAMED) return FALLBACK;
+    /* onto one that is the supervisor's to close (a file on a FUSE mount, whose
+       contents go to its daemon then) */
+    struct lx_ig_fd over;
+    if (target >= 0 && target != src &&
+        (fd_read(e, target, &over) != 0 || (over.kind == LX_IG_FD_NONE && !fd_plain(e, target, &over))))
+        return FALLBACK;
     if (ev_reserve(e, &ev) != 0) return FALLBACK;
     const long fd = sys(e, nr, src, (long)ARG(f, 1), (long)ARG(f, 2), 0);
     if (fd < 0) { ev_commit(e, &ev, tg, LX_IG_EV_NOOP, -1, 0); return fd; }

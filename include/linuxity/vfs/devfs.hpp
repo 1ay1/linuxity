@@ -237,6 +237,14 @@ namespace lx::vfs {
                 return ok(std::move(vf));
             }
         }
+#if defined(__linux__)
+        // (FUSE is linuxity's own, kernel/fuse.hpp: Android hides the node)
+        if (leaf == "fuse") {
+            kernel::VirtualFile vf;
+            vf.chr = 10u << 8 | 229u;
+            return ok(std::move(vf));
+        }
+#endif
         if (hw_node(abs.substr(5))) {
             kernel::VirtualFile vf;
             vf.redirect_host = std::string{abs};

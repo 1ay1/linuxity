@@ -256,6 +256,11 @@ private:
             return eno_or_ok(fs.attach_tree(std::move(tree), *tgt));
         }
         if (type.empty()) return eno(Errno::einval);
+#if defined(__linux__)
+        if (fuse_type(type))
+            return fuse_mount(*tgt, type, r.arg[0] ? read_string(uaddr(r.arg[0])) : std::string{},
+                              r.arg[4] ? read_string(uaddr(r.arg[4])) : std::string{}, attrs_of_ms(f));
+#endif
         if (!known_fs_type(type)) return eno(Errno::enodev);
         if (!makes_fs(type)) { paper_mounts_.insert(*tgt); return val(0); }
         if (!mount_path_is_dir(*tgt)) return eno(Errno::enotdir);

@@ -1207,6 +1207,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 for (kernel::ProcessTable::MountRow m : rows) {
                     std::string super = m.opts.starts_with("ro") ? "ro" : "rw";
                     if (m.fs == "devpts") super += ",gid=5,mode=620,ptmxmode=000";
+                    if (!m.super.empty()) {
+                        super += "," + m.super;
+                        if (!mountinfo) m.opts += "," + m.super;     // (one list there; fusermount looks for its user)
+                    }
                     if (m.fs.empty()) {
                         // a host directory: what the host has mounted there
                         const GuestMount* h = &r;

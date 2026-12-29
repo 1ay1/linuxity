@@ -55,6 +55,8 @@ template <class Mount>
         r.root = mount_root(m);
         r.ours = !m.guest;
         r.opts = mount_opts(m.attrs);
+        r.super = m.options;
+        if (m.minor) r.dev = "0:" + std::to_string(m.minor);
         // the flags every distribution mounts these with
         if (r.ours && m.attrs == 0)
             r.opts = m.fstype == "proc" || m.fstype == "sysfs" ? "rw,nosuid,nodev,noexec,relatime"

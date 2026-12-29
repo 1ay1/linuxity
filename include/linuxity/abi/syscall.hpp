@@ -43,6 +43,7 @@
 #include "linuxity/abi/fsnotify_events.hpp"
 #include "linuxity/kernel/bpf.hpp"
 #include "linuxity/kernel/fanotify.hpp"
+#include "linuxity/kernel/fuse.hpp"
 #include "linuxity/abi/wire/errno_map.hpp"
 #if defined(__linux__)
 #include <poll.h>
@@ -320,6 +321,9 @@ public:
             auto id = ids();
             k_.files().set_current_pid(id.pid, id.ppid);
             k_.procs().set_reader(id.pid);
+#if defined(__linux__)
+            if constexpr (requires { mem_.host_tid(); }) k_.files().set_self_proc(mem_.host_tid());
+#endif
             k_.files().set_current_mnt_ns(k_.procs().ns_of(id.pid)[kernel::NsKind::mnt]);
             // A task can trap before its spawn event is folded in (or, on a
             // fresh-process fork, have no parent record at all); build its
@@ -353,6 +357,11 @@ public:
             if (const Errno e = ll_gate(sc, r); e != Errno::ok) return eno(e);
         path_too_long_ = false;
         statx_unique_ = sc == Sysno::statx && (r.arg[3] & 0x4000 /*STATX_MNT_ID_UNIQUE*/);
+        learn_fds(sc, r);
+#if defined(__linux__)
+        if (!fuse_mounts_.empty())
+            if (auto o = fuse_gate(sc, r)) return *std::move(o);
+#endif
         // the path arguments themselves, ahead of everything a handler decides
         if (const Errno e = path_gate(sc, r); e != Errno::ok) return eno(e);
         if (k_.files().meta().any_flags())
@@ -388,6 +397,35 @@ public:
     }
 
 private:
+    // An fd another process handed over (SCM_RIGHTS, pidfd_getfd) was never
+    // seen opened: it had the host's name for its file in /proc/self/fd, and
+    // root for an owner. The first call that is about it finds its name.
+    void learn_fds(Sysno sc, const Regs& r) {
+        if constexpr (requires { mem_.host_tid(); }) {
+            const auto learn = [&](int fd) {
+                if (fd < 0 || !k_.files().path_of_fd(fd).empty()) return;
+                const std::string host = tracee_fd_target(fd);
+                if (host.empty() || host.front() != '/') return;      // a pipe, a socket
+                std::string name = k_.files().name_of_host(host);
+                if (!name.empty()) k_.files().bind_fd(fd, std::move(name));
+            };
+            switch (sc) {
+                case Sysno::fstat: case Sysno::fchmod: case Sysno::fchown: case Sysno::fchdir: case Sysno::fstatfs:
+                case Sysno::getdents64: case Sysno::fgetxattr: case Sysno::flistxattr: case Sysno::fsetxattr:
+                case Sysno::fremovexattr:
+                    return learn(static_cast<int>(r.arg[0]));
+                default: break;
+            }
+            const PathArgs a = path_args(sc);
+            for (const auto& [path, dirfd] : {std::pair{a.path, a.dirfd}, std::pair{a.path2, a.dirfd2}}) {
+                if (path < 0) continue;
+                const std::string raw = null_path_arg(r, path) ? std::string{} : read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)]));
+                if (raw.starts_with("/proc/") || raw.starts_with("/dev/fd/")) learn(magic_fd_of(raw));
+                else if (dirfd >= 0 && !raw.starts_with('/')) learn(static_cast<std::int32_t>(r.arg[static_cast<std::size_t>(dirfd)]));
+            }
+        }
+    }
+
     // Set by read_cstr when a string ran past PATH_MAX (see dispatch).
     bool path_too_long_{false};
     bool statx_unique_{false};
@@ -3401,8 +3439,10 @@ private:
                 return eno(e);
         std::string abs = walked ? resolve_raw(r, *walked, at) : resolve_arg(r, path_arg, at);
         if (!wire::has_for(arch_, flags, wire::OpenFlag::nofollow) && !wire::has_for(arch_, flags, wire::OpenFlag::path))
-            if (const int fd = magic_fd_of(abs); fd >= 0)
+            if (const int fd = magic_fd_of(abs); fd >= 0) {
                 if (auto again = reopen_memfd(fd, flags)) return std::move(*again);
+                if (std::string name = reopened_name(fd); !name.empty()) abs = std::move(name);
+            }
         if constexpr (requires { mem_.host_tid_of(0); })
             if (!wire::has_for(arch_, flags, wire::OpenFlag::nofollow))
                 if (auto ns = open_ns_file(abs, flags, path_arg)) return std::move(*ns);
@@ -3467,6 +3507,8 @@ private:
             (pc.realm == kernel::Realm2::virtual_file || pc.realm == kernel::Realm2::host_backed) &&
             !wire::has_for(arch_, flags, wire::OpenFlag::path))
             return kmsg_open(flags, path_arg, /*proc_style=*/abs == "/proc/kmsg");
+        if (abs == "/dev/fuse" && pc.realm != kernel::Realm2::absent && !wire::has_for(arch_, flags, wire::OpenFlag::path))
+            return fuse_open_device(flags);
 #endif
         // A TRAILING SLASH asserts the path is a directory, and that
         // assertion is judged BEFORE O_EXCL's "the name is taken": so
@@ -7273,6 +7315,22 @@ private:
         return Errno::ok;
     }
 
+    // The name of the file or directory `fd` is open on, if that is still what
+    // the name leads to. (Opened again by its fd, a file is what it is by name:
+    // copied up first if it is the image's, and called that afterwards.)
+    [[nodiscard]] std::string reopened_name(int fd) {
+        if constexpr (requires { mem_.host_tid(); }) {
+            std::string name{k_.files().path_of_fd(fd)};
+            if (name.empty() || name.front() != '/' || name.starts_with("/proc/") || name.starts_with("/dev/")) return {};
+            const auto pc = k_.files().classify(name);
+            struct ::stat open{}, there{};
+            if (pc.realm == kernel::Realm2::host_backed && host_fstat(fd, open) == Errno::ok &&
+                ::stat(pc.host_path.c_str(), &there) == 0 && open.st_dev == there.st_dev && open.st_ino == there.st_ino)
+                return name;
+        }
+        return {};
+    }
+
     // open("/proc/self/fd/N") of a memfd. Android's policy lets nobody open
     // one again, and Firefox then shares memory in a way its own processes
     // don't accept from each other: a window, and no page in it. The nearest
@@ -8740,6 +8798,7 @@ private:
 #include "linuxity/abi/sysv_handlers.inc"
 #include "linuxity/abi/file_handles.inc"
 #include "linuxity/abi/mount_handlers.inc"
+#include "linuxity/abi/fuse_handlers.inc"
 #include "linuxity/abi/mount_info.inc"
 #include "linuxity/abi/inode_flags.inc"
 #include "linuxity/abi/fd_queries.inc"
