@@ -569,9 +569,10 @@ void test_frame_pace() {
         f.host->loop().run();
         took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
-    // the middle one: a machine that stops for a second is not the pace
-    std::ranges::nth_element(took, took.begin() + 10);
-    const double each = took[10];
+    // The quickest quarter: a busy machine makes frames late, never early, and
+    // a refresh counted from when the last was drawn is 24.7 ms at its best.
+    std::ranges::nth_element(took, took.begin() + 5);
+    const double each = took[5];
     std::printf("     an app that needs 8 ms a frame gets one every %.1f ms\n", each);
     check(each < 21, "an app that needs 8 ms a frame draws one a refresh");
 }

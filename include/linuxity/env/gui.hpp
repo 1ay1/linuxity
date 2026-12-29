@@ -167,7 +167,9 @@ install() {
           gentoo*) one mail-client/thunderbird-bin ;;
           *) one thunderbird MozillaThunderbird ;;
         esac ;;
-      libreoffice) one libreoffice libreoffice-fresh app-office/libreoffice-bin || flathub org.libreoffice.LibreOffice libreoffice ;;
+      libreoffice)
+        { one libreoffice libreoffice-fresh app-office/libreoffice-bin || flathub org.libreoffice.LibreOffice libreoffice; } &&
+          case $PM in zypper) for part in writer calc impress draw; do one "libreoffice-$part"; done ;; esac ;;   # (its own is the start window alone)
       pcmanfm) one pcmanfm thunar Thunar nautilus x11-misc/pcmanfm ;;
       geany) one geany dev-util/geany gnome-text-editor ;;
       gimp) one gimp media-gfx/gimp || flathub org.gimp.GIMP gimp ;;
