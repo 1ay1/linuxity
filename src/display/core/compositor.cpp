@@ -44,9 +44,11 @@ Compositor::Compositor(Server& server, Host& host, CompositorOptions opts)
     : server_(&server), host_(&host), opts_(opts), seat_(*this) {
     host_->attach(*this);
     add_globals();
+    server_->before_flush = [this] { for (auto& w : windows()) w->settle(); };
 }
 
 Compositor::~Compositor() {
+    server_->before_flush = nullptr;
     // Clients' objects point into us (seat, outputs): end them first.
     server_->on_client_gone = nullptr;
     server_->disconnect_all();
@@ -205,6 +207,7 @@ void Compositor::host_modifiers(Modifiers m) { seat_.modifiers(m); }
 void Compositor::host_outputs_changed() {
     sync_outputs();
     for (auto& w : windows()) w->host_output(0);
+    for (auto& f : outputs_listeners_) f();
 }
 
 void Compositor::host_keyboard_changed() { seat_.keyboard_changed(); }

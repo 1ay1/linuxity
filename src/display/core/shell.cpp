@@ -116,7 +116,12 @@ protected:
             case XdgWmBase::Req::get_xdg_surface: {
                 auto s = client().get<Surface>(a.obj(1));
                 if (!s) { post_error(XdgWmBase::Error::role, "no such surface"); return; }
-                (void)client().create<ShellSurface>(a.new_id(0), version(), *comp_, s);
+                if (s->xdg_object() || s->role() || !(s->role_name().empty() || s->role_name().starts_with("xdg_"))) {
+                    post_error(XdgWmBase::Error::role, "the surface is something else already");
+                    return;
+                }
+                if (s->has_buffer()) { post_error(XdgWmBase::Error::invalid_surface_state, "the surface has a buffer"); return; }
+                if (auto x = client().create<ShellSurface>(a.new_id(0), version(), *comp_, s)) s->set_xdg_object(x.get());
                 break;
             }
             default: break;   // pong: we never ping
@@ -139,6 +144,10 @@ protected:
             return;
         }
         if (auto d = client().create<Decoration>(a.new_id(0), 1, t)) {
+            if (Surface* s = t->xdg() ? t->xdg()->surface() : nullptr; s && s->has_buffer()) {
+                d->post_error(ZxdgToplevelDecorationV1::Error::unconfigured_buffer, "the toplevel has a buffer already");
+                return;
+            }
             t->set_decoration_object(d.get());
             ShellSurface* xs = t->xdg();
             if (xs && xs->initial_committed()) { d->announce(); t->configure(); }
@@ -236,6 +245,7 @@ std::uint32_t ShellSurface::send_configure() {
     const std::uint32_t serial = comp_->server().next_serial();
     send(proto::XdgSurface::Ev::configure, serial);
     sent_serials_.push_back(serial);
+    ever_configured_ = true;
     return serial;
 }
 
@@ -246,7 +256,10 @@ void ShellSurface::request(std::uint16_t op, wire::Args& a) {
         case R::get_toplevel: {
             if (toplevel_ || popup_) { post_error(proto::XdgSurface::Error::already_constructed, "already has a role"); return; }
             if (!s || !s->set_role("xdg_toplevel", this, *this, static_cast<std::uint32_t>(XdgWmBase::Error::role))) return;
-            if (auto t = client().create<Toplevel>(a.new_id(0), version(), self())) toplevel_ = t.get();
+            if (auto t = client().create<Toplevel>(a.new_id(0), version(), self())) {
+                toplevel_ = t.get();
+                t->say_capabilities();
+            }
             break;
         }
         case R::get_popup: {
@@ -267,8 +280,9 @@ void ShellSurface::request(std::uint16_t op, wire::Args& a) {
         case R::ack_configure: {
             const std::uint32_t serial = a.u(0);
             const auto it = std::find(sent_serials_.begin(), sent_serials_.end(), serial);
-            if (it == sent_serials_.end()) break;   // stale or unknown: harmless
+            if (it == sent_serials_.end()) { post_error(proto::XdgSurface::Error::invalid_serial, "no configure waits for this ack"); return; }
             sent_serials_.erase(sent_serials_.begin(), std::next(it));
+            if (static_cast<std::int32_t>(serial - since_) < 0) break;
             acked_any_ = true;
             last_acked_ = serial;
             commits_at_ack_ = commits_;
@@ -356,7 +370,7 @@ void ShellSurface::unmap() {
     close_window();
     initial_commit_seen_ = false;
     acked_any_ = false;
-    sent_serials_.clear();
+    since_ = comp_->server().next_serial();
 }
 
 void ShellSurface::host_configure(Size size, WindowStates states) {
@@ -403,7 +417,10 @@ void ShellSurface::host_focus(bool focused) {
 }
 void ShellSurface::on_destroy() {
     unmap();
-    if (Surface* s = surface()) s->clear_role_impl(this);
+    if (Surface* s = surface()) {
+        s->clear_role_impl(this);
+        s->set_xdg_object(nullptr);
+    }
 }
 
 // -- xdg_toplevel ---------------------------------------------------------------
@@ -421,7 +438,13 @@ void Toplevel::request(std::uint16_t op, wire::Args& a) {
             if (w) w->set_title(title_);
             break;
         case R::set_app_id: app_id_ = a.str(0); break;
-        case R::set_parent: parent_ = a.obj(0) ? client().get<Toplevel>(a.obj(0)) : nullptr; break;
+        case R::set_parent: {
+            auto p = a.obj(0) ? client().get<Toplevel>(a.obj(0)) : nullptr;
+            for (const Toplevel* up = p.get(); up; up = up->parent())
+                if (up == this) { post_error(XdgToplevel::Error::invalid_parent, "a window is no dialog of its own"); return; }
+            parent_ = p;
+            break;
+        }
         case R::move: if (w) w->begin_move(); break;
         case R::resize:
             if (a.u(2) > 10 || a.u(2) == 3 || a.u(2) == 7) { post_error(XdgToplevel::Error::invalid_resize_edge, "bad edge"); return; }
@@ -452,23 +475,31 @@ void Toplevel::request(std::uint16_t op, wire::Args& a) {
     }
 }
 
+void Toplevel::say_capabilities() {
+    if (version() < 5) return;
+    const std::uint32_t caps[] = {static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::maximize),
+                                  static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::fullscreen),
+                                  static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::minimize)};
+    send(XdgToplevel::Ev::wm_capabilities, wire::Array{std::as_bytes(std::span{caps})});
+}
+
 void Toplevel::initial_configure() {
     Compositor& comp = xdg()->comp();
     if (version() >= 4 && !comp.outputs().empty()) {
         const Rect wa = comp.outputs().front().logical;
         send(XdgToplevel::Ev::configure_bounds, wa.w, wa.h);
     }
-    if (version() >= 5) {
-        const std::uint32_t caps[] = {static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::maximize),
-                                      static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::fullscreen),
-                                      static_cast<std::uint32_t>(XdgToplevel::WmCapabilities::minimize)};
-        send(XdgToplevel::Ev::wm_capabilities, wire::Array{std::as_bytes(std::span{caps})});
-    }
     if (decoration_) decoration_->announce();
     else if (Surface* s = xdg()->surface(); s && s->wanted_decorations()) decorations_ = *s->wanted_decorations();
     if (const auto init = comp.host().initial_state(parent() != nullptr)) {
         size_ = init->size;
         states_ = init->states;
+    } else if (want_maximized_ || want_fullscreen_) {
+        if (const auto large = comp.host().large_size(want_fullscreen_)) {
+            size_ = *large;
+            states_.maximized = want_maximized_;
+            states_.fullscreen = want_fullscreen_;
+        }
     }
     configure();
 }
@@ -518,7 +549,10 @@ void Toplevel::on_mapped() {
 }
 
 void Toplevel::on_destroy() {
-    if (decoration_) decoration_ = nullptr;
+    if (decoration_) {
+        decoration_->post_error(ZxdgToplevelDecorationV1::Error::orphaned, "the decoration goes before its toplevel");
+        decoration_ = nullptr;
+    }
     if (ShellSurface* xs = xdg()) {
         xs->unmap();
         xs->attach_toplevel(nullptr);
@@ -575,6 +609,17 @@ void Popup::dismiss() {
     dismissed_ = true;
     send(XdgPopup::Ev::popup_done);
     if (ShellSurface* xs = xdg()) xs->unmap();
+}
+
+void Popup::parent_moved() {
+    ShellSurface* xs = xdg();
+    if (!pos_.reactive || !xs || !xs->window()) return;
+    const Rect was = placement_;
+    AppWindow* const p = parent();
+    if (!p || !p->window()) return;
+    if (pos_.place(p->window()->work_area().moved(p->view().origin() - p->window_geometry().origin())) == was) return;
+    configure();
+    xs->window()->move_popup(window_offset());
 }
 
 void Popup::on_mapped() {

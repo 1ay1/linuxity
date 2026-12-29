@@ -102,15 +102,14 @@ struct Viewport {
 // Double-buffered surface state (wl_surface's "pending" and "cached").
 struct SurfaceState {
     bool attached{false};          // attach seen this cycle
-    // A synchronized subsurface's cached frame: its own full copy, applied
-    // on the parent's commit. Unsynchronized commits update the surface's
-    // content in place instead and never set this.
-    std::shared_ptr<Pixels> staged;
+    // The buffer committed: copied, and given back, when this is applied. For
+    // a synchronized subsurface that is with its parent's commit.
+    std::shared_ptr<Buffer> held;
     bool unmap{false};             // attach(null)
     Rect damage;                   // buffer pixels, union
     bool damage_all{false};
     Point delta;
-    std::optional<std::int32_t> scale;
+    std::optional<std::int32_t> scale, transform;
     std::optional<std::optional<Region>> input, opaque;   // set: nullopt inner = infinite
     std::optional<Viewport> viewport;
     std::vector<std::shared_ptr<Callback>> frames;
@@ -122,6 +121,8 @@ class ViewportObj;
 
 // wp_fractional_scale_v1.preferred_scale, in 120ths
 void send_fractional_scale(FractionalScale& f, double scale);
+// what a viewport shows is not in the buffer, or (no destination) no whole size
+void refuse_viewport(ViewportObj& v, bool outside);
 
 class Surface final : public Object<proto::WlSurface> {
 public:
@@ -171,6 +172,10 @@ public:
     // `blame`) if it already has a different one.
     bool set_role(std::string_view name, SurfaceRole* impl, Resource& blame, std::uint32_t code);
     void clear_role_impl(SurfaceRole* impl) { if (role_ == impl) role_ = nullptr; }
+    // the xdg_surface made of it (with a role or not yet)
+    [[nodiscard]] ShellSurface* xdg_object() const noexcept { return xdg_object_; }
+    void set_xdg_object(ShellSurface* s) noexcept { xdg_object_ = s; }
+    [[nodiscard]] bool has_buffer() const noexcept { return content_ || (pending_.attached && !pending_.unmap); }
 
     // the subsurface tree
     [[nodiscard]] const std::vector<std::weak_ptr<Surface>>& stack() const noexcept { return stack_; }
@@ -199,8 +204,9 @@ protected:
 
 private:
     void commit();
-    [[nodiscard]] bool take_buffer(SurfaceState& st);   // the attached buffer -> content
+    void take_buffer(SurfaceState& st);         // the buffer committed -> content
     void apply(SurfaceState& st);
+    void stage_children();
     void children_commit();
     void surface_gone_hooks();
 
@@ -222,6 +228,8 @@ private:
     std::int32_t scale_{1};
     std::optional<Region> input_;      // nullopt = infinite
     Point delta_;
+    std::int32_t transform_{0};
+    ShellSurface* xdg_object_{nullptr};
     SurfaceRole* role_{nullptr};
     std::string role_name_;
     std::weak_ptr<Surface> parent_;
@@ -229,6 +237,11 @@ private:
     bool stack_dirty_{false};
     Point position_, pending_position_;
     bool position_dirty_{false};
+    // Where its children are is part of a surface's state: asked for, then
+    // committed (these), then, with its own parent if synchronized, applied.
+    std::vector<std::weak_ptr<Surface>> staged_stack_;
+    bool stack_staged_{false};
+    std::optional<Point> staged_position_;
     bool sync_{true};
     std::vector<std::weak_ptr<Resource>> entered_;
     std::int32_t preferred_scale_{0};
@@ -280,6 +293,8 @@ public:
     // Where `s` sits in view coordinates (for pointer grabs).
     [[nodiscard]] std::optional<Point> origin_of(const Surface* s) const;
     void schedule_present();
+    // What was committed, taken into account for what the pointer is over.
+    void settle();
 
     // SurfaceRole
     [[nodiscard]] bool role_borrows() const override;
@@ -289,6 +304,9 @@ public:
     void host_focus(bool focused) override;
     void host_pointer_motion(double x, double y, std::uint32_t t) override;
     void host_pointer_leave() override;
+    void host_moved() override;
+    void host_pointer_taken() override;
+    void host_pointer_moved_by(double dx, double dy, std::uint32_t t) override;
     void host_pointer_button(PointerButton b, bool pressed, std::uint32_t t) override;
     void host_scroll(const ScrollEvent& e, std::uint32_t t) override;
     [[nodiscard]] bool host_hit(double x, double y) const override;
@@ -344,6 +362,7 @@ public:
     std::uint32_t send_configure();            // xdg_surface.configure (after the role's own)
     [[nodiscard]] bool configured() const noexcept { return acked_any_; }
     [[nodiscard]] bool initial_committed() const noexcept { return initial_commit_seen_; }
+    [[nodiscard]] bool ever_configured() const noexcept { return ever_configured_; }
     void unmap();
 
     // role links
@@ -378,6 +397,8 @@ private:
     std::uint64_t commits_{0}, commits_at_ack_{0};   // buffer commits, and how many when the last ack came
     bool acked_any_{false};
     bool initial_commit_seen_{false};
+    bool ever_configured_{false};
+    std::uint32_t since_{0};                   // a configure before this was for what it was before it was unmapped
 };
 
 class Decoration;
@@ -389,6 +410,7 @@ public:
 
     void configure();                          // toplevel.configure + xdg_surface.configure
     void initial_configure();
+    void say_capabilities();
     void host_wants(Size size, WindowStates states);
     [[nodiscard]] const std::string& title() const noexcept { return title_; }
     [[nodiscard]] const std::string& app_id() const noexcept { return app_id_; }
@@ -434,6 +456,7 @@ public:
     // Where its window's view origin sits relative to the parent's view.
     [[nodiscard]] Point window_offset() const;
     void dismiss();             // popup_done
+    void parent_moved();        // on the screen
     [[nodiscard]] bool grabbing() const noexcept { return grab_; }
     void on_mapped();
 
@@ -509,6 +532,22 @@ public:
     void pointer_leave(AppWindow& win);
     void pointer_button(AppWindow& win, PointerButton b, bool pressed, std::uint32_t t);
     void pointer_scroll(AppWindow& win, const ScrollEvent& e, std::uint32_t t);
+    void pointer_taken(AppWindow& win);         // the host does something else with it, buttons and all
+    // The window's surfaces are others, or elsewhere: what is the pointer over now?
+    void look_again(AppWindow& win);
+    [[nodiscard]] bool pointer_in(const AppWindow& w) const { return ptr_window_.lock().get() == &w; }
+    [[nodiscard]] bool touching(const AppWindow& w) const;      // the pointer or a finger is in it
+    // The pointer is kept on this surface (pointer-constraints): it does not
+    // move there, or not out of the region.
+    struct Hold { std::weak_ptr<Surface> on; bool locked; std::optional<Region> region; };
+    void hold_pointer(std::optional<Hold> h);
+    [[nodiscard]] std::pair<double, double> pointer_at() const noexcept { return {ptr_x_, ptr_y_}; }
+    // The pointer has come to, or left, a surface.
+    std::function<void()> on_pointer_focus;
+    // It went this far, over a surface of `to`.
+    std::function<void(Client& to, double dx, double dy, std::uint32_t t)> on_relative_motion;
+    // For a host that holds the pointer still (HostWindow::hold_pointer).
+    void pointer_moved_by(double dx, double dy, std::uint32_t t);
     [[nodiscard]] std::uint32_t last_press_serial() const noexcept { return press_serial_; }
 
     // touch, from a window
@@ -528,6 +567,7 @@ public:
     void type(std::string_view utf8);
     void release_all();                         // the host lost focus: nothing is held
     void focus_window(AppWindow* win);         // the host focused this window (null: none)
+    [[nodiscard]] bool under_popups(const AppWindow* w) const;     // the popups are of this window
     void refocus();                             // recompute after a popup grab change
     void keyboard_changed();                    // new layout / repeat settings
 
@@ -558,14 +598,16 @@ public:
     void source_gone(const SelectionSource* src);
     // For those who are no Wayland client: hear of a new owner (null: the
     // host's, or nobody), what types there are, and read one.
-    // The pointer went this far, over a surface of `to`. True: it holds the
-    // pointer locked, and is not to hear where it is.
-    std::function<bool(Client& to, double dx, double dy, std::uint32_t t)> on_relative_motion;
     using SelectionListener = std::function<void(const SelectionSource* now)>;
     void add_selection_listener(SelectionListener f) { selection_listeners_.push_back(std::move(f)); }
     [[nodiscard]] std::vector<std::string> selection_mimes() const;
     void read_selection(std::string_view mime, wire::Fd to);
     [[nodiscard]] static const std::vector<std::string>& text_mimes();
+    // the primary selection (what is marked, for the middle button)
+    void set_primary(const std::shared_ptr<SelectionSource>& src);
+    [[nodiscard]] std::shared_ptr<SelectionSource> primary() const { auto s = primary_.lock(); return s && s->live() ? s : nullptr; }
+    void primary_gone(const SelectionSource* src);
+    void add_primary_listener(std::function<void()> f) { primary_listeners_.push_back(std::move(f)); }
     void host_clipboard_check();               // pull the host's clipboard if it changed
 
     // a surface is going away
@@ -577,6 +619,7 @@ private:
     void send_pointer_enter(Surface& s, double lx, double ly);
     void send_pointer_leave();
     void pointer_frame(Client& c);
+    template <class F> void lift(F&& gone);
     void keyboard_enter(Surface* s);
     void send_modifiers(Client* only = nullptr);
     void offer_selection(Client& to);
@@ -617,6 +660,10 @@ private:
     std::weak_ptr<AppWindow> ptr_window_;
     double ptr_x_{0}, ptr_y_{0};
     std::uint32_t buttons_down_{0};
+    double ptr_vx_{0}, ptr_vy_{0};              // where in ptr_window_'s view
+    std::optional<Hold> hold_;
+    [[nodiscard]] bool may_set_cursor(std::uint32_t serial) const;
+    std::vector<std::uint32_t> enters_;         // the serials of the pointer's coming to ptr_focus_
     std::uint32_t enter_serial_{0}, press_serial_{0}, key_serial_{0};
     std::vector<FocusListener> focus_listeners_;
 
@@ -626,6 +673,7 @@ private:
     std::uint32_t term_shift_{0};   // a Cmd key a terminal gets as Ctrl+Shift (seat.cpp)
     Modifiers mods_;
     std::vector<std::weak_ptr<AppWindow>> popups_;
+    std::vector<std::weak_ptr<AppWindow>> leaving_;     // ... that go when the button is let go
 
     std::weak_ptr<Surface> cursor_surface_;
     Point cursor_hotspot_;
@@ -634,6 +682,8 @@ private:
 
     std::weak_ptr<SelectionSource> selection_;
     std::vector<SelectionListener> selection_listeners_;
+    std::weak_ptr<SelectionSource> primary_;
+    std::vector<std::function<void()>> primary_listeners_;
     bool selection_from_host_{false};
     std::uint64_t host_clip_gen_{0};
     std::string keymap_text_;
@@ -664,6 +714,8 @@ public:
 
     // run once with the next refresh, after its frame callbacks
     void after_frame(std::function<void()> f) { after_.push_back(std::move(f)); start_ticker(); }
+    // the screens are others, or have other sizes
+    void add_outputs_listener(std::function<void()> f) { outputs_listeners_.push_back(std::move(f)); }
     // frame callbacks fire on the next refresh
     void queue_frame(std::shared_ptr<Callback> cb, Surface& of);
     // ... or now: a client blocked on its frame callback may draw at once
@@ -724,6 +776,7 @@ private:
     struct Frame { std::weak_ptr<Callback> cb; std::weak_ptr<Surface> of; };
     void start_ticker();
     std::vector<std::function<void()>> after_;
+    std::vector<std::function<void()>> outputs_listeners_;
     std::vector<Frame> frames_, hidden_frames_;   // the latter's windows are out of sight
     std::unique_ptr<EventLoop::Source> ticker_;
     static constexpr int kIdleTicks = 6;

@@ -23,6 +23,9 @@ namespace lx::display {
 
 using namespace proto;
 
+// surface.cpp's: a wl_region (0: none, which is all there is)
+std::optional<Region> region_of(Client& c, ObjectId id);
+
 namespace {
 
 // One whose requests need no answer (its destructor is the server's business).
@@ -36,55 +39,146 @@ protected:
 
 // -- layer shell ------------------------------------------------------------------
 //
-// Here there is no desktop to be a layer of. Such a surface is a window like
-// any other: alone on a phone it is a task of its own; with a window of the
-// same program's on screen it still is. Its size is what it asks for, and all
-// of the screen in the directions it is anchored at both edges.
+// The parts of a desktop: panels, launchers, wallpapers. On a host that has a
+// desktop (Host::has_desktop) they are laid out here, on the first screen: at
+// the edges they are anchored to, clear of the zones others keep for
+// themselves, and windows are left the rest. On one that has none (a phone, a
+// Mac, whose desktop is its own) such a surface is a window like any other. Its
+// size is then what it asks for, and all of the screen where it leaves that open.
+class LayerSurface;
+struct Layers {
+    Compositor* comp;
+    std::vector<LayerSurface*> all;          // in the order they came
+    Rect room{};
+    void arrange();
+    [[nodiscard]] Rect screen() const { return comp->outputs().empty() ? Rect{0, 0, 1280, 800} : comp->outputs()[0].logical; }
+};
+
 class LayerSurface final : public Object<ZwlrLayerSurfaceV1>, public AppWindow {
+    using A = ZwlrLayerSurfaceV1::Anchor;
+    using E = ZwlrLayerSurfaceV1::Error;
 public:
-    LayerSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s, std::string name)
-        : Object(c, v, id), AppWindow(comp, std::move(s)), name_(std::move(name)) {}
+    LayerSurface(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Surface> s, std::string name,
+                 std::uint32_t layer, std::shared_ptr<Layers> in)
+        : Object(c, v, id), AppWindow(comp, std::move(s)), name_(std::move(name)), layers_(std::move(in)) {
+        pending_.layer = want_.layer = static_cast<LayerPlace::Layer>(layer);
+    }
 
     [[nodiscard]] std::shared_ptr<AppWindow> window_self() override { return std::static_pointer_cast<LayerSurface>(shared_from_this()); }
     [[nodiscard]] bool window_alive() const override { return alive(); }
     [[nodiscard]] bool is_main() const override { return true; }
     [[nodiscard]] std::string_view app_name() const override { return name_; }
-    void role_surface_gone() override { close_window(); }
+    void role_surface_gone() override { gone(); }
     void host_close() override { send(ZwlrLayerSurfaceV1::Ev::closed); }
     void host_configure(Size size, WindowStates) override {
-        if (size.w <= 0 || size.h <= 0 || size == room_) return;
+        if (comp_->host().has_desktop() || size.w <= 0 || size.h <= 0 || size == room_) return;
         room_ = size;
-        configure();
+        configure(sized());
+    }
+    void host_focus(bool on) override {
+        focused_ = on;
+        if (want_.keyboard != LayerPlace::Keyboard::none || !on) AppWindow::host_focus(on);
     }
     void role_commit() override {
         Surface* const s = surface();
         if (!s) return;
+        const bool typed = want_.keyboard != LayerPlace::Keyboard::none;
         want_ = pending_;
+        if ((want_.size.w == 0 && !across()) || (want_.size.h == 0 && !along()))
+            return post_error(E::invalid_size, "no size, and not anchored to both edges");
         if (!s->mapped_content()) {
             close_window();
             acked_ = false;
-            const auto init = comp().host().initial_state(false);
-            room_ = init ? init->size : screen();
-            return configure();
+            told_ = {-1, -1};
+            if (!in_) { layers_->all.push_back(this); in_ = true; }
+            const auto init = comp_->host().initial_state(false);
+            room_ = init ? init->size : layers_->screen().size();
+        } else if (!acked_) {
+            return post_error(E::invalid_surface_state, "a buffer before the first configure");
         }
-        if (!acked_) {
-            post_error(ZwlrLayerSurfaceV1::Error::invalid_surface_state, "a buffer before the first configure");
-            return;
+        if (comp_->host().has_desktop()) layers_->arrange();
+        else configure(sized());
+        if (!s->mapped_content()) return;
+        if (window_) {
+            if (typed != (want_.keyboard != LayerPlace::Keyboard::none) && focused_) AppWindow::host_focus(!typed);
+            return schedule_present();
         }
-        if (window_) { configure(); return schedule_present(); }
         build_scene(scene_, scene_surfaces_);
         WindowSpec spec;
         spec.title = spec.app_id = name_;
         spec.decorations = Decorations::client;
-        (void)open_window(spec);
+        if (comp_->host().has_desktop()) spec.layer = place_;
+        if (open_window(spec) && comp_->host().has_desktop()) layers_->arrange();      // (its zone counts from now on)
+    }
+
+    // -- for Layers
+    [[nodiscard]] bool across() const noexcept { return (want_.anchor & (A::left | A::right)) == (A::left | A::right); }
+    [[nodiscard]] bool along() const noexcept { return (want_.anchor & (A::top | A::bottom)) == (A::top | A::bottom); }
+    [[nodiscard]] std::int32_t zone() const noexcept { return want_.zone; }
+    [[nodiscard]] LayerPlace::Layer layer() const noexcept { return want_.layer; }
+    // Its rectangle in `b`, and what its zone leaves of `room`.
+    void lay(const Rect& b, Rect& room) {
+        const auto axis = [](std::int32_t at, std::int32_t len, std::int32_t want, bool low, bool high, std::int32_t ml, std::int32_t mh) {
+            if (want == 0) return std::pair{at + ml, std::max(1, len - ml - mh)};
+            if (low == high) return std::pair{at + (len - want) / 2, want};
+            return std::pair{low ? at + ml : at + len - want - mh, want};
+        };
+        const auto& w = want_;
+        const auto [x, cx] = axis(b.x, b.w, w.size.w, w.anchor & A::left, w.anchor & A::right, w.left, w.right);
+        const auto [y, cy] = axis(b.y, b.h, w.size.h, w.anchor & A::top, w.anchor & A::bottom, w.top, w.bottom);
+        if (window_ && w.zone > 0) {
+            const bool h = across() || !(w.anchor & (A::left | A::right)), v = along() || !(w.anchor & (A::top | A::bottom));
+            if (h && !v) {
+                const std::int32_t n = std::min(w.zone + (w.anchor & A::top ? w.top : w.bottom), room.h);
+                if (w.anchor & A::top) room.y += n;
+                room.h -= n;
+            } else if (v && !h) {
+                const std::int32_t n = std::min(w.zone + (w.anchor & A::left ? w.left : w.right), room.w);
+                if (w.anchor & A::left) room.x += n;
+                room.w -= n;
+            }
+        }
+        const LayerPlace p{w.layer, w.keyboard, {x, y, cx, cy}};
+        if (p != place_) {
+            place_ = p;
+            if (window_) window_->place_layer(p);
+        }
+        configure({cx, cy});
     }
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         using R = ZwlrLayerSurfaceV1::Req;
         switch (op) {
-            case R::set_size: pending_.size = {std::clamp(a.i(0), 0, 16384), std::clamp(a.i(1), 0, 16384)}; break;
-            case R::set_anchor: pending_.anchor = a.u(0); break;
-            case R::ack_configure: acked_ = true; break;
+            case R::set_size:
+                if (a.u(0) > 16384 || a.u(1) > 16384) return post_error(E::invalid_size, "too large");
+                pending_.size = {static_cast<std::int32_t>(a.u(0)), static_cast<std::int32_t>(a.u(1))};
+                break;
+            case R::set_anchor:
+                if (a.u(0) > 15) return post_error(E::invalid_anchor, "no such edge");
+                pending_.anchor = a.u(0);
+                break;
+            case R::set_exclusive_zone: pending_.zone = std::min(a.i(0), 16384); break;
+            case R::set_margin:
+                pending_.top = a.i(0);
+                pending_.right = a.i(1);
+                pending_.bottom = a.i(2);
+                pending_.left = a.i(3);
+                break;
+            case R::set_keyboard_interactivity:
+                if (a.u(0) > (version() >= 4 ? 2u : 1u)) return post_error(E::invalid_keyboard_interactivity, "no such interactivity");
+                pending_.keyboard = static_cast<LayerPlace::Keyboard>(a.u(0));
+                break;
+            case R::set_layer:
+                if (a.u(0) > 3) return post_error(E::invalid_surface_state, "no such layer");
+                pending_.layer = static_cast<LayerPlace::Layer>(a.u(0));
+                break;
+            case R::ack_configure: {
+                const auto it = std::ranges::find(sent_, a.u(0));
+                if (it == sent_.end()) return post_error(E::invalid_surface_state, "no configure waits for this ack");
+                sent_.erase(sent_.begin(), std::next(it));
+                acked_ = true;
+                break;
+            }
             case R::get_popup:
                 if (auto p = client().get<Popup>(a.obj(0))) p->set_parent(window_self());
                 break;
@@ -92,42 +186,73 @@ protected:
         }
     }
     void on_destroy() override {
-        close_window();
+        gone();
         if (Surface* s = surface()) s->clear_role_impl(this);
     }
 private:
-    struct Want { Size size; std::uint32_t anchor{0}; };
-    [[nodiscard]] Size screen() const {
-        return comp_->outputs().empty() ? Size{1280, 800} : Size{comp_->outputs()[0].logical.w, comp_->outputs()[0].logical.h};
+    struct Want {
+        Size size;
+        std::uint32_t anchor{0};
+        std::int32_t zone{0}, top{0}, right{0}, bottom{0}, left{0};
+        LayerPlace::Layer layer{LayerPlace::Layer::top};
+        LayerPlace::Keyboard keyboard{LayerPlace::Keyboard::none};
+    };
+    void gone() {
+        close_window();
+        if (!std::exchange(in_, false)) return;
+        std::erase(layers_->all, this);
+        layers_->arrange();
     }
-    void configure() {
-        using A = ZwlrLayerSurfaceV1::Anchor;
-        Size s = want_.size;
-        if (s.w == 0 || (want_.anchor & (A::left | A::right)) == (A::left | A::right)) s.w = room_.w;
-        if (s.h == 0) s.h = room_.h;
-        s = {std::min(s.w, room_.w), std::min(s.h, room_.h)};
-        if (s == told_ && acked_) return;
+    [[nodiscard]] Size sized() const {
+        return {std::min(want_.size.w ? want_.size.w : room_.w, room_.w), std::min(want_.size.h ? want_.size.h : room_.h, room_.h)};
+    }
+    void configure(Size s) {
+        if (s == told_) return;
         told_ = s;
-        send(ZwlrLayerSurfaceV1::Ev::configure, comp().server().next_serial(), static_cast<std::uint32_t>(s.w), static_cast<std::uint32_t>(s.h));
+        sent_.push_back(comp_->server().next_serial());
+        send(ZwlrLayerSurfaceV1::Ev::configure, sent_.back(), static_cast<std::uint32_t>(s.w), static_cast<std::uint32_t>(s.h));
     }
     std::string name_;
+    std::shared_ptr<Layers> layers_;
     Want pending_, want_;
-    Size room_, told_;
-    bool acked_{false};
+    LayerPlace place_;
+    Size room_, told_{-1, -1};
+    std::vector<std::uint32_t> sent_;
+    bool acked_{false}, in_{false}, focused_{false};
 };
+
+// Those that keep a zone for themselves first, from the top layer down; then the
+// others in what is left (or, with a zone of -1, on all of the screen).
+void Layers::arrange() {
+    if (!comp->host().has_desktop()) return;
+    const Rect all_of_it = screen();
+    Rect left = all_of_it;
+    for (const bool zoned : {true, false})
+        for (int l = 3; l >= 0; --l)
+            for (LayerSurface* s : std::vector(all))
+                if (static_cast<int>(s->layer()) == l && (s->zone() > 0) == zoned) s->lay(s->zone() < 0 ? all_of_it : left, left);
+    if (left == room) return;
+    room = left;
+    comp->host().set_room_for_windows(room);
+}
 
 class LayerShell final : public Object<ZwlrLayerShellV1> {
 public:
-    LayerShell(Client& c, std::uint32_t v, ObjectId id, Compositor& comp) : Object(c, v, id), comp_(&comp) {}
+    LayerShell(Client& c, std::uint32_t v, ObjectId id, Compositor& comp, std::shared_ptr<Layers> l)
+        : Object(c, v, id), comp_(&comp), layers_(std::move(l)) {}
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op != ZwlrLayerShellV1::Req::get_layer_surface) return;
         auto s = client().get<Surface>(a.obj(1));
-        auto l = client().create<LayerSurface>(a.new_id(0), version(), *comp_, s, std::string{a.str(4)});
-        if (l && s) (void)s->set_role("zwlr_layer_surface_v1", l.get(), *this, static_cast<std::uint32_t>(ZwlrLayerShellV1::Error::role));
+        if (a.u(3) > 3) return post_error(ZwlrLayerShellV1::Error::invalid_layer, "no such layer");
+        auto l = client().create<LayerSurface>(a.new_id(0), version(), *comp_, s, std::string{a.str(4)}, a.u(3), layers_);
+        if (!l || !s) return;
+        if (!s->set_role("zwlr_layer_surface_v1", l.get(), *this, static_cast<std::uint32_t>(ZwlrLayerShellV1::Error::role))) return;
+        if (s->has_buffer()) post_error(ZwlrLayerShellV1::Error::already_constructed, "the surface has a buffer");
     }
 private:
     Compositor* comp_;
+    std::shared_ptr<Layers> layers_;
 };
 
 // -- data control ---------------------------------------------------------------------
@@ -142,45 +267,69 @@ public:
     void cancelled() override { this->send(SourceI::Ev::cancelled); }
     [[nodiscard]] bool live() const override { return this->alive(); }
     [[nodiscard]] Client* from() const override { return &this->client(); }
+    // False: it is, or was, a selection already.
+    [[nodiscard]] bool use() { return !std::exchange(used_, true); }
 protected:
-    void request(std::uint16_t op, wire::Args& a) override { if (op == SourceI::Req::offer) mimes.emplace_back(a.str(0)); }
-    void on_destroy() override { seat_->source_gone(this); }
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != SourceI::Req::offer) return;
+        if (used_) return this->post_error(SourceI::Error::invalid_offer, "it is a selection already");
+        mimes.emplace_back(a.str(0));
+    }
+    void on_destroy() override {
+        seat_->source_gone(this);
+        seat_->primary_gone(this);
+    }
 private:
     Seat* seat_;
+    bool used_{false};
 };
 
 template <class OfferI>
 class ControlOffer final : public Object<OfferI> {
 public:
-    ControlOffer(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object<OfferI>(c, v, id), seat_(&s) {}
+    ControlOffer(Client& c, std::uint32_t v, ObjectId id, Seat& s, bool primary) : Object<OfferI>(c, v, id), seat_(&s), primary_(primary) {}
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
-        if (op == OfferI::Req::receive) seat_->read_selection(a.str(0), a.take_fd(1));
+        if (op != OfferI::Req::receive) return;
+        auto fd = a.take_fd(1);
+        if (!primary_) seat_->read_selection(a.str(0), std::move(fd));
+        else if (auto s = seat_->primary()) s->send_to(a.str(0), std::move(fd));
     }
 private:
     Seat* seat_;
+    bool primary_;
 };
 
 struct ControlDevices {
-    std::vector<std::pair<std::weak_ptr<Resource>, std::function<void()>>> all;
+    std::vector<std::pair<std::weak_ptr<Resource>, std::function<void(bool primary)>>> all;
+    void offer(bool primary) {
+        std::erase_if(all, [](const auto& d) { return d.first.expired(); });
+        for (const auto& d : all) d.second(primary);
+    }
 };
 
 template <class DeviceI, class SourceI, class OfferI>
 class ControlDevice final : public Object<DeviceI> {
 public:
     ControlDevice(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object<DeviceI>(c, v, id), seat_(&s) {}
-    void offer() {
-        const auto mimes = seat_->selection_mimes();
-        if (mimes.empty()) { this->send(DeviceI::Ev::selection, wire::Null{}); return; }
-        auto o = this->client().template create_server_side<ControlOffer<OfferI>>(this->version(), *seat_);
+    void offer(bool primary) {
+        if (primary && this->version() < DeviceI::iface.events[DeviceI::Ev::primary_selection].since) return;
+        const auto say = primary ? DeviceI::Ev::primary_selection : DeviceI::Ev::selection;
+        const auto marked = primary ? seat_->primary() : nullptr;
+        const auto mimes = primary ? (marked ? marked->mimes : std::vector<std::string>{}) : seat_->selection_mimes();
+        if (mimes.empty()) { this->send(say, wire::Null{}); return; }
+        auto o = this->client().template create_server_side<ControlOffer<OfferI>>(this->version(), *seat_, primary);
         this->send(DeviceI::Ev::data_offer, wire::NewId{o->id()});
         for (const auto& m : mimes) o->send(OfferI::Ev::offer, m);
-        this->send(DeviceI::Ev::selection, wire::Object{o->id()});
+        this->send(say, wire::Object{o->id()});
     }
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
-        if (op == DeviceI::Req::set_selection)
-            seat_->set_selection(a.obj(0) ? this->client().template get<ControlSource<SourceI>>(a.obj(0)) : nullptr);
+        if (op != DeviceI::Req::set_selection && op != DeviceI::Req::set_primary_selection) return;
+        auto src = a.obj(0) ? this->client().template get<ControlSource<SourceI>>(a.obj(0)) : nullptr;
+        if (src && !src->use()) return this->post_error(DeviceI::Error::used_source, "the source was used before");
+        if (op == DeviceI::Req::set_selection) seat_->set_selection(src);
+        else seat_->set_primary(src);
     }
 private:
     Seat* seat_;
@@ -198,8 +347,9 @@ protected:
         } else if (op == ManagerI::Req::get_data_device) {
             auto d = this->client().template create<ControlDevice<DeviceI, SourceI, OfferI>>(a.new_id(0), this->version(), *seat_);
             if (!d) return;
-            devices_->all.push_back({d, [w = std::weak_ptr{d}] { if (auto x = w.lock(); x && x->alive()) x->offer(); }});
-            d->offer();
+            devices_->all.push_back({d, [w = std::weak_ptr{d}](bool primary) { if (auto x = w.lock(); x && x->alive()) x->offer(primary); }});
+            d->offer(false);
+            d->offer(true);
         }
     }
 private:
@@ -239,10 +389,46 @@ private:
 };
 
 // -- a caught pointer ----------------------------------------------------------------------
-
+//
+// An app may keep the pointer on a surface: locked (it hears of motion, not of
+// a place) or confined to a region of it. It has it while the pointer is there
+// and the window is the one with the keyboard; it is told when that begins and
+// when it ends, for good if it asked for one time only.
+class Constraint : public Resource {
+public:
+    using Resource::Resource;
+    std::weak_ptr<Surface> on;
+    std::optional<Region> region;
+    bool locks{false}, once{false}, active{false}, over{false};
+    virtual void tell(bool active) = 0;
+};
 struct Caught {
+    Seat* seat;
     std::vector<std::weak_ptr<Resource>> relative;
-    std::map<const Client*, std::weak_ptr<Resource>> locks;
+    std::vector<std::weak_ptr<Constraint>> constraints;
+    bool looking{false};
+
+    void look() {
+        if (looking) return;            // (what is done here has the pointer looked for again)
+        looking = true;
+        std::erase_if(constraints, [](const auto& w) { auto c = w.lock(); return !c || !c->alive(); });
+        Surface* const at = seat->pointer_focus();
+        Surface* const keys = seat->keyboard_focus();
+        const auto [x, y] = seat->pointer_at();
+        for (const auto& w : std::vector(constraints)) {
+            const auto c = w.lock();
+            const auto s = c ? c->on.lock() : nullptr;
+            if (!c || c->over) continue;
+            const bool here = s && s->alive() && s.get() == at && keys && keys->root() == at->root();
+            if (c->active == here || (here && c->region && !c->region->contains(x, y))) continue;
+            c->active = here;
+            c->over = !here && c->once;
+            if (here) seat->hold_pointer(Seat::Hold{s, c->locks, c->region});
+            else seat->hold_pointer(std::nullopt);
+            c->tell(here);
+        }
+        looking = false;
+    }
 };
 
 using RelativePointer = Inert<ZwpRelativePointerV1>;
@@ -258,24 +444,45 @@ private:
     std::shared_ptr<Caught> k_;
 };
 
-// Locked: the app wants to hear of motion, not of a place. The host's pointer
-// goes on as ever (a phone has none to hold), the app is sent only the way it
-// went; so it is told at once that it has the lock.
-using Locked = Inert<ZwpLockedPointerV1>;
-using Confined = Inert<ZwpConfinedPointerV1>;
+template <class I>
+class Kept final : public Constraint {
+public:
+    Kept(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<Caught> k) : Constraint(c, I::iface, v, id), k_(std::move(k)) {}
+    void tell(bool now) override { send(now ? std::uint16_t{0} : std::uint16_t{1}); }       // (locked, unlocked; confined, unconfined)
+protected:
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op != I::Req::set_region) return;
+        region = region_of(client(), a.obj(0));
+        if (active) k_->seat->hold_pointer(Seat::Hold{on, locks, region});
+    }
+    void on_destroy() override {
+        if (active) k_->seat->hold_pointer(std::nullopt);
+        active = false;
+    }
+private:
+    std::shared_ptr<Caught> k_;
+};
 class Constraints final : public Object<ZwpPointerConstraintsV1> {
 public:
     Constraints(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<Caught> k) : Object(c, v, id), k_(std::move(k)) {}
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
-        if (op == ZwpPointerConstraintsV1::Req::lock_pointer) {
-            if (auto l = client().create<Locked>(a.new_id(0), version())) {
-                k_->locks[&client()] = l;
-                l->send(ZwpLockedPointerV1::Ev::locked);
-            }
-        } else if (op == ZwpPointerConstraintsV1::Req::confine_pointer) {
-            if (auto l = client().create<Confined>(a.new_id(0), version())) l->send(ZwpConfinedPointerV1::Ev::confined);
-        }
+        using R = ZwpPointerConstraintsV1::Req;
+        if (op != R::lock_pointer && op != R::confine_pointer) return;
+        const auto s = client().get<Surface>(a.obj(1));
+        for (const auto& w : k_->constraints)
+            if (auto c = w.lock(); c && c->alive() && !c->over && s && c->on.lock() == s)
+                return post_error(ZwpPointerConstraintsV1::Error::already_constrained, "the pointer is kept on this surface already");
+        std::shared_ptr<Constraint> c;
+        if (op == R::lock_pointer) c = client().create<Kept<ZwpLockedPointerV1>>(a.new_id(0), version(), k_);
+        else c = client().create<Kept<ZwpConfinedPointerV1>>(a.new_id(0), version(), k_);
+        if (!c) return;
+        c->on = s;
+        c->locks = op == R::lock_pointer;
+        c->region = region_of(client(), a.obj(3));
+        c->once = a.u(4) == static_cast<std::uint32_t>(ZwpPointerConstraintsV1::Lifetime::oneshot);
+        k_->constraints.push_back(c);
+        k_->look();
     }
 private:
     std::shared_ptr<Caught> k_;
@@ -361,17 +568,17 @@ void add_maker(Server& s, std::uint32_t v, typename Maker<I>::Make m) {
 void bind_desktop_globals(Compositor& comp);
 void bind_desktop_globals(Compositor& comp) {
     Server& s = comp.server();
-    s.add_global<ZwlrLayerShellV1>(4, [&comp](Client& c, std::uint32_t v, ObjectId id) { (void)c.create<LayerShell>(id, v, comp); });
+    auto layers = std::make_shared<Layers>(&comp);
+    s.add_global<ZwlrLayerShellV1>(4, [&comp, layers](Client& c, std::uint32_t v, ObjectId id) { (void)c.create<LayerShell>(id, v, comp, layers); });
+    comp.add_outputs_listener([layers] { layers->arrange(); });
 
     auto devices = std::make_shared<ControlDevices>();
-    comp.seat().add_selection_listener([devices](const SelectionSource*) {
-        std::erase_if(devices->all, [](const auto& d) { return d.first.expired(); });
-        for (const auto& d : devices->all) d.second();
-    });
+    comp.seat().add_selection_listener([devices](const SelectionSource*) { devices->offer(false); });
+    comp.seat().add_primary_listener([devices] { devices->offer(true); });
     s.add_global<ExtDataControlManagerV1>(1, [&comp, devices](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<ControlManager<ExtDataControlManagerV1, ExtDataControlDeviceV1, ExtDataControlSourceV1, ExtDataControlOfferV1>>(id, v, comp.seat(), devices);
     });
-    s.add_global<ZwlrDataControlManagerV1>(1, [&comp, devices](Client& c, std::uint32_t v, ObjectId id) {
+    s.add_global<ZwlrDataControlManagerV1>(2, [&comp, devices](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<ControlManager<ZwlrDataControlManagerV1, ZwlrDataControlDeviceV1, ZwlrDataControlSourceV1, ZwlrDataControlOfferV1>>(id, v, comp.seat(), devices);
     });
 
@@ -379,7 +586,7 @@ void bind_desktop_globals(Compositor& comp) {
         if (auto p = c.create<Presentation>(id, v, comp)) p->send(WpPresentation::Ev::clock_id, static_cast<std::uint32_t>(CLOCK_MONOTONIC));
     });
 
-    auto caught = std::make_shared<Caught>();
+    auto caught = std::make_shared<Caught>(&comp.seat());
     comp.seat().on_relative_motion = [caught](Client& to, double dx, double dy, std::uint32_t t) {
         std::erase_if(caught->relative, [](const auto& w) { return w.expired(); });
         for (const auto& w : caught->relative)
@@ -388,13 +595,11 @@ void bind_desktop_globals(Compositor& comp) {
                 p->send(ZwpRelativePointerV1::Ev::relative_motion, static_cast<std::uint32_t>(us >> 32), static_cast<std::uint32_t>(us),
                         wire::Fixed::from(dx), wire::Fixed::from(dy), wire::Fixed::from(dx), wire::Fixed::from(dy));
             }
-        const auto l = caught->locks.find(&to);
-        if (l == caught->locks.end()) return false;
-        const auto lock = l->second.lock();
-        if (lock && lock->alive()) return true;
-        caught->locks.erase(l);
-        return false;
+        // (into the region of one that waits for it to come there)
+        if (std::ranges::any_of(caught->constraints, [](const auto& w) { auto c = w.lock(); return c && c->region && !c->active; })) caught->look();
     };
+    comp.seat().on_pointer_focus = [caught] { caught->look(); };
+    comp.seat().add_focus_listener([caught](Surface*, Surface*) { caught->look(); });
     s.add_global<ZwpRelativePointerManagerV1>(1, [caught](Client& c, std::uint32_t v, ObjectId id) { (void)c.create<RelativeManager>(id, v, caught); });
     s.add_global<ZwpPointerConstraintsV1>(1, [caught](Client& c, std::uint32_t v, ObjectId id) { (void)c.create<Constraints>(id, v, caught); });
 

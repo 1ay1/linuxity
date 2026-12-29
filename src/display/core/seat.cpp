@@ -141,6 +141,7 @@ void Seat::add_pointer(const std::shared_ptr<Pointer>& p) {
     // already over one of its surfaces: it needs an enter of its own
     if (auto s = ptr_focus_.lock(); s && &s->client() == &p->client()) {
         enter_serial_ = comp_->server().next_serial();
+        enters_.push_back(enter_serial_);
         p->send(WlPointer::Ev::enter, enter_serial_, wire::Object{s->id()}, wire::Fixed::from(ptr_x_), wire::Fixed::from(ptr_y_));
         p->send(WlPointer::Ev::frame);
     }
@@ -216,6 +217,7 @@ void Seat::pointer_frame(Client& c) {
 void Seat::send_pointer_enter(Surface& s, double lx, double ly) {
     ptr_focus_ = s.self();
     enter_serial_ = comp_->server().next_serial();
+    enters_ = {enter_serial_};
     each_pointer(s.client(), [&](Pointer& p) {
         p.send(WlPointer::Ev::enter, enter_serial_, wire::Object{s.id()}, wire::Fixed::from(lx), wire::Fixed::from(ly));
     });
@@ -228,18 +230,33 @@ void Seat::send_pointer_leave() {
     const std::uint32_t serial = comp_->server().next_serial();
     each_pointer(s->client(), [&](Pointer& p) { p.send(WlPointer::Ev::leave, serial, wire::Object{s->id()}); });
     pointer_frame(s->client());
+    if (on_pointer_focus) on_pointer_focus();
 }
 
 void Seat::pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t) {
     if (dragging()) return drag_motion(win, vx, vy, t);
     auto focus = ptr_focus_.lock();
     double lx = 0, ly = 0;
-    if (buttons_down_ && focus && ptr_window_.lock().get() == &win) {
-        // implicit grab: the pressed surface keeps the pointer
+    const bool here = focus && ptr_window_.lock().get() == &win;
+    const bool held = here && hold_ && hold_->on.lock() == focus;
+    ptr_vx_ = vx;
+    ptr_vy_ = vy;
+    if ((buttons_down_ && here) || held) {
+        // implicit grab: the pressed surface keeps the pointer (as does one it is held on)
         const auto o = win.origin_of(focus.get());
         if (!o) return;
         lx = vx - o->x;
         ly = vy - o->y;
+        if (held && !hold_->locked) {
+            lx = std::clamp(lx, 0.0, std::max(0.0, focus->size().w - 1.0));
+            ly = std::clamp(ly, 0.0, std::max(0.0, focus->size().h - 1.0));
+            if (const auto& r = hold_->region; r && !r->contains(lx, ly)) {      // along its edge, if that is one
+                if (r->contains(lx, ptr_y_)) ly = ptr_y_;
+                else if (r->contains(ptr_x_, ly)) lx = ptr_x_;
+                else return;
+            }
+            if (lx == ptr_x_ && ly == ptr_y_) return;
+        }
     } else {
         ptr_window_ = win.window_self();
         Surface* hit = win.pick(vx, vy, lx, ly);
@@ -251,6 +268,7 @@ void Seat::pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t)
             ptr_x_ = lx;
             ptr_y_ = ly;
             pointer_frame(hit->client());
+            if (on_pointer_focus) on_pointer_focus();
             return;
         }
         if (!hit || (lx == ptr_x_ && ly == ptr_y_)) return;   // (hosts look again before a click)
@@ -259,11 +277,36 @@ void Seat::pointer_motion(AppWindow& win, double vx, double vy, std::uint32_t t)
     ptr_x_ = lx;
     ptr_y_ = ly;
     auto s = ptr_focus_.lock();
-    if (on_relative_motion && on_relative_motion(s->client(), dx, dy, t)) return pointer_frame(s->client());
+    if (on_relative_motion) on_relative_motion(s->client(), dx, dy, t);
+    if (held && hold_->locked) return pointer_frame(s->client());
     each_pointer(s->client(), [&](Pointer& p) {
         p.send(WlPointer::Ev::motion, t, wire::Fixed::from(lx), wire::Fixed::from(ly));
     });
     pointer_frame(s->client());
+}
+
+void Seat::pointer_taken(AppWindow& win) {
+    if (ptr_window_.lock().get() != &win) return;
+    buttons_down_ = 0;
+    if (!dragging()) send_pointer_leave();
+}
+
+void Seat::pointer_moved_by(double dx, double dy, std::uint32_t t) {
+    auto s = ptr_focus_.lock();
+    if (!s || !s->alive() || dragging()) return;
+    if (on_relative_motion) on_relative_motion(s->client(), dx, dy, t);
+    pointer_frame(s->client());
+}
+
+void Seat::hold_pointer(std::optional<Hold> h) {
+    hold_ = std::move(h);
+    auto w = ptr_window_.lock();
+    if (!w || !w->window()) return;
+    auto s = hold_ ? hold_->on.lock() : nullptr;
+    const auto o = s ? w->origin_of(s.get()) : std::nullopt;
+    using P = HostWindow::PointerHold;
+    if (o) w->window()->hold_pointer(hold_->locked ? P::still : P::inside, Rect{o->x, o->y, s->size().w, s->size().h});
+    else w->window()->hold_pointer(P::none, {});
 }
 
 void Seat::pointer_leave(AppWindow& win) {
@@ -274,7 +317,7 @@ void Seat::pointer_leave(AppWindow& win) {
 }
 
 void Seat::pointer_button(AppWindow& win, PointerButton b, bool pressed, std::uint32_t t) {
-    if (pressed && !popups_.empty() && !in_popup_chain(&win)) dismiss_popups();
+    const bool outside = pressed && !popups_.empty() && !in_popup_chain(&win);
     if (pressed) ++buttons_down_;
     else if (buttons_down_) --buttons_down_;
     if (dragging()) {
@@ -282,7 +325,10 @@ void Seat::pointer_button(AppWindow& win, PointerButton b, bool pressed, std::ui
         return;
     }
     auto s = ptr_focus_.lock();
-    if (!s || !s->alive()) return;
+    if (!s || !s->alive()) {
+        if (outside) dismiss_popups();
+        return;
+    }
     const std::uint32_t serial = comp_->server().next_serial();
     if (pressed) press_serial_ = serial;
     each_pointer(s->client(), [&](Pointer& p) {
@@ -290,6 +336,18 @@ void Seat::pointer_button(AppWindow& win, PointerButton b, bool pressed, std::ui
                pressed ? WlPointer::ButtonState::pressed : WlPointer::ButtonState::released);
     });
     pointer_frame(s->client());
+    // A click beside its menus is told the app, all of it, and then they go
+    // (those that were there: it may have opened another). In another app's
+    // window they go at once.
+    if (outside) {
+        auto top = popups_.back().lock();
+        if (Surface* const m = top ? top->surface() : nullptr; m && &m->client() == &s->client()) leaving_ = popups_;
+        else dismiss_popups();
+    } else if (!buttons_down_ && !leaving_.empty()) {
+        const auto gone = std::exchange(leaving_, {});
+        for (auto it = gone.rbegin(); it != gone.rend(); ++it)
+            if (auto p = it->lock(); p && p->popup() && in_popup_chain(p.get())) p->popup()->dismiss();
+    }
 }
 
 void Seat::pointer_scroll(AppWindow&, const ScrollEvent& e, std::uint32_t t) {
@@ -401,8 +459,14 @@ bool Seat::has_pointer(const Client& c) const {
     return focus && &focus->client() == &c;
 }
 
-void Seat::set_cursor(Pointer& from, std::uint32_t, std::shared_ptr<Surface> s, Point hotspot) {
-    if (!has_pointer(from.client())) return;
+// It says which coming of the pointer it means (or which click or key since,
+// as some do); of one that is over it means nothing.
+bool Seat::may_set_cursor(std::uint32_t serial) const {
+    return serial == press_serial_ || serial == key_serial_ || std::ranges::contains(enters_, serial);
+}
+
+void Seat::set_cursor(Pointer& from, std::uint32_t serial, std::shared_ptr<Surface> s, Point hotspot) {
+    if (!has_pointer(from.client()) || !may_set_cursor(serial)) return;
     if (!s) {
         cursor_surface_.reset();
         comp_->host().set_cursor({});
@@ -474,7 +538,19 @@ void Seat::keyboard_enter(Surface* s) {
     for (auto& f : focus_listeners_) f(before, s);
 }
 
+bool Seat::under_popups(const AppWindow* w) const {
+    for (const auto& p : popups_)
+        for (auto q = p.lock(); q; ) {
+            if (q.get() == w) return true;
+            Popup* const at = q->popup();
+            q = at && at->parent() ? at->parent()->window_self() : nullptr;
+        }
+    return false;
+}
+
 void Seat::focus_window(AppWindow* win) {
+    // (another window has the keyboard: a menu that is open is not for it)
+    if (win && !popups_.empty() && !under_popups(win)) dismiss_popups();
     if (win) focused_window_ = win->window_self();
     else focused_window_.reset();
     refocus();
@@ -642,7 +718,34 @@ bool Seat::in_popup_chain(const AppWindow* w) const {
 
 // -- teardown ----------------------------------------------------------------------------
 
+// The fingers on what is gone from the screen: the app is not to wait for them.
+template <class F>
+void Seat::lift(F&& gone) {
+    std::vector<Client*> to;
+    for (const Finger& f : fingers_)
+        if (auto on = f.on.lock(); on && gone(f, *on)) {
+            const std::uint32_t serial = comp_->server().next_serial();
+            each_touch(on->client(), [&](Touch& c) { c.send(WlTouch::Ev::up, serial, comp_->server().now_ms(), f.id); });
+            to.push_back(&on->client());
+        }
+    std::erase_if(fingers_, [&](const Finger& f) { auto on = f.on.lock(); return !on || gone(f, *on); });
+    std::ranges::sort(to);
+    to.erase(std::unique(to.begin(), to.end()), to.end());
+    for (Client* c : to) each_touch(*c, [](Touch& t) { t.send(WlTouch::Ev::frame); });
+}
+
+bool Seat::touching(const AppWindow& w) const {
+    return pointer_in(w) || std::ranges::any_of(fingers_, [&w](const Finger& f) { return f.win.lock().get() == &w; });
+}
+
+void Seat::look_again(AppWindow& win) {
+    lift([&win](const Finger& f, const Surface& on) { return f.win.lock().get() == &win && !win.origin_of(&on); });
+    if (buttons_down_ || dragging() || !pointer_in(win)) return;
+    pointer_motion(win, ptr_vx_, ptr_vy_, comp_->server().now_ms());
+}
+
 void Seat::unmapped(Surface* s) {
+    lift([s](const Finger&, Surface& on) { return on.root() == s; });
     drag_forget(s, true);
     auto in_tree = [s](const std::shared_ptr<Surface>& f) { return f && f->root() == s; };
     if (in_tree(ptr_focus_.lock())) { buttons_down_ = 0; send_pointer_leave(); }
@@ -655,7 +758,7 @@ void Seat::unmapped(Surface* s) {
 
 void Seat::forget(Surface* s) {
     drag_forget(s, false);
-    std::erase_if(fingers_, [s](const Finger& f) { auto on = f.on.lock(); return !on || on.get() == s; });
+    lift([s](const Finger&, const Surface& on) { return &on == s; });
     if (ptr_focus_.lock().get() == s) { ptr_focus_.reset(); buttons_down_ = 0; }
     if (kb_focus_.lock().get() == s) kb_focus_.reset();
     if (cursor_surface_.lock().get() == s) cursor_surface_.reset();

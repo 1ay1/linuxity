@@ -1074,9 +1074,28 @@ void test_drag_that_comes_to_nothing() {
         DragFixture f;
         f.drag(f.press());
         f.wb->host_pointer_motion(30, 20, 3);
+        f.sync();
+        const auto offer = f.entered(f.b);
+        f.c->req(offer, WlDataOffer::Req::accept, 1u, wire::Null{});
+        f.sync();
         f.wb->host_pointer_button(PointerButton::left, false, 4);
         f.sync();
         check(f.c->has("wl_data_source", "cancelled", f.src) && !f.c->has("wl_data_device", "drop"), "let go where nobody accepts it: cancelled");
+    }
+    {
+        // the app's answer and the drop cross
+        DragFixture f;
+        f.drag(f.press());
+        f.wb->host_pointer_motion(30, 20, 3);
+        f.wb->host_pointer_button(PointerButton::left, false, 4);
+        f.sync();
+        check(f.c->has("wl_data_source", "cancelled", f.src) && f.c->has("wl_data_device", "drop"), "let go before the app had answered: cancelled, and it hears of the drop");
+        const auto offer = f.entered(f.b);
+        f.c->req(offer, WlDataOffer::Req::accept, 1u, "text/uri-list");
+        f.c->req(offer, WlDataOffer::Req::set_actions, 3u, 1u);
+        f.c->req(offer, WlDataOffer::Req::finish);
+        f.sync();
+        check(!f.c->has("wl_display", "error"), "and is not to blame for finishing it");
     }
     {
         DragFixture f;

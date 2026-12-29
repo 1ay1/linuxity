@@ -11,7 +11,6 @@ void AppWindow::build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& who
     who.clear();
     auto visit = [&](auto&& self_fn, Surface& s, Point at) -> void {
         auto add_self = [&] {
-            if (!s.pixels()) return;
             Layer l;
             l.id = s.uid();
             l.rect = {at.x, at.y, s.size().w, s.size().h};
@@ -23,6 +22,7 @@ void AppWindow::build_scene(Scene& out, std::vector<std::weak_ptr<Surface>>& who
             out.layers.push_back(std::move(l));
             who.push_back(s.self());
         };
+        if (!s.pixels()) return;                // (nor is what is on it, of a surface that is not shown)
         if (s.stack().empty()) { add_self(); return; }
         for (const auto& w : s.stack()) {
             auto c = w.lock();
@@ -50,12 +50,21 @@ void AppWindow::schedule_present() {
     });
 }
 
+void AppWindow::settle() {
+    if (!present_scheduled_ || !window_ || !comp_->seat().touching(*this)) return;
+    const Rect old_view = scene_.view, old_geom = scene_.geometry;
+    build_scene(scene_, scene_surfaces_);
+    if (old_view != scene_.view || old_geom != scene_.geometry) scene_moved();
+    comp_->seat().look_again(*this);
+}
+
 void AppWindow::present_now() {
     if (!window_) return;
     const Rect old_view = scene_.view, old_geom = scene_.geometry;
     build_scene(scene_, scene_surfaces_);
     if (old_view != scene_.view || old_geom != scene_.geometry) scene_moved();
-    present_scene();
+    comp_->seat().look_again(*this);
+    if (window_) present_scene();
 }
 
 // Hand the scene to the host; its damage is then shown.
@@ -115,7 +124,13 @@ std::optional<Point> AppWindow::origin_of(const Surface* s) const {
 
 void AppWindow::host_focus(bool focused) { comp_->seat().focus_window(focused ? this : nullptr); }
 void AppWindow::host_pointer_motion(double x, double y, std::uint32_t t) { comp_->seat().pointer_motion(*this, x, y, t); }
+void AppWindow::host_moved() {
+    for (auto& w : comp_->windows())
+        if (Popup* const p = w->popup(); p && p->parent() == this) p->parent_moved();
+}
+void AppWindow::host_pointer_taken() { comp_->seat().pointer_taken(*this); }
 void AppWindow::host_pointer_leave() { comp_->seat().pointer_leave(*this); }
+void AppWindow::host_pointer_moved_by(double dx, double dy, std::uint32_t t) { comp_->seat().pointer_moved_by(dx, dy, t); }
 void AppWindow::host_pointer_button(PointerButton b, bool pressed, std::uint32_t t) {
     comp_->seat().pointer_button(*this, b, pressed, t);
 }

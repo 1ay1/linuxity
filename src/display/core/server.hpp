@@ -202,6 +202,7 @@ public:
     [[nodiscard]] std::size_t client_count() const noexcept { return clients_.size(); }
     // Called when a client goes away (the compositor tears down its windows).
     std::function<void(Client&)> on_client_gone;
+    std::function<void()> before_flush;
     std::function<void()> on_idle_change;   // client count changed
     bool verbose{false};                    // log client connects/disconnects
 

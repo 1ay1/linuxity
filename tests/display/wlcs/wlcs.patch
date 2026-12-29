@@ -1,0 +1,200 @@
+diff --git a/include/xdg_shell_stable.h b/include/xdg_shell_stable.h
+index 52fff6e..432da63 100644
+--- a/include/xdg_shell_stable.h
++++ b/include/xdg_shell_stable.h
+@@ -42,8 +42,13 @@ public:
+ 
+     operator xdg_surface*() const {return shell_surface;}
+ 
++    // The commit without a buffer, its configure, and the ack: only then may a buffer be attached
++    void initial_commit(wlcs::Client& client);
++
+ private:
+     xdg_surface* shell_surface;
++    wl_surface* surface;
++    bool initial{false};
+ };
+ 
+ class XdgToplevelStable
+diff --git a/src/surface_builder.cpp b/src/surface_builder.cpp
+index 9d2ef84..ebdcdba 100644
+--- a/src/surface_builder.cpp
++++ b/src/surface_builder.cpp
+@@ -96,6 +96,13 @@ auto wlcs::XdgStableSurfaceBuilder::build(
+         *xdg_surface,
+         left_offset, top_offset,
+         size.first - left_offset - right_offset, size.second -bottom_offset - top_offset);
++    xdg_surface->initial_commit(client);
++    ON_CALL(*xdg_surface, configure(testing::_))
++        .WillByDefault(
++            [xdg = static_cast<struct xdg_surface*>(*xdg_surface)](uint32_t serial)
++            {
++                xdg_surface_ack_configure(xdg, serial);
++            });
+     surface->attach_visible_buffer(size.first, size.second);
+     surface->run_on_destruction(
+         [xdg_surface, xdg_toplevel]() mutable
+diff --git a/src/xdg_shell_stable.cpp b/src/xdg_shell_stable.cpp
+index 3c6a2dc..4e201c2 100644
+--- a/src/xdg_shell_stable.cpp
++++ b/src/xdg_shell_stable.cpp
+@@ -29,8 +29,26 @@ wlcs::XdgSurfaceStable::XdgSurfaceStable(wlcs::Client& client, wlcs::Surface& su
+         throw std::runtime_error("XDG shell stable not supported by compositor");
+     shell_surface = xdg_wm_base_get_xdg_surface(client.xdg_shell_stable(), surface);
+     static struct xdg_surface_listener const listener = {
+-        [](void* data, auto, auto... args) { static_cast<XdgSurfaceStable*>(data)->configure(args...); }};
++        [](void* data, auto xdg, uint32_t serial)
++        {
++            auto const self = static_cast<XdgSurfaceStable*>(data);
++            if (self->initial)
++            {
++                xdg_surface_ack_configure(xdg, serial);
++                self->initial = false;
++                return;
++            }
++            self->configure(serial);
++        }};
+     xdg_surface_add_listener(shell_surface, &listener, this);
++    this->surface = surface;
++}
++
++void wlcs::XdgSurfaceStable::initial_commit(wlcs::Client& client)
++{
++    initial = true;
++    wl_surface_commit(surface);
++    client.dispatch_until([this]() { return !initial; });
+ }
+ 
+ wlcs::XdgSurfaceStable::~XdgSurfaceStable()
+diff --git a/tests/wl_subsurface.cpp b/tests/wl_subsurface.cpp
+index 46c06c9..62bafc6 100644
+--- a/tests/wl_subsurface.cpp
++++ b/tests/wl_subsurface.cpp
+@@ -426,7 +426,7 @@ TEST_P(SubsurfaceTest, place_below_simple)
+     ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface_moving_down))
+         << "subsurface.place_below() did not have an effect";
+ 
+-    ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface))
++    ASSERT_THAT(input_device->focused_window(), Eq((wl_surface*)subsurface))
+         << "wrong surface/subsurface on top";
+ }
+ 
+@@ -444,7 +444,7 @@ TEST_P(SubsurfaceTest, place_above_simple)
+     ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface_being_covered))
+         << "subsurface.place_above() did not have an effect";
+ 
+-    ASSERT_THAT(input_device->focused_window(), Ne((wl_surface*)subsurface))
++    ASSERT_THAT(input_device->focused_window(), Eq((wl_surface*)subsurface))
+         << "wrong surface/subsurface on top";
+ }
+ 
+diff --git a/tests/wl_surface_input_region.cpp b/tests/wl_surface_input_region.cpp
+index d24f4af..f07e4bc 100644
+--- a/tests/wl_surface_input_region.cpp
++++ b/tests/wl_surface_input_region.cpp
+@@ -664,6 +664,9 @@ TEST_P(SurfaceInputCombinations, input_seen_after_surface_unmapped_and_remapped)
+     wl_surface_commit(wl_surface);
+     client.roundtrip();
+ 
++    // Mapping it again begins as the first time did
++    wl_surface_commit(wl_surface);
++    client.roundtrip();
+     surface->attach_visible_buffer(surface_size.first, surface_size.second);
+ 
+     auto const device = input->create_device(the_server());
+@@ -706,6 +709,8 @@ TEST_P(SurfaceInputCombinations, input_seen_by_subsurface_after_parent_unmapped_
+     wl_surface_commit(parent_wl_surface);
+     client.roundtrip();
+ 
++    wl_surface_commit(parent_wl_surface);
++    client.roundtrip();
+     parent->attach_visible_buffer(surface_size.first, surface_size.second);
+     //the_server().move_surface_to(*parent, top_left.first, top_left.second);
+ 
+diff --git a/tests/wlr_layer_shell_v1.cpp b/tests/wlr_layer_shell_v1.cpp
+index 472e36a..d462b1b 100644
+--- a/tests/wlr_layer_shell_v1.cpp
++++ b/tests/wlr_layer_shell_v1.cpp
+@@ -323,6 +323,8 @@ public:
+             {
+                 layer_surface.emplace(client, surface, layer.value());
+                 zwlr_layer_surface_v1_set_size(layer_surface.value(), width, height);
++                wl_surface_commit(surface);
++                layer_surface->dispatch_until_configure();
+                 surface.attach_visible_buffer(width, height);
+             }
+         }
+@@ -1031,6 +1033,8 @@ TEST_P(LayerSurfaceLayoutTest, simple_popup_positioned_correctly)
+             popup_configured_position.y = Y{y};
+         });
+ 
++    wl_surface_commit(popup_wl_surface);
++    client.dispatch_until([&](){ return popup_surface_configure_count > 0; });
+     popup_wl_surface.attach_visible_buffer(popup_size.first, popup_size.second);
+     client.dispatch_until([&](){ return popup_surface_configure_count > 0; });
+ 
+diff --git a/tests/xdg_popup.cpp b/tests/xdg_popup.cpp
+index fdfcbf7..442e7d2 100644
+--- a/tests/xdg_popup.cpp
++++ b/tests/xdg_popup.cpp
+@@ -265,6 +265,7 @@ public:
+           toplevel{std::in_place, xdg_shell_surface.value()},
+           parent{&*xdg_shell_surface}
+     {
++        xdg_shell_surface->initial_commit(*client);
+         wait_for_frame_to_render();
+     }
+ 
+@@ -513,6 +514,8 @@ public:
+         zwlr_layer_surface_v1_set_keyboard_interactivity(
+             layer_surface,
+             ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
++        wl_surface_commit(surface);
++        layer_surface.dispatch_until_configure();
+         wait_for_frame_to_render();
+     }
+ 
+diff --git a/tests/xdg_toplevel_stable.cpp b/tests/xdg_toplevel_stable.cpp
+index 4f63479..32c5e46 100644
+--- a/tests/xdg_toplevel_stable.cpp
++++ b/tests/xdg_toplevel_stable.cpp
+@@ -202,6 +202,7 @@ TEST_F(XdgToplevelStableTest, surface_can_be_moved_interactively)
+     wlcs::Surface surface{client};
+     wlcs::XdgSurfaceStable xdg_shell_surface{client, surface};
+     wlcs::XdgToplevelStable toplevel{xdg_shell_surface};
++    xdg_shell_surface.initial_commit(client);
+     surface.attach_buffer(window_width, window_height);
+     wl_surface_commit(surface);
+     client.roundtrip();
+@@ -255,6 +256,7 @@ TEST_F(XdgToplevelStableTest, touch_can_not_steal_pointer_based_move)
+     wlcs::Surface surface{client};
+     wlcs::XdgSurfaceStable xdg_shell_surface{client, surface};
+     wlcs::XdgToplevelStable toplevel{xdg_shell_surface};
++    xdg_shell_surface.initial_commit(client);
+     surface.attach_visible_buffer(window_width, window_height);
+     the_server().move_surface_to(surface, window_x, window_y);
+ 
+@@ -303,6 +305,7 @@ TEST_F(XdgToplevelStableTest, pointer_leaves_surface_during_interactive_move)
+     wlcs::Surface surface{client};
+     wlcs::XdgSurfaceStable xdg_shell_surface{client, surface};
+     wlcs::XdgToplevelStable toplevel{xdg_shell_surface};
++    xdg_shell_surface.initial_commit(client);
+     surface.attach_buffer(window_width, window_height);
+     wl_surface_commit(surface);
+     client.roundtrip();
+@@ -345,6 +348,7 @@ TEST_F(XdgToplevelStableTest, surface_can_be_resized_interactively)
+     wlcs::Surface surface{client};
+     wlcs::XdgSurfaceStable xdg_shell_surface{client, surface};
+     wlcs::XdgToplevelStable toplevel{xdg_shell_surface};
++    xdg_shell_surface.initial_commit(client);
+     surface.attach_buffer(window_width, window_height);
+     wl_surface_commit(surface);
+     client.roundtrip();
+@@ -397,6 +401,7 @@ TEST_F(XdgToplevelStableTest, pointer_leaves_surface_during_interactive_resize)
+     wlcs::Surface surface{client};
+     wlcs::XdgSurfaceStable xdg_shell_surface{client, surface};
+     wlcs::XdgToplevelStable toplevel{xdg_shell_surface};
++    xdg_shell_surface.initial_commit(client);
+     surface.attach_buffer(window_width, window_height);
+     wl_surface_commit(surface);
+     client.roundtrip();

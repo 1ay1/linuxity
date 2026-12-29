@@ -1,0 +1,21 @@
+# What fails, and why it is left so.
+
+# A finger's events go to the surface it came down on until it is lifted
+# (wl_touch.down). These want it handed to whatever comes under it, or told
+# anew where it is, when surfaces move or are restacked.
+TouchInputSubsurfaces/SubsurfaceTest.place_above_simple/0
+TouchInputSubsurfaces/SubsurfaceTest.place_below_simple/0
+TouchInputSubsurfaces/SubsurfaceTest.subsurface_moves_out_from_under_input_device/0
+TouchInputSubsurfaces/SubsurfaceTest.subsurface_moves_under_input_device_once/0
+TouchInputSubsurfaces/SubsurfaceTest.subsurface_moves_under_input_device_twice/0
+
+# "The selection event is sent to a client when a new selection is set": to the
+# one that set it too, as in wlroots. This wants that one left out.
+ExtDataControlV1Test.data_copied_into_clipboard_is_the_same_as_data_pasted_from_clipboard
+
+# The error is zxdg_toplevel_decoration_v1's own; this wants it on the manager.
+XdgDecorationV1Test.destroying_toplevel_before_decoration_throws_orphaned
+
+# Never draws the new size and wants the window's corner to have moved. Here it
+# moves with the frame that has the size (and it is module.cpp's desk that says).
+XdgToplevelStableTest.surface_can_be_resized_interactively

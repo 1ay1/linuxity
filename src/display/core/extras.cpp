@@ -63,88 +63,72 @@ private:
 // Guest-internal: select text in one app, middle-click in another. (macOS has
 // no primary selection to bridge to.)
 
-class PrimarySource final : public Object<ZwpPrimarySelectionSourceV1> {
+class PrimarySource final : public Object<ZwpPrimarySelectionSourceV1>, public SelectionSource {
 public:
-    using Object::Object;
-    std::vector<std::string> mimes;
-    std::function<void(PrimarySource*)> on_gone;
+    PrimarySource(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
+    void send_to(std::string_view mime, wire::Fd fd) override { send(ZwpPrimarySelectionSourceV1::Ev::send, mime, wire::FdArg{fd.get()}); }
+    void cancelled() override { send(ZwpPrimarySelectionSourceV1::Ev::cancelled); }
+    [[nodiscard]] bool live() const override { return alive(); }
+    [[nodiscard]] Client* from() const override { return &client(); }
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op == ZwpPrimarySelectionSourceV1::Req::offer) mimes.emplace_back(a.str(0));
     }
-    void on_destroy() override { if (on_gone) on_gone(this); }
+    void on_destroy() override { seat_->primary_gone(this); }
+private:
+    Seat* seat_;
 };
 
 class PrimaryOffer final : public Object<ZwpPrimarySelectionOfferV1> {
 public:
-    PrimaryOffer(Client& c, std::uint32_t v, ObjectId id, std::weak_ptr<PrimarySource> s)
+    PrimaryOffer(Client& c, std::uint32_t v, ObjectId id, std::weak_ptr<SelectionSource> s)
         : Object(c, v, id), source_(std::move(s)) {}
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op != ZwpPrimarySelectionOfferV1::Req::receive) return;
         auto fd = a.take_fd(1);
-        if (auto s = source_.lock(); s && s->alive())
-            s->send(ZwpPrimarySelectionSourceV1::Ev::send, a.str(0), wire::FdArg{fd.get()});
+        if (auto s = source_.lock(); s && s->live()) s->send_to(a.str(0), std::move(fd));
     }
 private:
-    std::weak_ptr<PrimarySource> source_;
+    std::weak_ptr<SelectionSource> source_;
 };
-
-struct PrimaryState;
 
 class PrimaryDevice final : public Object<ZwpPrimarySelectionDeviceV1> {
 public:
-    PrimaryDevice(Client& c, std::uint32_t v, ObjectId id, std::shared_ptr<PrimaryState> st)
-        : Object(c, v, id), state_(std::move(st)) {}
-    void offer(const std::shared_ptr<PrimarySource>& src) {
-        if (!src || !src->alive()) { send(ZwpPrimarySelectionDeviceV1::Ev::selection, wire::Null{}); return; }
+    PrimaryDevice(Client& c, std::uint32_t v, ObjectId id, Seat& s) : Object(c, v, id), seat_(&s) {}
+    void offer(const std::shared_ptr<SelectionSource>& src) {
+        if (!src) { send(ZwpPrimarySelectionDeviceV1::Ev::selection, wire::Null{}); return; }
         auto o = client().create_server_side<PrimaryOffer>(version(), src);
         send(ZwpPrimarySelectionDeviceV1::Ev::data_offer, wire::NewId{o->id()});
         for (const auto& m : src->mimes) o->send(ZwpPrimarySelectionOfferV1::Ev::offer, m);
         send(ZwpPrimarySelectionDeviceV1::Ev::selection, wire::Object{o->id()});
     }
 protected:
-    void request(std::uint16_t op, wire::Args& a) override;
+    void request(std::uint16_t op, wire::Args& a) override {
+        if (op == ZwpPrimarySelectionDeviceV1::Req::set_selection)
+            seat_->set_primary(a.obj(0) ? client().get<PrimarySource>(a.obj(0)) : nullptr);
+    }
 private:
-    std::shared_ptr<PrimaryState> state_;
+    Seat* seat_;
 };
 
-struct PrimaryState : std::enable_shared_from_this<PrimaryState> {
+// Who hears of it: the client with the keyboard.
+struct PrimaryState {
     Seat* seat{nullptr};
-    std::weak_ptr<PrimarySource> current;
     std::vector<std::weak_ptr<PrimaryDevice>> devices;
 
     void offer_to(Client& c) {
         std::erase_if(devices, [](const auto& w) { auto d = w.lock(); return !d || !d->alive(); });
-        auto src = current.lock();
+        const auto src = seat->primary();
         for (auto& w : devices)
             if (auto d = w.lock(); &d->client() == &c) d->offer(src);
     }
-    void set(Client& from, const std::shared_ptr<PrimarySource>& src) {
-        if (auto old = current.lock(); old && old != src && old->alive())
-            old->send(ZwpPrimarySelectionSourceV1::Ev::cancelled);
-        current = src;
-        if (src) {
-            std::weak_ptr<PrimaryState> self = weak_from_this();
-            src->on_gone = [self](PrimarySource* s) {
-                auto st = self.lock();
-                if (!st || st->current.lock().get() != s) return;
-                st->current.reset();
-                if (Surface* f = st->seat->keyboard_focus()) st->offer_to(f->client());
-            };
-        }
+    void changed() {
+        const auto src = seat->primary();
         if (Surface* f = seat->keyboard_focus()) offer_to(f->client());
-        else offer_to(from);
+        else if (src && src->from()) offer_to(*src->from());
     }
 };
-
-void PrimaryDevice::request(std::uint16_t op, wire::Args& a) {
-    if (op != ZwpPrimarySelectionDeviceV1::Req::set_selection) return;
-    // only the focused client may own the selection (as for the clipboard)
-    Surface* f = state_->seat->keyboard_focus();
-    if (f && &f->client() != &client()) return;
-    state_->set(client(), a.obj(0) ? client().get<PrimarySource>(a.obj(0)) : nullptr);
-}
 
 class PrimaryManager final : public Object<ZwpPrimarySelectionDeviceManagerV1> {
 public:
@@ -153,12 +137,12 @@ public:
 protected:
     void request(std::uint16_t op, wire::Args& a) override {
         if (op == ZwpPrimarySelectionDeviceManagerV1::Req::create_source) {
-            (void)client().create<PrimarySource>(a.new_id(0), version());
+            (void)client().create<PrimarySource>(a.new_id(0), version(), *state_->seat);
         } else if (op == ZwpPrimarySelectionDeviceManagerV1::Req::get_device) {
-            if (auto d = client().create<PrimaryDevice>(a.new_id(0), version(), state_)) {
+            if (auto d = client().create<PrimaryDevice>(a.new_id(0), version(), *state_->seat)) {
                 state_->devices.push_back(d);
                 if (Surface* f = state_->seat->keyboard_focus(); f && &f->client() == &client())
-                    d->offer(state_->current.lock());
+                    d->offer(state_->seat->primary());
             }
         }
     }
@@ -526,6 +510,7 @@ void bind_extra_globals(Compositor& comp) {
 
     Server& s = comp.server();
     Seat& seat = comp.seat();
+    seat.add_primary_listener([wex] { if (auto e = wex.lock()) e->primary->changed(); });
     s.add_global<WpCursorShapeManagerV1>(1, [&seat](Client& c, std::uint32_t v, ObjectId id) {
         (void)c.create<CursorShapeManager>(id, v, seat);
     });

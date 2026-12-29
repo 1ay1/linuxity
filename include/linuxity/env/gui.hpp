@@ -185,6 +185,7 @@ install() {
 
 [ "$PM" != none ] || { lx_say "no package manager linuxity knows is in this image"; exit 3; }
 exec </dev/null
+lx_pkg_mend
 case $1 in
   ready) ready ;;
   xwayland) xwayland ;;

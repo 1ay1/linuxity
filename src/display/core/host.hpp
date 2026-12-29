@@ -168,9 +168,16 @@ public:
     // "Quit" for the app this window belongs to (Cmd-Q): close all of it.
     virtual void host_close_app() { host_close(); }
     virtual void host_focus(bool focused) = 0;
+    // It is elsewhere on the screen (its menus may have to go another way).
+    virtual void host_moved() {}
     // Pointer, in view coordinates.
     virtual void host_pointer_motion(double x, double y, std::uint32_t time_ms) = 0;
     virtual void host_pointer_leave() = 0;
+    // The host moves or resizes the window with it now (begin_move, begin_resize):
+    // the app has no part in that, nor in the button's coming up.
+    virtual void host_pointer_taken() {}
+    // It was moved this far while the host held it still (HostWindow::hold_pointer).
+    virtual void host_pointer_moved_by(double dx, double dy, std::uint32_t time_ms) { (void)dx; (void)dy; (void)time_ms; }
     virtual void host_pointer_button(PointerButton b, bool pressed, std::uint32_t time_ms) = 0;
     virtual void host_scroll(const ScrollEvent& e, std::uint32_t time_ms) = 0;
     // Does the app take input there? Not in the shadow around a menu, which
@@ -191,6 +198,15 @@ public:
     virtual void host_output(std::size_t index) = 0;
 };
 
+// Where a part of the desktop itself is (a panel, a launcher, a wallpaper), on
+// a host that has one.
+struct LayerPlace {
+    enum class Layer : std::uint8_t { background, bottom, top, overlay } layer{Layer::top};    // (windows are between bottom and top)
+    enum class Keyboard : std::uint8_t { none, exclusive, on_demand } keyboard{Keyboard::none};
+    Rect at;                             // on the first screen
+    friend bool operator==(const LayerPlace&, const LayerPlace&) = default;
+};
+
 struct WindowSpec {
     enum class Kind : std::uint8_t { toplevel, popup } kind{Kind::toplevel};
     class HostWindow* parent{nullptr};   // popup: the window it hangs off
@@ -199,6 +215,7 @@ struct WindowSpec {
     Decorations decorations{Decorations::client};
     std::string title, app_id;
     Size min, max;                       // 0 = unbounded
+    std::optional<struct LayerPlace> layer{};   // toplevel: it is part of the desktop (Host::has_desktop)
 };
 
 class HostWindow {
@@ -228,6 +245,13 @@ public:
     virtual void begin_move() {}                  // the pointer button is down
     virtual void begin_resize(std::uint32_t edges) { (void)edges; }
     virtual void move_popup(Point at) { (void)at; }
+    virtual void place_layer(const LayerPlace& p) { (void)p; }
+    // An app keeps the pointer: still (host_pointer_moved_by says where it
+    // would have gone), or inside `area` of the view. Only while the window has
+    // the keyboard. A host that can't goes on as ever; the app is told of no
+    // place outside.
+    enum class PointerHold : std::uint8_t { none, still, inside };
+    virtual void hold_pointer(PointerHold h, Rect area) { (void)h; (void)area; }
     virtual void activate() {}
     // Something is dragged from one window to another, and is at this point of
     // this one's view (or outside it: the button is down). Which of the core's
@@ -375,6 +399,15 @@ public:
     [[nodiscard]] virtual HostClipboard* clipboard() { return nullptr; }
     // Windows exist (show us in the Dock / task switcher) or not.
     virtual void set_has_windows(bool any) { (void)any; }
+    // Windows have places on a screen here, and there may be a desktop around
+    // them: panels and the like are laid out by the core (WindowSpec::layer),
+    // and maximized windows are to fill what those leave.
+    [[nodiscard]] virtual bool has_desktop() const { return false; }
+    virtual void set_room_for_windows(Rect r) { (void)r; }
+    // How large a window that is to be maximized (or fullscreen) from the start
+    // will be, so that its app draws it that size at once. nullopt: it is told
+    // when the window is there.
+    [[nodiscard]] virtual std::optional<Size> large_size(bool fullscreen) const { (void)fullscreen; return std::nullopt; }
 };
 
 // Which host to run, and its construction, live in host_registry.hpp: a

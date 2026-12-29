@@ -72,6 +72,11 @@ private:
     std::weak_ptr<Surface> surface_;
 };
 
+void refuse_viewport(ViewportObj& v, bool outside) {
+    if (outside) v.post_error(WpViewport::Error::out_of_buffer, "the source is not all in the buffer");
+    else v.post_error(WpViewport::Error::bad_size, "without a destination the source has a whole size");
+}
+
 void Surface::surface_gone_hooks() {
     if (fractional_) fractional_->surface_gone();
     if (viewport_obj_) viewport_obj_->surface_gone();

@@ -314,6 +314,12 @@ clipboard.
 Next, in order of what apps notice: drag and drop between X11 and Wayland
 apps, and with the host's own; `linux-dmabuf` (once a GPU path exists).
 
+The core is held to [WLCS](https://github.com/canonical/wlcs), the Wayland
+conformance suite: `sh tests/display/wlcs/run.sh` fetches, builds and runs it.
+Of the 1001 tests for protocols we have, 993 pass; the other 8 are listed, each
+with the reason, in `tests/display/wlcs/known`. The rest of the suite is for
+protocols we don't offer (wl_shell, xdg-shell v6, screen capture, ...).
+
 When an app misbehaves, `LINUXITY_DISPLAY_HIDE=iface,iface` (in the
 server's environment) stops advertising protocols, to find the one it
 trips on.

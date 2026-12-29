@@ -121,7 +121,7 @@ protected:
         if (op != WlShm::Req::create_pool) return;
         auto fd = a.take_fd(1);
         const std::int32_t size = a.i(2);
-        if (size <= 0) { post_error(WlShm::Error::invalid_fd, "bad pool size"); return; }
+        if (size <= 0) { post_error(WlShm::Error::invalid_stride, "bad pool size"); return; }
         auto m = std::make_shared<ShmMapping>();
         m->fd = std::move(fd);
         if (!m->remap(static_cast<std::size_t>(size))) { post_error(WlShm::Error::invalid_fd, "cannot map pool"); return; }
@@ -208,7 +208,11 @@ class BufferLoan final : public Loan {
 public:
     explicit BufferLoan(std::shared_ptr<Buffer> b) : b_(std::move(b)) {}
     ~BufferLoan() override { if (b_->alive()) b_->release(); }
-    [[nodiscard]] bool copy(Rect r, std::byte* to, std::size_t to_stride) const override { return b_->copy(r, to, to_stride); }
+    [[nodiscard]] bool copy(Rect r, std::byte* to, std::size_t to_stride) const override {
+        const bool ok = b_->copy(r, to, to_stride);
+        if (!ok && b_->alive()) b_->post_error(WlShm::Error::invalid_fd, "the memory of the buffer is not there");
+        return ok;
+    }
 private:
     std::shared_ptr<Buffer> b_;
 };
@@ -304,6 +308,12 @@ private:
 
 }  // namespace
 
+std::optional<Region> region_of(Client& c, ObjectId id);
+std::optional<Region> region_of(Client& c, ObjectId id) {
+    const auto r = id ? c.get<RegionObj>(id) : nullptr;
+    return r ? std::optional{r->region} : std::nullopt;
+}
+
 void bind_surface_globals(Compositor& comp);
 void bind_surface_globals(Compositor& comp) {
     Server& s = comp.server();
@@ -322,12 +332,14 @@ void SurfaceState::merge_into(SurfaceState& dst) {
     if (attached) {
         dst.attached = true;
         dst.unmap = unmap;
-        if (staged) dst.staged = std::move(staged);
+        if (dst.held && dst.held != held) dst.held->release();     // never to be shown
+        dst.held = std::move(held);
     }
     dst.damage = dst.damage.united(damage);
     dst.damage_all = dst.damage_all || damage_all;
     dst.delta = dst.delta + delta;
     if (scale) dst.scale = scale;
+    if (transform) dst.transform = transform;
     if (input) dst.input = std::move(input);
     if (opaque) dst.opaque = std::move(opaque);
     if (viewport) dst.viewport = std::move(viewport);
@@ -373,6 +385,7 @@ void Surface::add_child(const std::shared_ptr<Surface>& child) {
     if (stack_.empty()) stack_.push_back(self());
     stack_.push_back(child);
     if (stack_dirty_) pending_stack_.push_back(child);
+    if (stack_staged_) staged_stack_.push_back(child);
 }
 
 void Surface::remove_child(const Surface* child) {
@@ -381,10 +394,11 @@ void Surface::remove_child(const Surface* child) {
     };
     drop(stack_);
     drop(pending_stack_);
+    drop(staged_stack_);
 }
 
 bool Surface::restack(const Surface* child, const Surface* sibling, bool above) {
-    if (!stack_dirty_) { pending_stack_ = stack_; stack_dirty_ = true; }
+    if (!stack_dirty_) { pending_stack_ = stack_staged_ ? staged_stack_ : stack_; stack_dirty_ = true; }
     auto& v = pending_stack_;
     auto find = [&v](const Surface* s) {
         return std::find_if(v.begin(), v.end(), [s](const auto& w) { return w.lock().get() == s; });
@@ -418,6 +432,10 @@ void Surface::request(std::uint16_t op, wire::Args& a) {
             }
             pending_.attached = true;
             auto b = a.obj(0) ? client().get<Buffer>(a.obj(0)) : nullptr;
+            if (b && xdg_object_ && !xdg_object_->ever_configured()) {
+                xdg_object_->post_error(proto::XdgSurface::Error::unconfigured_buffer, "a buffer before the first configure");
+                return;
+            }
             pending_buffer_ = b;
             pending_.unmap = !b;
             pending_.delta = pending_.delta + Point{a.i(1), a.i(2)};
@@ -456,7 +474,8 @@ void Surface::request(std::uint16_t op, wire::Args& a) {
             pending_.scale = a.i(0);
             break;
         case WlSurface::Req::set_buffer_transform:
-            if (a.i(0) < 0 || a.i(0) > 7) post_error(WlSurface::Error::invalid_transform, "bad transform");
+            if (a.i(0) < 0 || a.i(0) > 7) { post_error(WlSurface::Error::invalid_transform, "bad transform"); return; }
+            pending_.transform = a.i(0);
             break;
         case WlSurface::Req::offset:
             pending_.delta = pending_.delta + Point{a.i(0), a.i(1)};
@@ -468,19 +487,47 @@ void Surface::request(std::uint16_t op, wire::Args& a) {
     }
 }
 
-// The attached buffer into our copy, then give the buffer straight back.
-// Unsynchronized: straight into the surface's content, damage only.
-// Synchronized (a subsurface waiting for its parent): into a staged copy,
-// so the content on screen stays the old frame until the parent commits.
-bool Surface::take_buffer(SurfaceState& st) {
-    auto b = pending_buffer_.lock();
-    pending_buffer_.reset();
-    if (!b) return true;
-    const bool sync = effectively_sync();
+namespace {
+
+// A buffer drawn turned or mirrored (`t`, a wl_output.transform), the right way up.
+[[nodiscard]] std::shared_ptr<Pixels> upright(const Pixels& p, std::int32_t t) {
+    auto out = std::make_shared<Pixels>();
+    const bool turned = t & 1;
+    const std::int32_t w = turned ? p.height : p.width, h = turned ? p.width : p.height;
+    out->width = w;
+    out->height = h;
+    out->stride = w * 4;
+    out->format = p.format;
+    out->data.resize(static_cast<std::size_t>(out->stride) * static_cast<std::size_t>(h));
+    for (std::int32_t y = 0; y < h; ++y)
+        for (std::int32_t x = 0; x < w; ++x) {
+            const std::int32_t rx = w - 1 - x, ry = h - 1 - y;
+            Point b;
+            switch (t) {
+                case 1: b = {y, rx}; break;
+                case 2: b = {rx, ry}; break;
+                case 3: b = {ry, x}; break;
+                case 4: b = {rx, y}; break;
+                case 5: b = {y, x}; break;
+                case 6: b = {x, ry}; break;
+                default: b = {ry, rx}; break;
+            }
+            std::memcpy(out->data.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(out->stride) + static_cast<std::size_t>(x) * 4,
+                        p.data.data() + static_cast<std::size_t>(b.y) * static_cast<std::size_t>(p.stride) + static_cast<std::size_t>(b.x) * 4, 4);
+        }
+    return out;
+}
+
+}  // namespace
+
+// The buffer committed into our copy (what is damaged of it), then straight
+// back to the client.
+void Surface::take_buffer(SurfaceState& st) {
+    const auto b = std::move(st.held);
     // A window's own surface, to a host that copies for itself: lent till it is
     // presented, which is as soon as the client's requests are done with. (Not
     // a subsurface: the next window it is in would have nothing to show.)
-    if (!sync && !parent() && role_ && role_->role_borrows()) {
+    if (!transform_ && !parent() && role_ && role_->role_borrows()) {
         const bool same = content_ && content_->width == b->size().w && content_->height == b->size().h && content_->format == b->format();
         auto px = std::make_shared<Pixels>();
         px->width = b->size().w;
@@ -490,52 +537,46 @@ bool Surface::take_buffer(SurfaceState& st) {
         px->lent = std::make_shared<BufferLoan>(b);
         content_ = std::move(px);
         if (!same) st.damage_all = true;
-        return true;
+        return;
     }
-    std::optional<Rect> damage;
-    if (!st.damage_all) damage = st.damage;
     bool ok;
-    if (sync) {
-        // start from the newest frame this surface would show: one already
-        // cached for the parent's commit, else what is on screen
-        const auto& base = has_cached_ && cached_.staged ? cached_.staged : content_;
-        st.staged = base ? std::make_shared<Pixels>(*base) : nullptr;
-        ok = b->copy_into(st.staged, damage);
+    if (transform_) {
+        std::shared_ptr<Pixels> as_drawn;
+        ok = b->copy_into(as_drawn, std::nullopt);
+        if (ok) content_ = upright(*as_drawn, transform_);
+        st.damage_all = true;
     } else {
+        std::optional<Rect> damage;
+        if (!st.damage_all) damage = st.damage;
         const auto before = content_;
         ok = b->copy_into(content_, damage);
         if (content_ != before) st.damage_all = true;   // a new store: all of it is new
     }
     b->release();
-    if (!ok && comp_->options().verbose)
-        std::fprintf(stderr, "linuxity-display: wl_surface@%u: buffer %dx%d unreadable, frame dropped\n",
-                     id(), b->size().w, b->size().h);
-    return ok;
+    if (!ok) b->post_error(WlShm::Error::invalid_fd, "the memory of the buffer is not there");
 }
 
 void Surface::commit() {
-    if (pending_.attached && !pending_.unmap && !take_buffer(pending_)) {
-        pending_.attached = false;   // unreadable: keep the old frame
-        pending_.staged.reset();
-    }
-    if (effectively_sync()) {
+    if (pending_.attached && !pending_.unmap) pending_.held = pending_buffer_.lock();
+    pending_buffer_.reset();
+    stage_children();
+    if (effectively_sync() || has_cached_) {
         pending_.merge_into(cached_);
         has_cached_ = true;
-        return;
+        if (effectively_sync()) return;
+        apply_cached();
+    } else {
+        apply(pending_);
+        children_commit();
     }
-    apply(pending_);
-    children_commit();
     if (role_) role_->role_commit();
 }
 
 void Surface::apply(SurfaceState& st) {
+    if (st.transform) transform_ = *st.transform;
     if (st.attached) {
-        if (st.unmap) {
-            content_.reset();
-        } else if (st.staged) {
-            content_ = std::move(st.staged);
-            st.damage_all = true;
-        }
+        if (st.unmap) content_.reset();
+        else if (st.held) take_buffer(st);
         if (!st.unmap) {
             ++generation_;
             const Rect all{0, 0, content_ ? content_->width : 0, content_ ? content_->height : 0};
@@ -561,30 +602,49 @@ void Surface::apply(SurfaceState& st) {
     else if (viewport_.dst) size_ = *viewport_.dst;
     else if (viewport_.src) size_ = {static_cast<std::int32_t>(viewport_.src->w), static_cast<std::int32_t>(viewport_.src->h)};
     else size_ = {content_->width / scale_, content_->height / scale_};
+    if (content_ && viewport_.src && viewport_obj_) {
+        const SourceRect& v = *viewport_.src;
+        if ((v.x + v.w) * scale_ > content_->width || (v.y + v.h) * scale_ > content_->height) refuse_viewport(*viewport_obj_, true);
+        else if (!viewport_.dst && (v.w != std::floor(v.w) || v.h != std::floor(v.h))) refuse_viewport(*viewport_obj_, false);
+    }
     st = SurfaceState{};
 }
 
 void Surface::apply_cached() {
     if (has_cached_) {
-        apply(cached_);
         has_cached_ = false;
+        apply(cached_);
     }
     children_commit();
 }
 
-void Surface::children_commit() {
+// What was asked of its children is committed with it...
+void Surface::stage_children() {
     if (stack_dirty_) {
-        stack_ = std::move(pending_stack_);
+        staged_stack_ = std::move(pending_stack_);
         pending_stack_.clear();
         stack_dirty_ = false;
+        stack_staged_ = true;
+    }
+    for (auto& w : stack_staged_ ? staged_stack_ : stack_) {
+        auto c = w.lock();
+        if (!c || c.get() == this || !c->position_dirty_) continue;
+        c->staged_position_ = c->pending_position_;
+        c->position_dirty_ = false;
+    }
+}
+
+// ... and done when that is applied, as are their own commits if synchronized.
+void Surface::children_commit() {
+    if (stack_staged_) {
+        stack_ = std::move(staged_stack_);
+        staged_stack_.clear();
+        stack_staged_ = false;
     }
     for (auto& w : stack_) {
         auto c = w.lock();
         if (!c || c.get() == this) continue;
-        if (c->position_dirty_ || c->pending_position_ != c->position_) {
-            c->position_ = c->pending_position_;
-            c->position_dirty_ = false;
-        }
+        if (c->staged_position_) c->position_ = *std::exchange(c->staged_position_, std::nullopt);
         if (c->effectively_sync()) c->apply_cached();
     }
 }

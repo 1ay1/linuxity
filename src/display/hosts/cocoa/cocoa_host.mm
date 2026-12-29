@@ -321,6 +321,8 @@ public:
     void key(NSEvent* e, bool pressed);
     void flags(NSEvent* e);
     void mouse_exited();
+    void did_move() { if (sink_) sink_->host_moved(); }
+    void hold_pointer(PointerHold h, ld::Rect area) override;
     [[nodiscard]] bool is_popup() const noexcept { return kind_ == WindowSpec::Kind::popup; }
     [[nodiscard]] NSWindow* ns() const noexcept { return win_; }
     [[nodiscard]] CocoaHost& host() const noexcept { return *host_; }
@@ -333,6 +335,7 @@ private:
 
     CocoaHost* host_;
     WindowSink* sink_;
+    bool still_{false};                             // an app has the pointer locked here
     WindowSpec::Kind kind_;
     Decorations decorations_;
     LXWindow* win_;
@@ -467,7 +470,15 @@ CocoaWindow::CocoaWindow(CocoaHost& host, const WindowSpec& spec, WindowSink& si
     host.windows[(__bridge void*)win_] = this;
 }
 
+// (the mouse then moves nothing; its events still say how far it went)
+void CocoaWindow::hold_pointer(PointerHold h, ld::Rect) {
+    if (still_ == (h == PointerHold::still)) return;
+    still_ = !still_;
+    CGAssociateMouseAndMouseCursorPosition(!still_);
+}
+
 CocoaWindow::~CocoaWindow() {
+    hold_pointer(PointerHold::none, {});
     host_->windows.erase((__bridge void*)win_);
     sink_ = nullptr;
     view_.owner = nullptr;
@@ -713,7 +724,10 @@ void CocoaWindow::set_fullscreen(bool on) {
 
 void CocoaWindow::begin_move() {
     // the window server drags it from here; only while the button is down
-    if (last_down_ && ([NSEvent pressedMouseButtons] & 1)) [win_ performWindowDragWithEvent:last_down_];
+    if (!last_down_ || !([NSEvent pressedMouseButtons] & 1)) return;
+    buttons_ = 0;                       // (AppKit keeps the mouse-up to itself)
+    if (sink_) sink_->host_pointer_taken();
+    [win_ performWindowDragWithEvent:last_down_];
 }
 
 // A client-side resize: AppKit has no public "resize from this edge" call,
@@ -725,6 +739,7 @@ void CocoaWindow::begin_resize(std::uint32_t edges) {
     resize_start_ = win_.frame;
     resize_origin_ = NSEvent.mouseLocation;
     live_resize_ = true;
+    if (sink_) sink_->host_pointer_taken();
     send_configure();
 }
 
@@ -769,7 +784,8 @@ void CocoaWindow::mouse(NSEvent* e, bool is_button, bool pressed) {
     if (!sink_) return;
     if (resize_drag(e)) return;
     const NSPoint p = view_point(e);
-    sink_->host_pointer_motion(p.x, p.y, event_ms(e));
+    if (!still_) sink_->host_pointer_motion(p.x, p.y, event_ms(e));
+    else if (!is_button) sink_->host_pointer_moved_by(e.deltaX, e.deltaY, event_ms(e));
     if (!is_button) return;
     if (pressed && e.buttonNumber == 0) last_down_ = e;
     PointerButton b = PointerButton::left;
@@ -1198,6 +1214,7 @@ void CocoaHost::set_has_windows(bool any) {
 @implementation LXWindowDelegate
 - (void)windowDidResize:(NSNotification*)n { if (self.owner) self.owner->did_resize(); }
 - (void)windowDidEndLiveResize:(NSNotification*)n { if (self.owner) self.owner->did_resize(); }
+- (void)windowDidMove:(NSNotification*)n { if (self.owner) self.owner->did_move(); }
 - (void)windowDidBecomeKey:(NSNotification*)n { if (self.owner) self.owner->did_focus(true); }
 - (void)windowDidResignKey:(NSNotification*)n { if (self.owner) self.owner->did_focus(false); }
 - (void)windowDidChangeScreen:(NSNotification*)n { if (self.owner) self.owner->did_change_screen(); }

@@ -380,6 +380,7 @@ void Server::schedule_flush(Client& c) {
 }
 
 void Server::flush_all() {
+    if (before_flush) before_flush();       // (what that has to say goes with it)
     flush_scheduled_ = false;
     auto d = std::move(dirty_);
     dirty_.clear();

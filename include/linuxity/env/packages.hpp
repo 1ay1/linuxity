@@ -30,6 +30,20 @@ export SYSTEMD_OFFLINE=1
 lx_say() { printf 'linuxity: %s\n' "$*" >&2; }
 lx_offline() { lx_say "its packages could not be brought up to date (no network, or what is above); run \`$1\` to try again"; }
 
+# What an installation that was cut off (the app ended, the machine off) left
+# behind: dpkg installs nothing more until told to go on, pacman's lock is a
+# file that stays. (The others' go with them.)
+lx_pkg_mend() {
+  if command -v dpkg >/dev/null 2>&1 && [ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]; then
+    lx_say "finishing an installation that was cut off"
+    DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a >&2 </dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -y -f install >&2 </dev/null
+  elif [ -e /var/lib/pacman/db.lck ] && ! cat /proc/[0-9]*/comm 2>/dev/null | grep -qx pacman; then
+    rm -f /var/lib/pacman/db.lck
+  fi
+  return 0
+}
+
 # The package manager can reach its repositories and trust what they sign.
 lx_pkg_ready() {
   if command -v pacman >/dev/null 2>&1; then
@@ -61,6 +75,7 @@ lx_pkg_ready() {
 
 # Bring the image level with its repositories.
 lx_pkg_sync() {
+  lx_pkg_mend
   lx_pkg_ready
   if command -v pacman >/dev/null 2>&1; then
     lx_say "bringing the image up to date with its repositories (pacman -Syu)"
@@ -96,6 +111,7 @@ lx_pkg_sync() {
 
 # Install packages the way this distro supports.
 lx_pkg_install() {
+  lx_pkg_mend
   if command -v pacman >/dev/null 2>&1; then
     lx_pkg_sync && pacman -S --noconfirm --needed "$@"
   elif command -v apk >/dev/null 2>&1; then apk add --no-cache "$@"

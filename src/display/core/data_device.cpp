@@ -71,6 +71,7 @@ struct Transfer {
     std::uint32_t wish{0};                            // the user's: a modifier held
     std::uint32_t action{0};                          // what it is to be
     bool accepted{false}, over{true}, dropped{false}, finished{false};
+    bool answered{false};                             // the app said anything to it at all
 
     [[nodiscard]] std::shared_ptr<DataSource> from() const {
         auto s = source.lock();
@@ -98,6 +99,7 @@ protected:
             }
             case WlDataOffer::Req::accept:
                 if (!drag_ || !drag_->over || drag_->dropped) break;
+                drag_->answered = true;
                 drag_->accepted = a.opt_str(1).has_value();
                 if (auto s = drag_->from()) {
                     if (drag_->accepted) s->send(WlDataSource::Ev::target, a.str(1));
@@ -112,12 +114,15 @@ protected:
                     return post_error(WlDataOffer::Error::invalid_action, "the preferred action is one of those offered");
                 // (after the drop only the answer to "ask" is still open)
                 if (!drag_->over || (drag_->dropped && drag_->action != Action::ask)) break;
+                drag_->answered = true;
                 drag_->actions = mask;
                 drag_->preferred = one;
                 drag_->negotiate();
                 break;
             }
             case WlDataOffer::Req::finish:
+                // (dropped before it had answered: it could not know that it came too late)
+                if (drag_ && !drag_->over && !drag_->dropped) break;
                 if (!drag_ || !drag_->dropped || drag_->finished || !drag_->accepted ||
                     drag_->action == Action::none || drag_->action == Action::ask)
                     return post_error(WlDataOffer::Error::invalid_finish, "nothing was dropped to finish");
@@ -417,6 +422,9 @@ void Seat::end_drag(bool drop, std::uint32_t t) {
         each_data_device(focus->client(), [](DataDevice& dev) { dev.send(WlDataDevice::Ev::drop); });
         if (src && src->alive()) src->send(WlDataSource::Ev::dnd_drop_performed);
     }
+    // One that has not said yet hears of the drop too, though it gets nothing.
+    else if (drop && focus && focus->alive() && d->transfer && !d->transfer->answered)
+        each_data_device(focus->client(), [](DataDevice& dev) { dev.send(WlDataDevice::Ev::drop); });
     drag_leave();
     drag_repaint();                     // (once more, without the picture)
     drag_.reset();
@@ -519,6 +527,19 @@ void Seat::source_gone(const SelectionSource* src) {
     if (selection_.lock().get() != src) return;
     selection_.reset();
     selection_changed();
+}
+
+void Seat::set_primary(const std::shared_ptr<SelectionSource>& src) {
+    if (auto old = primary_.lock(); old && old != src && old->live()) old->cancelled();
+    primary_ = src;
+    for (auto& f : primary_listeners_) f();
+}
+
+void Seat::primary_gone(const SelectionSource* src) {
+    // (already as good as gone to a lock(), if it is what is being destroyed)
+    if (auto now = primary_.lock(); now && now.get() != src) return;
+    primary_.reset();
+    for (auto& f : primary_listeners_) f();
 }
 
 void Seat::host_clipboard_check() {
