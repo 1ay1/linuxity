@@ -24,6 +24,7 @@ private:
         bool filled{false};       // the contents are here
         bool made{false};         // just created: empty at the daemon's
         FuseStamp stamp{};        // our file as it was when the two agreed
+        std::uint32_t emptied{0}; // how often its contents were let go
     };
     struct FuseMount {
         std::unique_ptr<kernel::fuse::Connection> conn;
@@ -44,6 +45,7 @@ private:
         // each time it is made again, whatever others ask meanwhile
         std::map<std::pair<FuseMount*, std::string>, bool> known;
         std::set<std::pair<FuseMount*, std::string>> pushed;
+        std::map<std::pair<FuseMount*, std::string>, std::uint32_t> filling;   // FuseNode::emptied when it began to
     };
     struct FusePlace { FuseMount* m{nullptr}; std::string rel; };
 
@@ -276,6 +278,7 @@ private:
             (void)::truncate(host.c_str(), static_cast<::off_t>(a.size));
             n.filled = false;
             n.made = false;
+            ++n.emptied;
         }
         if (!mine) {
             const std::array<::timespec, 2> ts{{{static_cast<::time_t>(a.atime), static_cast<long>(a.atimensec)},
@@ -409,6 +412,10 @@ private:
         if (n.filled || n.made || !S_ISREG(n.attr.mode) || fuse_dirty(m, rel, n)) return 0;
         Talk& t = fuse_talk(m);
         const auto who = fuse_who();
+        // It has changed at the daemon's since this call began on it: what
+        // was read is gone from here, and is not the file any more.
+        FuseCall& call = fuse_calls_[ids().tid];
+        if (call.filling.try_emplace({&m, rel}, n.emptied).first->second != n.emptied) fuse_anew(call, m, t);
         const auto& o = m.conn->ask(t, who, Op::open, n.id, bytes_of(OpenIn{O_RDONLY, 0}));
         if (o.error && o.error != ENOSYS) return o.error;
         const std::uint64_t fh = o.template as<OpenOut>().fh;
@@ -430,6 +437,9 @@ private:
             const std::size_t got = Connection::last(t).size;
             if (!Connection::last(t).spent) {
                 if (got && ::pwrite(fd, r.data.data(), got, static_cast<::off_t>(off)) != static_cast<::ssize_t>(got)) return ENOSPC;
+                // (half here while the rest is waited for, it isn't a file
+                // somebody wrote to, to be sent back)
+                if (got) n.stamp = fuse_stamp(host);
                 Connection::spend(t);
             }
             off += got;
@@ -502,10 +512,15 @@ private:
         n.until = {};       // its times are the daemon's to say
         call.pushed.insert({&m, rel});
         if (error) return error;
+        fuse_anew(call, m, t);
+    }
+    // The call begins again, with nothing asked yet.
+    [[noreturn]] static void fuse_anew(FuseCall& call, FuseMount& m, kernel::fuse::Talk& t) {
         m.conn->drop(t);
         call.known.clear();
+        call.filling.clear();
         call.waits = 0;
-        throw Waiting{};
+        throw kernel::fuse::Waiting{};
     }
     // Has any process this file of ours open? (By the file: the names differ
     // from one mount namespace to another.)

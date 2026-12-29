@@ -45,6 +45,7 @@ def serve(fd, log):
     p = add(1, b"private", Node(stat.S_IFDIR | 0o700))
     nodes[p].uid = nodes[p].gid = 1234
     nodes[add(p, b"own", Node(stat.S_IFREG | 0o600, b"mine"))].uid = 1234
+    slow = add(d, b"slow", Node(stat.S_IFREG | 0o644, bytes(range(256)) * 1024))
 
     def attr(n):
         x = nodes[n]
@@ -110,8 +111,12 @@ def serve(fd, log):
             out = struct.pack("<QII", 7, 0, 0)
         elif op == READ:
             _, off, size = struct.unpack_from("<QQI", b)
+            if node == slow: time.sleep(0.001)
             out = bytes(nodes[node].data[off:off + size])
         elif op == WRITE:
+            if node == slow:
+                log.write("slow-written\n")
+                log.flush()
             _, off, size = struct.unpack_from("<QQI", b)
             x = nodes[node]
             x.data.extend(bytes(max(0, off - len(x.data))))
@@ -170,6 +175,7 @@ check(any(l.split()[1:3] == [at, "fuse.mem"] for l in open("/proc/mounts")), "in
 check(read(at + "/hello") == b"hello from the daemon\n", "a file is read")
 check(sorted(os.listdir(at)) == ["big", "denied", "dir", "hello", "link", "private", "run"], "a listing, without the name that leads out of it: %s" % os.listdir(at))
 check(read(at + "/big") == bytes(range(256)) * 4096 + b"end", "a large file")
+check(read(at + "/dir/slow") == bytes(range(256)) * 1024 and "slow-written" not in open(seen).read(), "a file that comes in slowly, and isn't sent back half read")
 s = os.stat(at + "/big")
 check((s.st_size, stat.S_IMODE(s.st_mode), int(s.st_mtime)) == (1048579, 0o600, 1000000000), "its size, mode and time")
 with open(at + "/big", "rb") as f:

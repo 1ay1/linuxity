@@ -41,8 +41,15 @@
 // makes no stop for the supervisor to notice it at. It sleeps while nothing
 // is held.
 //
-// Not on Android: its scheduler places tasks by core size and by which app
-// is in front, and a guest bound to a small core would be far worse off.
+// On Android the place is chosen, not found: its scheduler puts a supervisor
+// that is idle half the time on a small core, and raises a core's clock by how
+// busy that core looks, so work that wanders leaves each one slow: a shell's
+// starts of sed took 6.5 ms each on a Titan 2 and 3.8 ms all on one fast core.
+// So it is the fastest core the app may use at that moment, which changes with
+// the app being in front or not; a task gains from it by its own work too, and
+// is let go for being quiet later. The system undoes every mask when the
+// app comes to the front or leaves it, so what is given back is worked out
+// anew: the fast cores (host/affinity.hpp) of those it leaves the app now.
 // LINUXITY_NO_COLOCATE=1 turns it off anywhere.
 #pragma once
 
@@ -80,7 +87,6 @@ public:
 
     // From the supervisor's thread, before the first task runs.
     void arm() noexcept {
-#if !defined(__ANDROID__)
         if (armed_) return;
         armed_ = true;
         if (std::getenv("LINUXITY_NO_COLOCATE")) return;
@@ -92,7 +98,6 @@ public:
         // task) is then born beside it
         std::lock_guard l{mu_};
         (void)begin_episode();
-#endif
     }
     [[nodiscard]] bool on() const noexcept { return on_; }
     // Is the supervisor on one CPU right now (and what it forks, with it)?
@@ -133,6 +138,9 @@ public:
             }
             for (std::size_t k = 0; k < n_held_; ++k)
                 if (held_[k].tid == tid) { held_[k].touched = now; return; }
+#if defined(__ANDROID__)
+            if (home_ < 0) renew_base(now);
+#endif
         }
         Info& i = info_[tid];
         const bool close = i.last != 0 && now - i.last < kCloseNs;
@@ -170,6 +178,9 @@ public:
         if (now < pn.fans_until || has_held_child(parent)) {
             pn.fans_until = now + kFanNs;
             release_children(parent);
+            // (nor is the parent held: the kernel spreads out what is forked,
+            // if it is born with the CPUs to spread to)
+            if (kOneLine) (void)release(parent);
             if (narrowed(child)) widen(child);
             return;
         }
@@ -246,18 +257,33 @@ public:
     }
 
 private:
+#if defined(__ANDROID__)
+    static constexpr std::uint64_t kTickNs = 4'000'000;
+    static constexpr std::uint64_t kSlowTickNs = 12'000'000;   // when none has stopped of late
+    static constexpr std::uint64_t kQuietNs = 20'000'000;
+    static constexpr std::uint64_t kOverdueNs = 60'000'000;
+    static constexpr int kIdleTicks = 3;
+    static constexpr std::uint64_t kBackoffMaxNs = 400'000'000;
+    static constexpr std::uint64_t kFanNs = 40'000'000;
+    static constexpr bool kOneLine = true;
+    static constexpr std::uint64_t kRenewNs = 1'000'000'000;   // what the app may use is asked again
+#else
     static constexpr std::uint64_t kTickNs = 1'000'000;      // how often the held are looked at
+    static constexpr std::uint64_t kSlowTickNs = kTickNs;
     static constexpr std::uint64_t kQuietNs = 2'000'000;     // no stop for this long: let go
+    static constexpr std::uint64_t kOverdueNs = 8'000'000;   // the second thread, this late: too busy
+    static constexpr int kIdleTicks = 3;                     // nothing held: the supervisor goes free
+    static constexpr std::uint64_t kBackoffMaxNs = 3'200'000'000; // ...twice as long each time, up to this
+    static constexpr std::uint64_t kFanNs = 200'000'000;     // a parent of two at once: for this long
+    static constexpr bool kOneLine = false;                  // the place is for one line of parents and children
+#endif
     static constexpr std::uint64_t kCloseNs = 1'000'000;     // two stops this close are a run...
     static constexpr std::uint8_t kStreak = 2;               // ...and this many gaps in a row hold
     static constexpr std::uint64_t kBackoffNs = 100'000'000; // after the CPU was fought over...
-    static constexpr std::uint64_t kBackoffMaxNs = 3'200'000'000; // ...twice as long each time, up to this
+    static constexpr std::uint64_t kTakenNs = 20'000'000;    // it is theirs for this long after a stop
     static constexpr std::uint64_t kCalmNs = 50'000'000;     // an episode this long was worth having
-    static constexpr std::uint64_t kFanNs = 200'000'000;     // a parent of two at once: for this long
-    static constexpr std::uint64_t kOverdueNs = 8'000'000;   // the second thread, this late: too busy
     static constexpr unsigned kContendedPct = 40;            // of the time, waiting for the CPU
     static constexpr unsigned kTracerPct = 25;               // the same for the supervisor itself
-    static constexpr int kIdleTicks = 3;                     // nothing held: the supervisor goes free
     static constexpr std::size_t kMaxHeld = 8;
     static constexpr std::size_t kInfoMax = 8192;
 
@@ -287,7 +313,12 @@ private:
     [[nodiscard]] bool narrowed(::pid_t tid) const noexcept {
         ::cpu_set_t m;
         CPU_ZERO(&m);
+#if defined(__ANDROID__)
+        // (everyone's changes, with what the system leaves the app)
+        return ::sched_getaffinity(tid, sizeof m, &m) == 0 && CPU_COUNT(&m) == 1;
+#else
         return ::sched_getaffinity(tid, sizeof m, &m) == 0 && !CPU_EQUAL(&m, &base_);
+#endif
     }
 
     [[nodiscard]] bool is_held(::pid_t tid) {
@@ -337,12 +368,25 @@ private:
         backoff_len_ = backoff_len_ * 2 > kBackoffMaxNs ? kBackoffMaxNs : backoff_len_ * 2;
     }
 
+    // (mu_ held) Is the place somebody else's at the moment? A child goes
+    // where its parent is; anyone else waits until those there are quiet.
+    // Of several programs side by side, each with its burst of stops as it
+    // starts, one has the CPU that way, and not all of them.
+    [[nodiscard]] bool taken(std::uint64_t now, ::pid_t parent) const noexcept {
+        for (std::size_t k = 0; k < n_held_; ++k)
+            if (parent != 0 && held_[k].tid == parent) return false;
+        if (parent != 0) return true;
+        for (std::size_t k = 0; k < n_held_; ++k)
+            if (now < held_[k].touched + kTakenNs) return true;
+        return false;
+    }
     [[nodiscard]] bool hold(::pid_t tid, Info& i, std::uint64_t now, bool inherited, ::pid_t parent = 0) {
         if (i.own || i.threaded) return false;
         std::lock_guard l{mu_};
         if (now < backoff_ || n_held_ >= kMaxHeld) return false;
         for (std::size_t k = 0; k < n_held_; ++k)
             if (held_[k].tid == tid) { held_[k].touched = now; return true; }
+        if (kOneLine && (now < i.fans_until || taken(now, parent))) return false;
         if (home_ < 0) {
             if (inherited || !begin_episode()) return false;
         }
@@ -356,6 +400,41 @@ private:
         idle_ticks_ = 0;
         return true;
     }
+
+#if defined(__ANDROID__)
+    // (mu_ held, supervisor's thread, nothing held) What the system leaves the
+    // app at this moment, less the small cores; given to every task again if
+    // that is news.
+    void renew_base(std::uint64_t now) {
+        if (host::g_cpus_given.load(std::memory_order_relaxed) || now < renew_) return;
+        renew_ = now + kRenewNs;
+        const long n = ::sysconf(_SC_NPROCESSORS_CONF);
+        ::cpu_set_t was, all;
+        CPU_ZERO(&was);
+        CPU_ZERO(&all);
+        (void)::sched_getaffinity(0, sizeof was, &was);
+        bool news = !CPU_EQUAL(&was, &base_);
+        for (long c = 0; c < n && c < CPU_SETSIZE; ++c) CPU_SET(static_cast<unsigned>(c), &all);
+        if (::sched_setaffinity(0, sizeof all, &all) == 0 && ::sched_getaffinity(0, sizeof all, &all) == 0) {
+            const ::cpu_set_t fast = host::fast_cores(all, host::kFastPart);
+            news = news || !CPU_EQUAL(&fast, &base_);
+            base_ = fast;
+        }
+        (void)::sched_setaffinity(0, sizeof base_, &base_);
+        if (!news) return;
+        for (const auto& [tid, i] : info_)
+            if (!i.own) widen(tid);
+    }
+    // The largest core there is for it: the one this thread is on if that is
+    // one of them, else whichever of them the kernel takes.
+    [[nodiscard]] int fastest_core() {
+        const ::cpu_set_t top = host::fast_cores(base_, 1);
+        const int here = ::sched_getcpu();
+        if (here < 0 || here >= CPU_SETSIZE || CPU_ISSET(static_cast<unsigned>(here), &top)) return here;
+        return ::sched_setaffinity(0, sizeof top, &top) == 0 ? ::sched_getcpu() : here;
+    }
+    std::uint64_t renew_{0};
+#endif
 
     // Small cores (Intel's E cores, the little half of an Arm pair) are no
     // place to keep a guest: a run of stops is short, the work in between
@@ -403,8 +482,14 @@ private:
 
     // (mu_ held, supervisor's thread) The CPU it is on becomes the place.
     [[nodiscard]] bool begin_episode() {
+#if defined(__ANDROID__)
+        renew_base(now_ns());
+        const int c = fastest_core();
+        if (c < 0 || c >= CPU_SETSIZE || CPU_COUNT(&base_) < 2) return false;
+#else
         const int c = ::sched_getcpu();
         if (c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(static_cast<unsigned>(c), &base_) || small_core(c)) return false;
+#endif
         if (!thread_up_ && !start_thread()) { on_ = false; return false; }
         ::cpu_set_t one;
         CPU_ZERO(&one);
@@ -418,6 +503,7 @@ private:
             return me->is_held(tid) ? me->placer_.load(std::memory_order_acquire) : 0;
         }, std::memory_order_release);
         home_ = c;
+        slow_ = false;
         idle_ticks_ = 0;
         ticked_ = now_ns();
         began_ = ticked_;
@@ -491,7 +577,7 @@ private:
         for (;;) {
             cv_.wait(l, [&] { return quit_ || home_ >= 0; });
             if (quit_) return;
-            (void)cv_.wait_for(l, std::chrono::nanoseconds(kTickNs), [&] { return quit_; });
+            (void)cv_.wait_for(l, std::chrono::nanoseconds(slow_ ? kSlowTickNs : kTickNs), [&] { return quit_; });
             if (quit_) return;
             if (home_ < 0) continue;
             if (blind_) {
@@ -518,6 +604,16 @@ private:
         l.lock();
         if (home_ < 0) return;
         ticked_ = now;
+        slow_ = true;
+        for (std::size_t k = 0; k < n_held_; ++k)
+            if (now < held_[k].touched + 4 * kTickNs) slow_ = false;
+#if defined(__ANDROID__)
+        if (!narrowed(tracer_)) {   // undone by the system, and so is everyone's
+            end_episode();
+            renew_ = 0;
+            return;
+        }
+#endif
         bool fought = false;
         // the supervisor serves every task, held or not: it must not wait
         if (tracer_read) {
@@ -532,7 +628,8 @@ private:
             for (std::size_t j = 0; j < n_held_; ++j)
                 if (held_[j].tid == at[k].tid) h = &held_[j];
             if (!h) continue;
-            bool go = now - h->touched > kQuietNs;
+            // (it may have stopped since `now` was read)
+            bool go = now > h->touched && now - h->touched > kQuietNs;
             if (!go && read[k] && h->seen != 0 && now > h->seen &&
                 (delay[k] - h->delay) * 100 > (now - h->seen) * kContendedPct) {
                 go = true;
@@ -572,6 +669,7 @@ private:
     std::size_t n_held_{0};
     int home_{-1};                // the CPU, while anything is held (or was a moment ago)
     int idle_ticks_{0};
+    bool slow_{false};            // the second thread's pace
     std::uint64_t backoff_{0};    // no holding before this
     std::uint64_t backoff_len_{kBackoffNs};
     std::uint64_t began_{0};      // this episode

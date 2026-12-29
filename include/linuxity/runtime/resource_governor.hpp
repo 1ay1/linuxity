@@ -28,6 +28,7 @@
 // rlimit fallbacks. Every forked descendant then inherits both automatically.
 #pragma once
 
+#include "linuxity/host/affinity.hpp"
 #include "linuxity/kernel/resources.hpp"
 
 #include <sched.h>
@@ -105,7 +106,7 @@ public:
     // trap is a handoff between the two, and on phones a cross-CPU handoff
     // costs about twice as much as a same-CPU one.
     void pin_supervisor() const {
-        if (spec_.cpuset) { pin_cpus(); return; }
+        if (spec_.cpuset) { host::g_cpus_given.store(true, std::memory_order_relaxed); pin_cpus(); return; }
 #if defined(__ANDROID__)
         pin_fast_cores();
 #endif
@@ -120,25 +121,7 @@ public:
         ::cpu_set_t allowed;
         CPU_ZERO(&allowed);
         if (::sched_getaffinity(0, sizeof allowed, &allowed) != 0) return;
-        int cap[CPU_SETSIZE] = {};
-        int top = 0;
-        for (std::size_t c = 0; c < CPU_SETSIZE; ++c) {
-            if (!CPU_ISSET(c, &allowed)) continue;
-            char path[96];
-            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%zu/cpu_capacity", c);
-            const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-            if (fd < 0) return;   // no capacity info: leave it to the scheduler
-            char buf[16] = {};
-            const ::ssize_t n = ::read(fd, buf, sizeof buf - 1);
-            ::close(fd);
-            if (n <= 0) return;
-            cap[c] = std::atoi(buf);
-            if (cap[c] > top) top = cap[c];
-        }
-        ::cpu_set_t fast;
-        CPU_ZERO(&fast);
-        for (std::size_t c = 0; c < CPU_SETSIZE; ++c)
-            if (CPU_ISSET(c, &allowed) && cap[c] * 3 >= top) CPU_SET(c, &fast);
+        const ::cpu_set_t fast = host::fast_cores(allowed, host::kFastPart);
         if (CPU_COUNT(&fast) > 0 && CPU_COUNT(&fast) < CPU_COUNT(&allowed))
             (void)::sched_setaffinity(0, sizeof fast, &fast);
     }

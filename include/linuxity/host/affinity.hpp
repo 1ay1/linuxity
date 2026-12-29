@@ -8,15 +8,59 @@
 //     registered here);
 //   - before a posix_spawn, which runs no such handler, call
 //     widen_affinity(): the supervisor lets go of its CPU first.
+//
+// And which cores of a phone are worth a guest's while (fast_cores).
 #pragma once
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 
 namespace lx::host {
+
+// A core's capacity, 1024 for the largest there is; 0: the kernel doesn't
+// say. Read once, by the supervisor's thread.
+[[nodiscard]] inline long core_size(std::size_t c) noexcept {
+    static long size[64];
+    static bool known[64];
+    if (c >= 64) return 0;
+    if (known[c]) return size[c];
+    known[c] = true;
+    char path[64], buf[16] = {};
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%zu/cpu_capacity", c);
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const ::ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    return size[c] = n > 0 ? std::atol(buf) : 0;
+}
+
+// Those of `of` at least 1/`part` as large as its largest; all of them when
+// the kernel doesn't say.
+[[nodiscard]] inline ::cpu_set_t fast_cores(const ::cpu_set_t& of, long part) noexcept {
+    long top = 0;
+    for (std::size_t c = 0; c < 64; ++c)
+        if (CPU_ISSET(c, &of) && core_size(c) > top) top = core_size(c);
+    if (top == 0) return of;
+    ::cpu_set_t fast;
+    CPU_ZERO(&fast);
+    for (std::size_t c = 0; c < 64; ++c)
+        if (CPU_ISSET(c, &of) && core_size(c) * part >= top) CPU_SET(c, &fast);
+    return fast;
+}
+
+// How large a core must be for a guest: a third of the largest.
+inline constexpr long kFastPart = 3;
+
+// The guest was given its CPUs (--cpuset): they are not ours to choose.
+inline std::atomic<bool> g_cpus_given{false};
 
 inline std::atomic<bool> g_narrowed{false};
 inline std::atomic<void (*)(void*) noexcept> g_widen{nullptr};
