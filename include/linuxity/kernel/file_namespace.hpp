@@ -1737,7 +1737,7 @@ public:
         if (host::rename(a.to.c_str(), a.host.c_str()) == 0) (void)std::filesystem::remove(a.dir);
     }
     void shown_from(const Lifted& a) {
-        std::string was = std::string{MetaStore::kScratch} + a.host;
+        std::string was = key_of_host(a.host);
         for (const Mount& b : mt_.initial())
             if (!b.guest && !b.upper.empty() && under(a.host, b.upper)) was = Table::join(b.prefix, Table::below(a.host, b.upper));
         meta_.rename_key(was, key_of_host(a.to));
@@ -2768,11 +2768,13 @@ public:
             if (m.reach)
                 f(m.prefix, m.host_base, m.upper, static_cast<bool>(m.producer), m.ro() || m.guest, !m.origin.empty(), m.id);
     }
-    // The files and directories of the upper layers that a mount in a
-    // namespace other than the first shows, each once.
+    // The files and directories of the upper layers that a mount shows which
+    // isn't in the first namespace, each once.
     [[nodiscard]] std::vector<std::string> mounted_elsewhere() const { return mt_.shown_elsewhere(); }
     // Is there a tree of mounts only an fd knows?
     [[nodiscard]] bool has_detached_mounts() const { return mt_.any_detached(); }
+    // Where those are: every name in one begins with it.
+    [[nodiscard]] static constexpr std::string_view detached_dir() { return kDetachedRoot.substr(0, kDetachedRoot.size() - 1); }
 private:
     static constexpr const char* kKept = ".kept-";   // UPPER.kept-PID-XXXXXX: files only mounts show
     std::function<void(std::string_view, bool)> on_clean_dir_;

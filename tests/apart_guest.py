@@ -194,6 +194,36 @@ shutil.rmtree(base)
 h.end()
 
 
+# A tree that is unmounted while one is in it stays, for who is in it, and is
+# nothing to anybody else.
+def left(x):
+    if x == "go":
+        warm(d + "/one/f")
+        call("mount", b"tmpfs", b"at/dir", b"tmpfs", 0, b"mode=755")
+        os.mkdir("at/dir/in")
+        for p in "at/dir/f", "at/dir/in/f":
+            with open(p, "w") as o:
+                o.write("kept " + p[-4:])
+        left.fd = os.open("at/dir/in", os.O_RDONLY)
+        os.chdir("at/dir")
+        os.chown("f", 5, 6)
+        warm("f")
+        call("umount2", b".", 2)  # MNT_DETACH
+    s = os.stat("f")
+    with open("f", "a") as o:
+        o.write("+")
+    os.close(os.open("f", os.O_RDONLY, dir_fd=left.fd))
+    return f"{read('f')} {s.st_uid} {s.st_gid} {sorted(os.listdir('.'))} {os.fstat(left.fd).st_nlink > 0} {read(d + '/one/f')} {os.path.exists(d + '/at/dir/f')}"
+
+
+h = Helper(left)
+for i, x in enumerate(["go", "on", "on"]):
+    check(f"in what was unmounted, time {i}", h.ask(x), f"kept ir/f{'+' * (i + 1)} 5 6 ['f', 'in'] True one False")
+    check(f"outside of it, time {i}", (os.listdir("at/dir"), read("one/f")), ([], "one"))
+warm(d + "/one/f")
+h.end()
+
+
 # A namespace's file can be opened and mounted, whichever kind and whatever
 # the host's kernel has of them (what Flatpak does with the user namespace).
 def spaces(x):

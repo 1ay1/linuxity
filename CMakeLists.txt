@@ -198,6 +198,11 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
         set(LX_IG_ENTRY ${CMAKE_SOURCE_DIR}/src/inguest/entry_aarch64.S)
         set(LX_IG_ARCH_FLAGS -mno-outline-atomics)
     endif()
+    # clang takes small functions in far more readily than gcc: 79 KB on x86-64,
+    # and there are 64 (LX_IG_CODE_MAX)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        list(APPEND LX_IG_ARCH_FLAGS "SHELL:-mllvm -inline-threshold=100")
+    endif()
     add_library(linuxity_ig_objs OBJECT src/inguest/handler.c ${LX_IG_ENTRY})
     target_include_directories(linuxity_ig_objs PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_options(linuxity_ig_objs PRIVATE

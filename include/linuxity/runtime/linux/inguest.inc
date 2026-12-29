@@ -64,7 +64,7 @@ public:
             ig_rebuild(k, sys);
             return;
         }
-        ig_layout_seen_ = fs.layout_version();
+        ig_mounts_changed(fs);
         for (const auto& p : ig_link_log_) ig_own_.add_leaf(p);
         ig_link_log_.clear();
         if (ig_meta_log_.empty() && ig_wo_log_.empty() && fs.dirs_version() == ig_dirs_seen_) return;
@@ -236,7 +236,12 @@ public:
         using S2 = abi::Sysno;
         // A seccomp filter of the guest's own judges every call the process
         // makes, the blob's included (see ig_barred).
-        if ((sc == S2::seccomp && ar.arg[0] <= 1) || (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/))
+        // (With no filter, or with flags where there are none, it fails, and
+        // is there to: libseccomp asks so as it starts what there is, in GIMP,
+        // whose plug-ins were all barred for it.)
+        const bool strict = sc == S2::seccomp ? ar.arg[0] == 0 && !ar.arg[1] && !ar.arg[2] : ar.arg[1] == 1;
+        if ((sc == S2::seccomp && (strict || (ar.arg[0] == 1 && ar.arg[2]))) ||
+            (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/ && (strict || ar.arg[2])))
             if (ig_filtered_.insert(tg).second) ig_bar_changed(tg);
         if (sc == S2::setns || (sc == S2::unshare && (ar.arg[0] & 0x7e020080 /*any CLONE_NEW...*/))) {
             ig_ns_used_ = true;
@@ -955,7 +960,6 @@ private:
     [[nodiscard]] const char* ig_off_why(F& fs, S& sys, bool no_mounts) const {
         if (sys.landlock_active()) return "a landlock domain";
         if (sys.fanotify_active()) return "a fanotify watch";
-        if (fs.has_detached_mounts()) return "a mount only an fd knows";
         if (no_mounts) return "a moved mount";
         if (ig_own_.exc_crowded()) return "too many records";
         return nullptr;
@@ -1175,7 +1179,7 @@ private:
     lx_ig_fd ig_entry_for(K& k, int fd, const std::string& gp, std::int32_t gpid) {
         lx_ig_fd e{};
         auto& fs = k.files();
-        if (gp.empty() || gp.size() >= LX_IG_FD_PATH) return e;
+        if (gp.empty() || gp.size() >= LX_IG_FD_PATH || gp.starts_with(kernel::FileNamespace::detached_dir())) return e;
         char link[64];
         std::snprintf(link, sizeof link, "/proc/%d/fd/%d", cur_, fd);
         struct ::stat st{};
@@ -1444,8 +1448,26 @@ private:
             r.all.push_back({prefix, base, upper, is_virtual || ro, static_cast<std::uint32_t>(id)});
         });
         if (!describable) r.all.clear();
+        // (trees only an fd or a current directory knows, which have names no
+        // guest gives: left alone, as what is virtual is)
+        else if (fs.has_detached_mounts()) r.all.push_back({std::string{F::detached_dir()}, {}, {}, true, 0});
         r.elsewhere = fs.mounted_elsewhere();
         return r;
+    }
+
+    // Whoever is in a tree of mounts only it knows (an fd of open_tree's, or
+    // what it was in when that was unmounted: every bubblewrap, for a moment)
+    // has names of its own for it, and is kept from the blob for that. (It
+    // was off for everybody: GIMP has its pictures loaded in such a sandbox.)
+    template <class F>
+    void ig_mounts_changed(F& fs) {
+        const std::uint64_t now = fs.layout_version();
+        if (now == ig_layout_seen_) return;
+        ig_layout_seen_ = now;
+        if (!fs.has_detached_mounts()) return;
+        fs.for_each_use(F::detached_dir(), [&](std::int32_t pid, int) {
+            if (const ::pid_t h = host_tid_of(pid); h > 0) ig_set_apart(host_tgid_of(h));
+        });
     }
 
     // Everything from scratch: mounts, exceptions, dirs.
@@ -1474,7 +1496,7 @@ private:
         ig_meta_log_.clear();
         ig_wo_log_.clear();
         ig_link_log_.clear();
-        ig_layout_seen_ = fs.layout_version();
+        ig_mounts_changed(fs);
         ig_links_gone_ = fs.links().gone();
         ig_dirs_seen_ = fs.dirs_version();
         ig_socks_seen_ = sys.sock_placeholders_version();

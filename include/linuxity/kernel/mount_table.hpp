@@ -130,12 +130,14 @@ public:
         return any_bind([&](const Mount& m) { return under(m.host_base, host) || under(m.upper, host); });
     }
     // The host files and directories, as written to, that the guest's mounts
-    // in every namespace but the first show: sorted, each once.
+    // in every namespace but the first, or in none, show: sorted, each once.
     [[nodiscard]] std::vector<std::string> shown_elsewhere() const {
         std::vector<std::string> r;
-        for (const auto& [id, l] : ns_)
-            for (const Mount& m : l)
-                if (id != 0 && is_bind(m)) r.push_back(m.upper.empty() ? m.host_base : m.upper);
+        const auto in = [&](const List& l) {
+            for (const Mount& m : l) if (is_bind(m)) r.push_back(m.upper.empty() ? m.host_base : m.upper);
+        };
+        for (const auto& [id, l] : ns_) if (id != 0) in(l);
+        in(detached_);
         std::sort(r.begin(), r.end());
         r.erase(std::unique(r.begin(), r.end()), r.end());
         return r;
