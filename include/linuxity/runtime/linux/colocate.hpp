@@ -50,10 +50,12 @@
 // is let go for being quiet later. The system undoes every mask when the
 // app comes to the front or leaves it, so what is given back is worked out
 // anew: the fast cores (host/affinity.hpp) of those it leaves the app now.
+// And that core's clock is kept up while programs start (clock_anchor.hpp).
 // LINUXITY_NO_COLOCATE=1 turns it off anywhere.
 #pragma once
 
 #include "linuxity/host/affinity.hpp"
+#include "linuxity/runtime/linux/clock_anchor.hpp"
 
 #include <pthread.h>
 #include <sched.h>
@@ -200,6 +202,14 @@ public:
     void at_exec(::pid_t tid) {
         if (!on_) return;
         if (const auto it = info_.find(tid); it != info_.end()) it->second.threaded = false;
+#if defined(__ANDROID__)
+        int home;
+        {
+            std::lock_guard l{mu_};
+            home = home_;
+        }
+        anchor_.start(now_ns(), home, base_);
+#endif
     }
 
     void at_exit(::pid_t tid) {
@@ -241,6 +251,9 @@ public:
     }
 
     void stop() {
+#if defined(__ANDROID__)
+        anchor_.stop();
+#endif
         if (!thread_up_) {
             if (on_) pause();
             on_ = false;
@@ -443,6 +456,7 @@ private:
         return ::sched_setaffinity(0, sizeof top, &top) == 0 ? ::sched_getcpu() : here;
     }
     std::uint64_t renew_{0};
+    ClockAnchor anchor_;
 #endif
 
     // Small cores (Intel's E cores, the little half of an Arm pair) are no
