@@ -449,6 +449,15 @@ int main(void) {
         static unsigned long long no_map[9];
         lx_emit("bpf", LX_SYS3(SYS_bpf, 0 /*MAP_CREATE*/, no_map, sizeof no_map) < 0, "a map of no type is refused");
         lx_emit("perf_event_open", LX_SYS5(SYS_perf_event_open, 0, 0, -1, -1, 0) < 0, "a counter with no attributes is refused");
+        const long st = LX_SYS3(SYS_socket, 2, 1, 0), dg = LX_SYS3(SYS_socket, 2, 2, 0);
+        // (EOPNOTSUPP; Android's rules for apps say EACCES first)
+        lx_emit("listen", LX_SYS2(SYS_listen, st, 1) == 0 && LX_SYS2(SYS_listen, dg, 1) < 0,
+                "a stream socket listens, a datagram one can't");
+        LX_SYS1(SYS_close, st);
+        LX_SYS1(SYS_close, dg);
+        const long self = LX_SYS0(SYS_getpid);
+        lx_emit("kcmp", LX_SYS5(SYS_kcmp, self, self, 1 /*VM*/, 0, 0) == 0 && LX_SYS5(SYS_kcmp, self, self, 99, 0, 0) == -EINVAL,
+                "we share our memory with ourselves, and there is no 99th thing to share");
         // a ring where there is io_uring, ENOSYS (or EPERM) where there isn't:
         // what holds either way is what is refused
         static unsigned params[30];

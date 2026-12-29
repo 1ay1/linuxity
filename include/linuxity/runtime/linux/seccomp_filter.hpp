@@ -383,6 +383,9 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     if (!host::has_posix_mq())
         for (const auto sc : {abi::Sysno::mq_timedsend, abi::Sysno::mq_timedreceive, abi::Sysno::mq_notify, abi::Sysno::mq_getsetattr})
             trapped.push_back(static_cast<std::uint32_t>(encode(kHostArch, sc)));
+    // UNTRAPPED(listen,50): trapped here, where the host answers for a socket
+    // that can't with what no program expects (do_listen).
+    if (host::net::hidden()) trapped.push_back(static_cast<std::uint32_t>(encode(kHostArch, abi::Sysno::listen)));
     // UNTRAPPED(sendto,44): trapped by argument below. A send with a
     // destination address is trapped, since landlock's abstract-socket scope
     // has to see where it goes. The filter can't read the address, and its

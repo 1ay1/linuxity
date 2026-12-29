@@ -168,7 +168,12 @@ public:
     class Batch {
     public:
         explicit Batch(MetaStore& m) : m_{m} { m_.catch_up(); m_.batch_ = this; }
-        ~Batch() { m_.batch_ = nullptr; if (fp) std::fclose(fp); }
+        ~Batch() {
+            m_.batch_ = nullptr;
+            if (!fp) return;
+            std::fclose(fp);
+            m_.tail_.wrote(bytes);
+        }
         Batch(const Batch&) = delete;
         Batch& operator=(const Batch&) = delete;
     private:
@@ -176,6 +181,7 @@ public:
         [[nodiscard]] bool open() { return fp || (fp = std::fopen(m_.journal_path_.c_str(), "a")); }
         MetaStore& m_;
         std::FILE* fp{nullptr};
+        long long bytes{0};
     };
 
     // Record a guest chmod: the guest-intended permission bits (07777 mask;
@@ -434,26 +440,27 @@ private:
     void append(const std::string& path, const MetaRecord& r) {
         if (changed_) changed_->push_back(path);
         if (!journaled(path)) return;
-        if (batch_ && batch_->open()) { write_line(batch_->fp, path, r); return; }
+        if (batch_ && batch_->open()) { batch_->bytes += write_line(batch_->fp, path, r); return; }
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
-        write_line(fp, path, r);
+        const long long n = write_line(fp, path, r);
         std::fclose(fp);
-        // seen_ is NOT advanced: another process may have appended before
-        // us, and jumping to the end would skip its line (a parent kept the
-        // stale owner a child had just changed). The next catch_up replays
-        // from seen_ -- theirs and ours; ours again is harmless, last wins.
+        // (another process may have appended before us, and jumping to the
+        // end would skip its line: a parent kept the stale owner a child had
+        // just changed. wrote() looks.)
+        tail_.wrote(n);
     }
 
     // nlink (or a device, then the inode flags) goes LAST and only when set, so a journal written before this
     // field existed still parses (the reader asks for 4 fields and takes
     // a 5th if it is there) and the common record stays the same size.
-    static void write_line(std::FILE* fp, const std::string& path, const MetaRecord& r) {
-        std::fprintf(fp, "%o %u %u %u ", r.mode, r.uid, r.gid, static_cast<unsigned>(r.have));
-        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0) std::fprintf(fp, "%u:%u ", r.major, r.minor);
-        else if ((r.have & MetaRecord::kNlink) != 0) std::fprintf(fp, "%u ", r.nlink);
-        if ((r.have & MetaRecord::kFlags) != 0) std::fprintf(fp, "%x ", r.flags);
-        std::fprintf(fp, "%s\n", path.c_str());
+    // Returns the bytes written.
+    static long long write_line(std::FILE* fp, const std::string& path, const MetaRecord& r) {
+        long long n = std::fprintf(fp, "%o %u %u %u ", r.mode, r.uid, r.gid, static_cast<unsigned>(r.have));
+        if ((r.have & (MetaRecord::kChr | MetaRecord::kBlk)) != 0) n += std::fprintf(fp, "%u:%u ", r.major, r.minor);
+        else if ((r.have & MetaRecord::kNlink) != 0) n += std::fprintf(fp, "%u ", r.nlink);
+        if ((r.have & MetaRecord::kFlags) != 0) n += std::fprintf(fp, "%x ", r.flags);
+        return n + std::fprintf(fp, "%s\n", path.c_str());
     }
 
     // A TOMBSTONE line (have==0xff sentinel) records a removal: replay drops any
@@ -462,11 +469,12 @@ private:
     void append_tombstone(const std::string& path) {
         if (changed_) changed_->push_back(path);
         if (!journaled(path)) return;
-        if (batch_ && batch_->open()) { std::fprintf(batch_->fp, "0 0 0 255 %s\n", path.c_str()); return; }
+        if (batch_ && batch_->open()) { batch_->bytes += std::fprintf(batch_->fp, "0 0 0 255 %s\n", path.c_str()); return; }
         std::FILE* fp = std::fopen(journal_path_.c_str(), "a");
         if (!fp) return;
-        std::fprintf(fp, "0 0 0 255 %s\n", path.c_str());
-        std::fclose(fp);   // seen_ stays: see append
+        const long long n = std::fprintf(fp, "0 0 0 255 %s\n", path.c_str());
+        std::fclose(fp);
+        tail_.wrote(n);   // see append
     }
 
     // Fold in what other processes appended (kernel/journal_tail.hpp: one

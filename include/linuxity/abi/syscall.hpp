@@ -1086,6 +1086,8 @@ private:
             // -- what the host asks privilege for (abi/fd_queries.inc)
             case Sysno::setsockopt:   return do_setsockopt(r);
             case Sysno::userfaultfd:  return do_userfaultfd(r);
+            case Sysno::listen:       return do_listen(r);
+            case Sysno::kcmp:         return do_kcmp(r);
             case Sysno::perf_event_open: return do_perf_event_open(r);
             // -- bpf, linuxity's own (abi/bpf_handlers.inc)
             case Sysno::bpf:          return do_bpf(r);

@@ -751,6 +751,7 @@ struct lnk { uint32_t end; int hn; char hp[LX_IG_HOST_MAX]; };
 
 static long low_stat(const struct env* e, const struct lx_ig_mount* m, uint64_t gh, uint32_t n,
                      long dir, const char* name, struct kstat* st);
+static long low_leaf(const struct env* e, struct res* r, struct kstat* st);
 
 /* Is guest dir g[0..dn) (in mount m, whose prefix is g[0..skip)) a real
    directory all the way down, as the supervisor's parent walk would find?
@@ -961,6 +962,40 @@ static int layers(const struct env* e, struct res* r, struct lnk* lk) {
    it said once is said again from memory (struct lx_ig_low), "no such name"
    as well. Only the host's answer is kept. What the guest has changed is in
    the upper layer, or on record, and that is looked at every time. */
+/* The answer kept for `key` (a guest path n long), or 1: none. *at is where one
+   would go, *seq what that slot said. */
+static long low_kept(const struct env* e, uint64_t key, uint32_t n, uint32_t now, struct kstat* st,
+                     struct lx_ig_low** at, uint32_t* seq) {
+    struct lx_ig_low* d;
+    uint32_t s;
+    for (uint32_t k = 0;; ++k) {
+        const int far = k == LX_IG_LOWS_TRIES;
+        d = &e->s->lows[far ? LX_IG_LOWS_NEAR + (key >> 32) % (LX_IG_LOWS - LX_IG_LOWS_NEAR) : (key + k) & (LX_IG_LOWS_NEAR - 1)];
+        s = load_acq(&d->seq);
+        const int good = s && !(s & 1) && now - d->when < LX_IG_LOW_TTL;
+        if (good && d->key == key && d->len == n) {
+            const uint32_t there = d->there;
+            if (there && st) move((char*)st, (const char*)d->st, sizeof *st);
+            if (seq_same(&d->seq, s)) return there ? 0 : -ENOENT_;
+        }
+        if (far || !good) break;   /* (nothing goes to a later one while this is free) */
+    }
+    *at = d;
+    *seq = s;
+    return 1;
+}
+/* ...and one put there: an lstat, or (0) that there is no such name. */
+static void low_keep(struct lx_ig_low* d, uint32_t s, uint64_t key, uint32_t n, uint32_t now, const struct kstat* st) {
+    if ((s & 1) || !__atomic_compare_exchange_n(&d->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    d->key = key;
+    d->len = n;
+    d->when = now;
+    d->there = st != 0;
+    if (st) move((char*)d->st, (const char*)st, sizeof *st);
+    __atomic_store_n(&d->seq, s + 2 ? s + 2 : 2, __ATOMIC_RELEASE);
+}
+static uint64_t low_key(const struct lx_ig_mount* m, uint64_t gh) { return lx_ig_mix(gh, lx_ig_hash(m->base, m->base_len)); }
 /* The lstat of the lower layer's file for guest path g[0..n) of hash gh, by
    the name it has from directory fd `dir`. */
 static long low_stat(const struct env* e, const struct lx_ig_mount* m, uint64_t gh, uint32_t n,
@@ -968,33 +1003,38 @@ static long low_stat(const struct env* e, const struct lx_ig_mount* m, uint64_t 
     _Static_assert(sizeof(struct kstat) <= sizeof(((struct lx_ig_low*)0)->st), "a stat");
     const long now = m->kind != LX_IG_MNT_OVERLAY || (e->t->off_ops >> 28 & 1) ? -1 : lx_ig_ticks();
     if (now < 0) return sys(e, NR_newfstatat, dir, (long)name, (long)st, AT_SYMLINK_NOFOLLOW_);
-    const uint64_t key = lx_ig_mix(gh, lx_ig_hash(m->base, m->base_len));
+    const uint64_t key = low_key(m, gh);
     struct lx_ig_low* d;
     uint32_t s;
-    for (uint32_t k = 0;; ++k) {
-        const int far = k == LX_IG_LOWS_TRIES;
-        d = &e->s->lows[far ? LX_IG_LOWS_NEAR + (key >> 32) % (LX_IG_LOWS - LX_IG_LOWS_NEAR) : (key + k) & (LX_IG_LOWS_NEAR - 1)];
-        s = load_acq(&d->seq);
-        const int good = s && !(s & 1) && (uint32_t)now - d->when < LX_IG_LOW_TTL;
-        if (good && d->key == key && d->len == n) {
-            const uint32_t there = d->there;
-            if (there) move((char*)st, (const char*)d->st, sizeof *st);
-            if (seq_same(&d->seq, s)) return there ? 0 : -ENOENT_;
-        }
-        if (far || !good) break;   /* (nothing goes to a later one while this is free) */
-    }
+    const long kept = low_kept(e, key, n, (uint32_t)now, st, &d, &s);
+    if (kept <= 0) return kept;
     const long rc = sys(e, NR_newfstatat, dir, (long)name, (long)st, AT_SYMLINK_NOFOLLOW_);
-    if ((rc != 0 && rc != -ENOENT_) || (s & 1) ||
-        !__atomic_compare_exchange_n(&d->seq, &s, s + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return rc;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    d->key = key;
-    d->len = n;
-    d->when = (uint32_t)now;
-    d->there = rc == 0;
-    if (rc == 0) move((char*)d->st, (const char*)st, sizeof *st);
-    __atomic_store_n(&d->seq, s + 2 ? s + 2 : 2, __ATOMIC_RELEASE);
+    if (rc == 0 || rc == -ENOENT_) low_keep(d, s, key, n, (uint32_t)now, rc == 0 ? st : 0);
     return rc;
+}
+/* The same for the name r is, when the upper layer has its directory. That is
+   often one the guest made, and then nothing in it is in the lower: found out
+   for the directory once, and not for each name. */
+static long low_leaf(const struct env* e, struct res* r, struct kstat* st) {
+    const long now = r->no_upper || r->m->kind != LX_IG_MNT_OVERLAY ? -1 : lx_ig_ticks();
+    if (now >= 0) {
+        struct lx_ig_low* d;
+        uint32_t s;
+        const long kept = low_kept(e, low_key(r->m, r->gh), r->gn, (uint32_t)now, st, &d, &s);
+        if (kept <= 0) return kept;
+        uint32_t gc = r->gn;
+        int hc = r->lon;
+        while (gc > 0 && r->g[gc - 1] != '/') --gc;
+        while (hc > 0 && r->lo[hc - 1] != '/') --hc;
+        if (gc > 1 && gc - 1 > r->m->prefix_len && hc > 1) {
+            struct kstat ds;
+            r->lo[hc - 1] = 0;
+            const long up = low_stat(e, r->m, lx_ig_hash(r->g, gc - 1), gc - 1, AT_FDCWD_, r->lo, &ds);
+            r->lo[hc - 1] = '/';
+            if (up == -ENOENT_) return up;
+        }
+    }
+    return low_stat(e, r->m, r->gh, r->gn, AT_FDCWD_, r->lo, st);
 }
 
 /* The layer that holds the leaf, as the supervisor's probe picks it (upper
@@ -1011,7 +1051,7 @@ static int pick(const struct env* e, struct res* r) {
         else if (rc != -ENOENT_) return -1;
     }
     if (rc != 0) {
-        rc = low_stat(e, r->m, r->gh, r->gn, AT_FDCWD_, r->lo, &r->st);
+        rc = low_leaf(e, r, &r->st);
         if (rc == -ENOENT_) return 1;
         if (rc != 0) return -1;
     }
@@ -1107,6 +1147,10 @@ RARE static int expand(const struct env* e, struct res* r, uint32_t end, const c
 /* In the dir cache: "anyone may search every directory down to
    and including this one"; mixed with an fsuid, "that user may". */
 #define LX_IG_OPEN_SALT 0x51a3f7c2d9b8e645ULL
+/* In lows[], where nothing else has such a key: that a directory has no
+   set-group-ID bit, and that user may make and remove any name in it
+   (may_change_dir()). */
+#define LX_IG_WRITE_SALT 0x8c5f2b91e07d3a69ULL
 
 /* Whom the caller's file permissions are judged for, as the supervisor last
    said; -1 if it hasn't. access(2) asks for the real uid instead, so with
@@ -1425,7 +1469,7 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         if (rc == -ENOENT_ && r.upn >= 0) {
             /* not in the upper copy: the lower decides (the supervisor's order) */
             r.hp = r.lo; r.hn = r.lon;
-            const long r2 = low_stat(e, r.m, r.gh, r.gn, AT_FDCWD_, r.lo, &r.st);
+            const long r2 = low_leaf(e, &r, &r.st);
             if (r2 == -ENOENT_) return table_unchanged(e) ? -ENOENT_ : FALLBACK;
             if (r2 != 0) return FALLBACK;
         } else if (rc == -ENOENT_) {
@@ -1803,8 +1847,17 @@ RARE static int may_change_dir(const struct env* e, struct res* r, const struct 
     int hc = r->hn;
     while (hc > 0 && r->hp[hc - 1] != '/') --hc;
     if (hc <= 1) return -1;
+    /* (what the guest does to a directory shows in dir_gen or dirs_gone; what
+       the host does to one it shares, within two seconds) */
+    const long now = e->t->off_ops >> 28 & 1 ? -1 : lx_ig_ticks();
+    const uint64_t known = lx_ig_mix(lx_ig_hash(r->g, gl) ^ LX_IG_WRITE_SALT ^ (uint64_t)load_acq(&e->t->dir_gen) << 32,
+                                     (uint64_t)load_acq(&e->s->dirs_gone) << 33 ^ (uint64_t)(r->unpriv ? fsuid + 2 : 1));
+    struct lx_ig_low* d = 0;
+    uint32_t s = 0;
+    if (now >= 0 && low_kept(e, known, gl, (uint32_t)now, 0, &d, &s) <= 0) return 0;
     char* hp = r->hp == r->up ? r->up : r->lo;
     struct kstat ds;
+
     hp[hc - 1] = 0;
     const long rc = sys(e, NR_newfstatat, AT_FDCWD_, (long)hp, (long)&ds, AT_SYMLINK_NOFOLLOW_);
     const int odd = leaf_exc(e, hp, (uint32_t)hc - 1);
@@ -1813,9 +1866,12 @@ RARE static int may_change_dir(const struct env* e, struct res* r, const struct 
     if (leaf_exc(e, r->g, gl)) return -1;
     guest_meta(e, r->g, gl, &ds);
     if (ds.mode & 02000u) return -1;
-    if (!r->unpriv) return 0;
-    if (!caller_may(e, &ds, 3, 0)) return -1;
-    if (st && (ds.mode & 01000u) && st->uid != *uid && ds.uid != *uid) return -1;
+    if (r->unpriv) {
+        if (!caller_may(e, &ds, 3, 0)) return -1;
+        /* (in a sticky one it depends on whose the name is) */
+        if (ds.mode & 01000u) return st && st->uid != *uid && ds.uid != *uid ? -1 : 0;
+    }
+    if (d) low_keep(d, s, known, gl, (uint32_t)now, 0);
     return 0;
 }
 
@@ -1922,7 +1978,7 @@ RARE static long do_unlink(const struct env* e, uint64_t* f, long nr) {
     guest_meta(e, r.g, (uint32_t)r.gn, &gs);
     uint32_t uid, gid, idx = 0;
     if (may_change_dir(e, &r, &gs, &uid, &gid) != 0 || r.hp != at) return FALLBACK;
-    if (r.hp == r.up && sys(e, NR_newfstatat, AT_FDCWD_, (long)r.lo, (long)&lo, AT_SYMLINK_NOFOLLOW_) != -ENOENT_)
+    if (r.hp == r.up && low_leaf(e, &r, &lo) != -ENOENT_)
         return FALLBACK;
     /* a file that is mounted somewhere stays (the supervisor's keep_mounted) */
     if (exc_has(e, lx_ig_hash(r.hp, (uint32_t)r.hn) ^ LX_IG_MNT_SALT)) return FALLBACK;
@@ -1968,7 +2024,7 @@ RARE static long another_name(const struct env* e, long d1, uint64_t p1, long d2
     if (moves) {
         if (may_change_dir(e, &a, &as, &uid, &gid) != 0 || a.hp != at) return FALLBACK;
         /* one the image has as well leaves a whiteout, the supervisor's to make */
-        if (a.hp == a.up && sys(e, NR_newfstatat, AT_FDCWD_, (long)a.lo, (long)&lo, AT_SYMLINK_NOFOLLOW_) != -ENOENT_)
+        if (a.hp == a.up && low_leaf(e, &a, &lo) != -ENOENT_)
             return FALLBACK;
     } else {
         if (a.gn >= LX_IG_FD_PATH || (a.hp != a.up && a.m->kind != LX_IG_MNT_BIND)) return FALLBACK;

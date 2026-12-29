@@ -592,13 +592,7 @@ inline std::string sysvipc_text(const kernel::ProcessTable& procs, std::string_v
         s = "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n";
         if (sp)
             for (const auto& [id, g] : sp->shm) {
-                // rss: the pages actually backing the segment's file
-                unsigned long rss = 0;
-#if !defined(_WIN32)
-                struct ::stat st{};
-                if (!g.file.empty() && ::stat(g.file.c_str(), &st) == 0)
-                    rss = static_cast<unsigned long>(st.st_blocks) * 512;
-#endif
+                const auto rss = static_cast<unsigned long>(g.resident());
                 // the mode shows SHM_DEST/SHM_LOCKED like the kernel's
                 std::snprintf(row, sizeof row,
                     "%10d %10d  %4o %21lu %5u %5u  %5lu %5u %5u %5u %5u %10llu %10llu %10llu %21lu %21lu\n",

@@ -138,6 +138,8 @@
         if constexpr (requires { mem_.set_ret_now(0); }) {
             if (!links_hidden()) return fwd();
             if (auto o = link_ioctl(r, request)) return *std::move(o);
+            if (request == 0x8905 /*SIOCATMARK*/)
+                if (auto o = at_mark(r)) return *std::move(o);
             switch (request >> 8 & 0xff) {
                 // terminals, input, and what a frame is drawn with (kgsl,
                 // mali, drm, binder, sync files): asked too often to look at
@@ -153,6 +155,38 @@
             return gc;
         }
         return fwd();
+    }
+
+    // SIOCATMARK: is urgent data what comes next? FIONREAD counts no further
+    // than the mark while that is ahead; inline, where it counts everything,
+    // MSG_PEEK stops at one that is.
+    [[nodiscard]] std::optional<Outcome> at_mark(const Regs& r) {
+        const host::net::Fd s{fetch_guest_fd(static_cast<int>(r.arg[0]))};
+        const auto opt = [&](int which) {
+            int v = -1;
+            ::socklen_t n = sizeof v;
+            return s.fd >= 0 && ::getsockopt(s.fd, SOL_SOCKET, which, &v, &n) == 0 ? v : -1;
+        };
+        const int family = opt(SO_DOMAIN);
+        if ((family != AF_INET && family != AF_INET6) || opt(SO_TYPE) != SOCK_STREAM) return std::nullopt;
+        int ahead = 0;
+        ::pollfd p{s.fd, POLLPRI, 0};
+        std::array<std::int32_t, 1> at{0};
+        if (::poll(&p, 1, 0) == 1 && (p.revents & POLLPRI) && ::ioctl(s.fd, FIONREAD, &ahead) == 0)
+            at[0] = opt(SO_OOBINLINE) == 1
+                        ? ahead > 0 && ::recv(s.fd, nullptr, static_cast<std::size_t>(ahead), MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) == ahead
+                        : ahead == 0;
+        return mem_.copy_out(uaddr(r.arg[2]), std::as_bytes(std::span{at})) ? val(0) : eno(Errno::efault);
+    }
+
+    // listen() on what takes no connections: Android's rules for apps have it
+    // refused before the kernel would say so.
+    [[nodiscard]] Outcome do_listen(const Regs& r) {
+        const host::net::Fd s{fetch_guest_fd(static_cast<int>(r.arg[0]))};
+        int type = 0;
+        ::socklen_t n = sizeof type;
+        if (s.fd < 0 || ::getsockopt(s.fd, SOL_SOCKET, SO_TYPE, &type, &n) != 0 || type == SOCK_STREAM || type == SOCK_SEQPACKET) return fwd();
+        return eno(Errno::enotsup);
     }
 
     // What is this interface (SIOCGIF*), where the host answers only some of

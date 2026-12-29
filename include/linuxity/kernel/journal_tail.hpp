@@ -14,9 +14,10 @@
 //   - a REPLACED journal (compaction: new inode, or shorter) is re-read whole;
 //   - only COMPLETE lines are consumed, so a line another process is half-way
 //     through appending is read on the next call;
-//   - our own appends do NOT advance the position: another process may have
-//     appended before us, and skipping to the end would lose its line. The
-//     next follow() replays ours again, which is harmless (last line wins).
+//   - our own appends advance the position only if the journal grew by just
+//     them (wrote()): another process may have appended before us, and
+//     skipping to the end would lose its line. The next follow() then replays
+//     ours again, which is harmless (last line wins).
 #pragma once
 
 #include <sys/stat.h>
@@ -95,6 +96,14 @@ public:
         if (whole == size) return;
         std::error_code ec;
         std::filesystem::resize_file(path, static_cast<std::uintmax_t>(whole), ec);
+    }
+
+    // We just appended `bytes`, which our own table has already.
+    void wrote(long long bytes) {
+        struct ::stat st{};
+        if (::stat(path_.c_str(), &st) == 0 && static_cast<std::uint64_t>(st.st_ino) == ino_ &&
+            static_cast<long long>(st.st_size) == pos_ + bytes)
+            pos_ += bytes;
     }
 
     // We just rewrote the journal from our own table (compaction): it is

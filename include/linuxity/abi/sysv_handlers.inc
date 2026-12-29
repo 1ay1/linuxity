@@ -155,8 +155,17 @@
             if (!(flg & kCreat)) return eno(Errno::enoent);
         }
         // msgmni, semmni, shmmni (/proc/sys/kernel)
-        constexpr std::size_t kMost = std::is_same_v<typename Map::mapped_type, kernel::ShmSeg> ? 4096 : 32000;
-        if (m.size() >= kMost) return eno(Errno::enospc);
+        using Made = typename Map::mapped_type;
+        std::size_t most = std::is_same_v<Made, kernel::ShmSeg> ? 4096 : 32000;
+#if defined(__linux__)
+        if constexpr (!std::is_same_v<Made, kernel::SemSet>) {   // (one of four numbers in "sem")
+            apply_map_writes();   // a write to the file a moment ago
+            if (const std::string* lim = k_.procs().sysctl(std::is_same_v<Made, kernel::ShmSeg> ? "/proc/sys/kernel/shmmni"
+                                                                                               : "/proc/sys/kernel/msgmni"))
+                most = std::min<std::size_t>(most, std::strtoull(lim->c_str(), nullptr, 10));
+        }
+#endif
+        if (m.size() >= most) return eno(Errno::enospc);
         const std::int32_t id = ipc_space().new_id(m);
         if (id < 0) return eno(Errno::enospc);
         typename Map::mapped_type o{};
@@ -229,10 +238,11 @@
     [[nodiscard]] std::int32_t global_to_view(std::int32_t pid) const {
         return pid > 0 ? k_.procs().view_pid(pid) : pid;
     }
-    // The object an *_STAT index names (the low part of an id).
+    // The object an *_STAT index names (the low part of an id, which will do
+    // as well).
     template <class Map>
     [[nodiscard]] static auto by_index(Map& m, std::int32_t idx) {
-        for (auto j = m.begin(); j != m.end(); ++j) if (j->first % 32768 == idx) return j;
+        for (auto j = m.begin(); j != m.end(); ++j) if (idx >= 0 && j->first % 32768 == idx % 32768) return j;
         return m.end();
     }
     [[nodiscard]] bool copy_struct(std::uint64_t to, const void* p, std::size_t n) {
@@ -738,10 +748,10 @@
         if (cmd == 14 /*SHM_INFO*/) {
             // struct shm_info: int used_ids; ulong shm_tot, shm_rss, shm_swp, swap_attempts, swap_successes
             std::vector<std::byte> b(48);
-            std::uint64_t tot = 0;
-            for (const auto& [_, g] : sp.shm) tot += (g.size + 4095) / 4096;
+            std::uint64_t tot = 0, rss = 0;
+            for (const auto& [_, g] : sp.shm) { tot += (g.size + 4095) / 4096; rss += g.resident() / 4096; }
             put_at(b, 0, static_cast<std::int32_t>(sp.shm.size()));
-            put_at(b, 8, tot); put_at(b, 16, tot);
+            put_at(b, 8, tot); put_at(b, 16, rss);
             if (r.arg[2] && !mem_.copy_out(uaddr(r.arg[2]), b)) return eno(Errno::efault);
             return val(max_index(sp.shm));
         }

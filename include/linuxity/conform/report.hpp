@@ -530,6 +530,8 @@ inline std::string Scenario::key() const {
                     .exercising(abi::Sysno::userfaultfd)
                     .exercising(abi::Sysno::bpf)
                     .exercising(abi::Sysno::perf_event_open)
+                    .exercising(abi::Sysno::listen)
+                    .exercising(abi::Sysno::kcmp)
                     .exercising(abi::Sysno::io_uring_setup)
                     .exercising(abi::Sysno::io_uring_enter)
                     .exercising(abi::Sysno::io_uring_register)

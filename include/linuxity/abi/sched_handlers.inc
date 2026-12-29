@@ -92,6 +92,25 @@
             return std::nullopt;
         }
     }
+
+    // kcmp(pid1, pid2, KCMP_SYSVSEM): do they share a SEM_UNDO list? Where
+    // semaphores are linuxity's own so are those, one a process; two that
+    // have none are as good as the same to the kernel. (the pids are the
+    // host's by now, as above)
+    [[nodiscard]] Outcome do_kcmp(const Regs& r) {
+        constexpr std::uint64_t kSysvsem = 6;
+        if constexpr (requires { mem_.guest_pid_of_host(0); })
+            if (static_cast<std::uint32_t>(r.arg[2]) == kSysvsem && !host_has_sysv()) {
+                std::array<const void*, 2> list{};
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const auto g = mem_.guest_pid_of_host(static_cast<::pid_t>(r.arg[i]));
+                    if (g <= 0) return eno(Errno::esrch);
+                    list[i] = k_.procs().ipc().undo_of(k_.procs().find(g) ? g : k_.procs().thread_group_of(g));
+                }
+                return val(list[0] == list[1] ? 0 : std::less<>{}(list[0], list[1]) ? 1 : 2);
+            }
+        return fwd();
+    }
 #endif
 
     [[nodiscard]] Outcome do_sched_set([[maybe_unused]] const Regs& r, [[maybe_unused]] Sysno sc) {

@@ -7,6 +7,7 @@
 // is genuinely shared. One registry per IPC namespace.
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -60,6 +61,14 @@ struct ShmSeg {
     std::int32_t cpid{0}, lpid{0};
     std::uint64_t nattch{0};
     bool removed{false};              // IPC_RMID'd: goes when nattch hits 0
+    // Bytes of it that are in memory: the pages its file has been given.
+    [[nodiscard]] std::uint64_t resident() const {
+#if !defined(_WIN32)
+        struct ::stat st{};
+        if (!file.empty() && ::stat(file.c_str(), &st) == 0) return static_cast<std::uint64_t>(st.st_blocks) * 512;
+#endif
+        return 0;
+    }
 };
 
 // One IPC namespace's objects. Ids follow Linux: index + seq * 32768.
@@ -76,12 +85,20 @@ struct IpcSpace {
         else return (void)m, shm_keys;
     }
     std::uint16_t seq{0};
+    // (an index is one object's at a time, whatever its seq: *_STAT names it by that)
     template <class M> [[nodiscard]] std::int32_t new_id(const M& m) {
-        for (std::int32_t idx = 0; idx < 32000; ++idx) {
-            const std::int32_t id = idx + static_cast<std::int32_t>(seq % 64) * 32768;
-            if (!m.count(id)) { ++seq; return id; }
+        constexpr std::int32_t kSeqs = 64, kStep = 32768;
+        auto idx = static_cast<std::int32_t>(m.size());
+        // the one after the last, but where some in between have gone
+        bool taken = false;
+        for (std::int32_t s = 0; s < kSeqs && !taken; ++s) taken = m.contains(idx + s * kStep);
+        if (taken) {
+            std::vector<bool> used(m.size() + 1);
+            for (const auto& [id, _] : m)
+                if (const auto i = static_cast<std::size_t>(id % kStep); i < used.size()) used[i] = true;
+            idx = static_cast<std::int32_t>(std::find(used.begin(), used.end(), false) - used.begin());
         }
-        return -1;
+        return idx < 32000 ? idx + static_cast<std::int32_t>(seq++ % kSeqs) * kStep : -1;
     }
 };
 
@@ -208,6 +225,10 @@ public:
         }
     };
     void note_undo(std::int32_t pid, UndoKey k, int op) { undo_[pid][k] -= op; }
+    [[nodiscard]] const void* undo_of(std::int32_t pid) const {
+        const auto u = undo_.find(pid);
+        return u == undo_.end() ? nullptr : &u->second;
+    }
     void clear_undo(std::uint64_t ns, std::int32_t semid, std::optional<std::size_t> num = {}) {
         for (auto& [_, m] : undo_)
             std::erase_if(m, [&](const auto& e) {
