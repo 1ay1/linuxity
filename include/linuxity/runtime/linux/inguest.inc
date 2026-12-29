@@ -60,7 +60,7 @@ public:
         // dispatcher; when there are many of those, start over)
         if (resumed || fs.links().gone() - ig_links_gone_ > LX_IG_EXC_SLOTS / 8 ||
             sys.sock_placeholders_version() != ig_socks_seen_ || ig_own_.own_stale() ||
-            (fs.layout_version() != ig_layout_seen_ && ig_gather_mounts(fs) != ig_mounts_)) {
+            (fs.layout_version() != ig_layout_seen_ && !ig_mounts_same(fs))) {
             ig_rebuild(k, sys);
             return;
         }
@@ -1433,7 +1433,6 @@ private:
     struct IgMounts {
         std::vector<inguest::Mount> all;
         std::vector<std::string> elsewhere;
-        bool operator==(const IgMounts&) const = default;
     };
     IgMounts ig_mounts_;
     template <class F>
@@ -1450,7 +1449,7 @@ private:
         if (!describable) r.all.clear();
         // (trees only an fd or a current directory knows, which have names no
         // guest gives: left alone, as what is virtual is)
-        else if (fs.has_detached_mounts()) r.all.push_back({std::string{F::detached_dir()}, {}, {}, true, 0});
+        else r.all.push_back({std::string{F::detached_dir()}, {}, {}, true, 0});
         r.elsewhere = fs.mounted_elsewhere();
         return r;
     }
@@ -1468,6 +1467,21 @@ private:
         fs.for_each_use(F::detached_dir(), [&](std::int32_t pid, int) {
             if (const ::pid_t h = host_tid_of(pid); h > 0) ig_set_apart(host_tgid_of(h));
         });
+    }
+
+    // Are the mounts of the first namespace what the table has? What others
+    // show besides is added to it here. (Not from scratch: with the 70,000
+    // records of a Flatpak that took 50 ms, for each of the hundred mounts an
+    // app's sandbox is made of. One that is gone is left to the dispatcher
+    // still.)
+    template <class F>
+    [[nodiscard]] bool ig_mounts_same(F& fs) {
+        IgMounts now = ig_gather_mounts(fs);
+        if (now.all != ig_mounts_.all) return false;
+        for (const auto& b : now.elsewhere)
+            if (!std::binary_search(ig_mounts_.elsewhere.begin(), ig_mounts_.elsewhere.end(), b)) ig_own_.add_mounted(b);
+        ig_mounts_.elsewhere = std::move(now.elsewhere);
+        return true;
     }
 
     // Everything from scratch: mounts, exceptions, dirs.
