@@ -903,9 +903,7 @@ public:
                     ::ptrace(PTRACE_GETSIGINFO, w, 0, &si) == 0 &&
                     (si.si_code == TRAP_BRKPT || si.si_code == TRAP_TRACE ||
                      si.si_code == TRAP_HWBKPT || si.si_code == SI_KERNEL ||
-                     // or somebody sent it: raise(SIGTRAP) was swallowed
-                     si.si_code == SI_TKILL || si.si_code == SI_QUEUE ||
-                     (si.si_code == SI_USER && si.si_pid != 0 && si.si_pid != w));
+                     was_sent(si));   // raise(SIGTRAP) was swallowed
                 if (!real_trap) {
                     if (tasks_.try_emplace(w).second) ++live_;
                     settle_clone_tids(w);
@@ -5057,7 +5055,7 @@ private:
                     tgid_cache_[child] = child;
                     proc_events_.push_back({ProcEvent::spawn, gpid_of(child),
                                             gppid, {}, {}});
-                    ig_inherit(host_tgid_of(w), child, clone_shared_vm(w, event));
+                    ig_inherit(host_tgid_of(w), child, clone_shared_vm(w, event), pending_clone_ns_.count(w) != 0);
                 } else if (np) {
                     note_thread(w, child);
                 }
@@ -5100,13 +5098,16 @@ private:
             // mid-redirect, which reorders the handler's own syscalls ahead of
             // the result we're about to read. So HOLD the signal: resume with
             // 0 and re-inject it once the syscall has exited (via pending_sig).
-            // SIGTRAP (a trap, not a real signal) is swallowed as before.
+            // SIGTRAP (a trap, not a real signal) is swallowed, unless
+            // somebody sent it.
             int sig = WSTOPSIG(st);
+            siginfo_t trap{};
+            const bool sent = sig == SIGTRAP && (st >> 16) == 0 && ::ptrace(PTRACE_GETSIGINFO, w, 0, &trap) == 0 && was_sent(trap);
             if ((sig == SIGSEGV || sig == SIGBUS) && ig_fixup_fault(w)) {
                 if (!run_alone(w)) return false;
                 continue;
             }
-            if (sig != SIGTRAP && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig) &&
+            if ((sig != SIGTRAP || sent) && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig) &&
                 !(sig == SIGSYS && (cancelled_by_us(w) || step_refusal_seen(w)))) {
                 rewrite_siginfo_pid(w);
                 trace_fault(w, sig);
@@ -5114,6 +5115,12 @@ private:
             }
             if (!run_alone(w)) return false;
         }
+    }
+
+    // Did a process send this signal, the one it is for included? (The stops
+    // that are only the tracer's to see come from nobody: SI_USER, pid 0.)
+    [[nodiscard]] static bool was_sent(const siginfo_t& si) {
+        return si.si_code == SI_TKILL || si.si_code == SI_QUEUE || (si.si_code == SI_USER && si.si_pid != 0);
     }
 
     // A signal's siginfo carries si_pid: WHO sent it. The kernel fills that

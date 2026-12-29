@@ -97,6 +97,7 @@ struct Mount {
     std::string prefix, base, upper;
     bool is_virtual{false};
     std::uint32_t id{0};
+    bool operator==(const Mount&) const = default;
 };
 
 class Table {

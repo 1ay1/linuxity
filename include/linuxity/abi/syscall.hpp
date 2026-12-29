@@ -4633,7 +4633,7 @@ private:
     ExecMemo exec_memo_;
     [[nodiscard]] ExecMemo* exec_memo() {
         auto& fs = k_.files();
-        if (fs.any_chroot() || fs.has_private_mounts()) return nullptr;
+        if (!fs.root().empty() || fs.current_mnt_ns() != 0) return nullptr;
         const std::array<std::uint64_t, 3> now{fs.dirs_version(), fs.layout_version(), fs.links().version()};
         if (exec_memo_.stamp != now || exec_memo_.cls.size() > 2048) {
             exec_memo_.cls.clear();
@@ -7157,6 +7157,10 @@ private:
         // knows (an alias, a file with aliases, or a directory holding
         // either) must keep the table in step. Do it here, synchronously, so
         // the table is only updated if the host rename really happened.
+        // One that moves or replaces what a mount of the guest's shows is done
+        // here too: a mount is of the file, whatever becomes of its name.
+        if (move_meta && (k_.files().shown_by_mount(ps.host_path) || k_.files().shown_by_mount(pd.host_path)))
+            return rename_mounted(r, src, dst, ps.host_path, pd.host_path, rename_flags_arg);
         if (move_meta && !k_.files().links().empty() &&
             (k_.files().links().touches(ps.host_path) ||
              k_.files().links().touches(pd.host_path))) {
@@ -7357,6 +7361,29 @@ private:
     // alias-resolved). Replacing a name that the table knows has to keep its
     // inode's other names alive, exactly as the kernel keeps an inode alive
     // while any link to it remains.
+    [[nodiscard]] Outcome rename_mounted(const Regs& r, const std::string& src, const std::string& dst,
+                                         const std::string& from, const std::string& to, int flags_arg) {
+        auto& fs = k_.files();
+        const std::uint64_t flags = flags_arg >= 0 ? r.arg[static_cast<std::size_t>(flags_arg)] : 0;
+        struct ::stat a{}, b{};
+        if (::lstat(from.c_str(), &a) != 0) return eno(static_cast<Errno>(errno));
+        // (two names of one file: nothing happens)
+        if (flags == 0 && ::lstat(to.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return val(0);
+        // a file of the image that is mounted is replaced as a copy of it is
+        if (flags == 0 && fs.lower_kind(dst) == 1 && ::lstat(to.c_str(), &b) != 0)
+            (void)fs.classify(dst, /*for_write=*/true, /*follow=*/false, kernel::FileNamespace::WriteIntent::copy_leaf);
+        const auto kept = flags == 0 && !fs.links().touches(to) ? fs.lift_mounted(to) : std::nullopt;
+        Outcome o = rename_with_links(r, from, to, flags_arg);
+        const auto* const v = o.get_if<Virtualize>();
+        if (!v || v->ret < 0) {
+            if (kept) fs.put_back(*kept);
+            return o;
+        }
+        if (kept) fs.shown_from(*kept);
+        fs.host_moved(from, to, (flags & 2u /*RENAME_EXCHANGE*/) != 0);
+        note_moved(src, dst);
+        return o;
+    }
     [[nodiscard]] Outcome rename_with_links(const Regs& r, const std::string& from,
                                             const std::string& to,
                                             int flags_arg) {

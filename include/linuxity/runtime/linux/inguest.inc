@@ -21,7 +21,10 @@ public:
                                  static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tcgets2)),
                                  static_cast<std::uint32_t>(abi::wire::bits(abi::wire::Ioctl::tiocgwinsz)));
         auto& fs = k.files();
-        fs.set_on_clean_dir([this](std::string_view d, bool in_upper) { if (ig_live_) ig_own_.add_dir(d, in_upper); });
+        // (a name of another mount namespace's may be another directory here)
+        fs.set_on_clean_dir([this, &fs](std::string_view d, bool in_upper) {
+            if (ig_live_ && fs.current_mnt_ns() == 0) ig_own_.add_dir(d, in_upper);
+        });
         fs.set_on_fd_change([this](std::int32_t pid, int fd, bool held) { ig_fd_held(pid, fd, held); });
         fs.set_whiteout_log(&ig_wo_log_);
         fs.meta().set_change_log(&ig_meta_log_);
@@ -52,12 +55,15 @@ public:
         if (off) { ig_meta_log_.clear(); ig_wo_log_.clear(); return; }
         // (nothing was kept up while it was off: a file removed under a
         // fanotify watch was there again once the watch was gone)
-        if (resumed || fs.layout_version() != ig_layout_seen_ ||
-            fs.links().version() != ig_links_seen_ ||
-            sys.sock_placeholders_version() != ig_socks_seen_ || ig_own_.own_stale()) {
+        if (resumed || fs.links().version() != ig_links_seen_ ||
+            sys.sock_placeholders_version() != ig_socks_seen_ || ig_own_.own_stale() ||
+            (fs.layout_version() != ig_layout_seen_ && ig_gather_mounts(fs) != ig_mounts_)) {
             ig_rebuild(k, sys);
             return;
         }
+        ig_layout_seen_ = fs.layout_version();
+        if (ig_meta_log_.empty() && ig_wo_log_.empty() && fs.dirs_version() == ig_dirs_seen_) return;
+        const auto here = ig_as_everyone(fs);
         for (const auto& p : ig_meta_log_) ig_note_record(fs, p);
         for (const auto& p : ig_wo_log_) {
             if (fs.is_whiteout(p)) ig_own_.add_whiteout(p);
@@ -141,6 +147,7 @@ public:
     template <class K>
     void ig_before_dispatch(K& k) {
         if (!ig_table_) return;
+        const auto here = ig_as_everyone(k.files());
         ig_take_names(k);
         if (ig_mailed_n_) ig_mail_read(host_tgid_of(cur_));
         const std::uint32_t sum = ig_own_.evsum();
@@ -176,6 +183,7 @@ public:
     template <class K, class S>
     [[nodiscard]] bool ig_maybe_patch(const abi::Regs& ar, std::uint64_t pc, K& k, S& sys) {
         if (!ig_table_) return false;
+        const auto here = ig_as_everyone(k.files());   // (who gets a region is one of them)
         ig_sync(k, sys);
         const abi::Sysno sc = abi::decode(kTraceeArch, ar.nr);
         tasks_[cur_].loader_open = false;
@@ -225,7 +233,15 @@ public:
         // makes, the blob's included (see ig_barred).
         if ((sc == S2::seccomp && ar.arg[0] <= 1) || (sc == S2::prctl && ar.arg[0] == 22 /*PR_SET_SECCOMP*/))
             if (ig_filtered_.insert(tg).second) ig_bar_changed(tg);
-        if (sc == S2::unshare || sc == S2::setns) ig_note_ns();
+        if (sc == S2::setns || (sc == S2::unshare && (ar.arg[0] & 0x7e020080 /*any CLONE_NEW...*/))) {
+            ig_ns_used_ = true;
+            ig_set_apart(tg);
+        }
+        // (and whoever has its root and cwd in common with the caller)
+        if (sc == S2::chroot)
+            k.files().for_each_chrooted([&](std::int32_t pid) {
+                if (const ::pid_t h = host_tid_of(pid); h > 0) ig_set_apart(host_tgid_of(h));
+            });
         if (ig_regions_.empty()) return;
         if (sc == S2::prlimit64 && ar.arg[2] != 0) {   // (its pid is the host's by now)
             const auto who = static_cast<::pid_t>(static_cast<std::int32_t>(ar.arg[0]));
@@ -359,6 +375,7 @@ public:
     void ig_reaped(::pid_t tg) {
         ig_execed(tg);
         ig_filtered_.erase(tg);
+        ig_apart_.erase(tg);
         if (ig_table_) ig_table_->drop_cwd(tg);
     }
 
@@ -502,9 +519,10 @@ public:
     // parent's and neither may change fds in the guest until the child
     // execs or exits.
     void ig_inherit(::pid_t parent_tg, ::pid_t child_tg, bool shared, bool new_ns = false) {
-        if (new_ns) ig_note_ns();
+        if (new_ns) ig_ns_used_ = true;
         // a seccomp filter is the child's too (and stays through exec)
         if (child_tg != parent_tg && ig_filtered_.count(parent_tg)) ig_filtered_.insert(child_tg);
+        if (child_tg != parent_tg && (new_ns || ig_apart_.count(parent_tg))) ig_apart_.insert(child_tg);
         if (shared && child_tg != parent_tg) ig_vm_lent(parent_tg, child_tg);
         auto it = ig_regions_.find(parent_tg);
         if (it == ig_regions_.end() || child_tg == parent_tg) return;
@@ -526,6 +544,7 @@ public:
             if (shared) {
                 // no one changes fds in the guest now; the parent's map stays
                 ig_set_owner(child_tg, it->second.base, 0);
+                if (ig_apart_.count(child_tg)) ig_bar_changed(child_tg);
             } else {
                 // The child's own copy of the process page is about the child,
                 // all of it told in one go. (Barred: a tracer of the parent's
@@ -534,10 +553,10 @@ public:
                 const struct { std::uint32_t disabled, pad; std::int32_t owner; } top{ig_barred(child_tg) ? 1u : 0u, 0, child_tg};
                 const std::array<lx_ig_crit, LX_IG_STACKS> stacks{};
                 static_assert(offsetof(lx_ig_proc, owner) == offsetof(lx_ig_proc, disabled) + 8);
-                // It is who its parent was, by a pid of its own. With pid
-                // namespaces about, its first trapped call says instead.
+                // It is who its parent was, by a pid of its own. In a pid
+                // namespace, its first trapped call says instead.
                 auto who = it->second.ident;
-                if (who[0] && !ig_ns_used_ && static_cast<std::int32_t>(who[1]) == gpid_of(parent_tg))
+                if (who[0] && !ig_apart_.count(child_tg) && static_cast<std::int32_t>(who[1]) == gpid_of(parent_tg))
                     who[1] = static_cast<std::uint32_t>(gpid_of(child_tg));
                 else
                     who = {};
@@ -766,6 +785,7 @@ public:
         struct { std::uint32_t state, pad; std::uint64_t magic; } there{};
         if (!ig_get(w, at, there) || there.state != 0 || there.magic != LX_IG_MAIL_MAGIC) return;
         const ::pid_t keep = std::exchange(cur_, w);
+        const auto here = ig_as_everyone(k.files());   // (w is one of them: not barred)
         ig_sync(k, sys);
         const std::uint64_t base = dso::fixed_base();
         std::memset(&ig_mail_, 0, sizeof ig_mail_);
@@ -817,10 +837,16 @@ public:
     //     a browser's): the filter judges the blob's calls too, and kills
     //     for a stat the program never asked for. Kept through fork and
     //     exec, as the kernel keeps the filter.
+    //   * one in a namespace or a chroot of its own: the blob knows one tree
+    //     and one set of pids, everybody else's. Barred for good, as are its
+    //     children, though it may have come back. (Only that process: while
+    //     any Flatpak app or browser was open, whose sandboxes are made of
+    //     these, the blob used to be off for all, and a stat anywhere took
+    //     8 us, not 0.5.)
     // Such a process is not given rewritten libraries at exec either, so
     // it runs the very code it would anywhere.
     [[nodiscard]] bool ig_barred(::pid_t tg) {
-        if (ig_filtered_.count(tg)) return true;
+        if (ig_filtered_.count(tg) || ig_apart_.count(tg)) return true;
         for (const auto& [tid, tr] : gtr_) {
             (void)tr;
             if (host_tgid_of(tid) == tg) return true;
@@ -830,8 +856,20 @@ public:
     void ig_bar_changed(::pid_t tg) {
         const auto it = ig_regions_.find(tg);
         if (it == ig_regions_.end() || !it->second.base) return;
-        (void)ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, disabled)),
-                     std::uint32_t{ig_barred(tg) ? 1u : 0u});
+        // (one page for all in one memory: off until the last is out of it)
+        const bool lent = ig_vm_shared(tg), off = ig_barred(tg) || (lent && ig_lent_off_);
+        if (off && lent) ig_lent_off_ = true;
+        (void)ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, disabled)), std::uint32_t{off ? 1u : 0u});
+    }
+    void ig_set_apart(::pid_t tg) {
+        if (ig_apart_.insert(tg).second) ig_bar_changed(tg);
+    }
+    // The files as a process that isn't apart sees them, for as long as what
+    // this returns lives: whoever made the last call may be.
+    template <class F>
+    [[nodiscard]] static std::optional<typename F::AsInit> ig_as_everyone(F& fs) {
+        if (fs.current_mnt_ns() == 0 && fs.root().empty()) return std::nullopt;
+        return std::optional<typename F::AsInit>{std::in_place, fs, 0};
     }
     void ig_tracing_changed(::pid_t tg) {
         ig_bar_changed(tg);
@@ -867,13 +905,10 @@ public:
         return false;
     }
     std::unordered_set<::pid_t> ig_no_wait_;
-    void ig_note_ns() {
-        if (ig_ns_used_) return;
-        ig_ns_used_ = true;
-        if (ig_table_) ig_table_->set_pid_ns();
-    }
     std::unordered_set<::pid_t> ig_filtered_;
+    std::unordered_set<::pid_t> ig_apart_;
     bool ig_ns_used_{false};   // some process made or joined a namespace
+    bool ig_lent_off_{false};  // some process was barred in memory it shared
 private:
     static constexpr std::uint32_t kIgMapAfter = 24;
     static constexpr std::size_t kIgMaxSites = 512;
@@ -915,8 +950,7 @@ private:
     [[nodiscard]] const char* ig_off_why(F& fs, S& sys, bool no_mounts) const {
         if (sys.landlock_active()) return "a landlock domain";
         if (sys.fanotify_active()) return "a fanotify watch";
-        if (fs.has_private_mounts()) return "a mount the guest made";
-        if (fs.any_chroot()) return "a chroot";
+        if (fs.has_detached_mounts()) return "a mount only an fd knows";
         if (no_mounts) return "a moved mount";
         if (ig_own_.exc_crowded()) return "too many records";
         return nullptr;
@@ -981,6 +1015,7 @@ private:
         if (it == ig_regions_.end() || !it->second.base) return;
         it->second.owner = true;
         ig_set_owner(tg, it->second.base, tg);
+        if (ig_lent_off_) ig_bar_changed(tg);
         // (see ig_note_privileged)
         if (int& priv = it->second.privileged; ig_lowered_ && priv == 1 &&
             !ig_put(tg, ig_proc_field(it->second.base, offsetof(lx_ig_proc, privileged)), std::uint32_t{1}))
@@ -1384,20 +1419,37 @@ private:
         return bits;
     }
 
-    // Everything from scratch: mounts, exceptions, dirs.
-    template <class K, class S>
-    void ig_rebuild(K& k, S& sys) {
-        auto& fs = k.files();
-        std::vector<inguest::Mount> ms;
+    // The mounts as the table has them, and what of the upper layers is
+    // mounted in another namespace.
+    struct IgMounts {
+        std::vector<inguest::Mount> all;
+        std::vector<std::string> elsewhere;
+        bool operator==(const IgMounts&) const = default;
+    };
+    IgMounts ig_mounts_;
+    template <class F>
+    [[nodiscard]] static IgMounts ig_gather_mounts(F& fs) {
+        IgMounts r;
         bool describable = true;
         fs.for_each_shared_mount([&](const std::string& prefix, const std::string& base,
                                      const std::string& upper, bool is_virtual, bool ro,
                                      bool moved, std::uint64_t id) {
             if (moved && !is_virtual) describable = false;
             // the handler knows nothing of read-only: it leaves such a mount alone
-            ms.push_back({prefix, base, upper, is_virtual || ro, static_cast<std::uint32_t>(id)});
+            r.all.push_back({prefix, base, upper, is_virtual || ro, static_cast<std::uint32_t>(id)});
         });
-        if (!describable) ms.clear();
+        if (!describable) r.all.clear();
+        r.elsewhere = fs.mounted_elsewhere();
+        return r;
+    }
+
+    // Everything from scratch: mounts, exceptions, dirs.
+    template <class K, class S>
+    void ig_rebuild(K& k, S& sys) {
+        auto& fs = k.files();
+        const auto here = ig_as_everyone(fs);
+        ig_mounts_ = ig_gather_mounts(fs);
+        const std::vector<inguest::Mount>& ms = ig_mounts_.all;
         ig_own_.set_mounts(ms);
         ig_own_.set_host_owners(fs.host_owners());
         ig_own_.set_host_nodes(ig_host_nodes(fs));
@@ -1407,7 +1459,11 @@ private:
         fs.for_each_whiteout([&](const std::string& p) { ig_own_.add_whiteout(p); });
         fs.links().for_each_path([&](const std::string& p) { ig_own_.add_leaf(p); });
         // (a file that is mounted somewhere is not the blob's to remove: keep_mounted)
-        for (const auto& m : ms) if (!m.base.empty()) ig_own_.add_mounted(m.base);
+        for (const auto& m : ms) {
+            if (!m.base.empty()) ig_own_.add_mounted(m.base);
+            if (!m.upper.empty()) ig_own_.add_mounted(m.upper);
+        }
+        for (const auto& b : ig_mounts_.elsewhere) ig_own_.add_mounted(b);
         sys.for_each_sock_placeholder([&](const std::string& p) { ig_own_.add_leaf(p); });
         ig_own_.clear_exc_end();
         ig_meta_log_.clear();

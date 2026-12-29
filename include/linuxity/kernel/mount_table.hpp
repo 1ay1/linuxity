@@ -121,23 +121,48 @@ public:
     }
     [[nodiscard]] bool only_initial() const noexcept { return ns_.size() == 1; }
     // Does a mount of the guest's, in any namespace, show just this host file?
+    // (One in a layer written to is known by its place there.)
     [[nodiscard]] bool shows(std::string_view host) const {
-        const auto in = [&](const List& l) {
-            return std::any_of(l.begin(), l.end(), [&](const Mount& m) { return m.guest && !m.producer && m.host_base == host; });
-        };
-        return in(detached_) || std::any_of(ns_.begin(), ns_.end(), [&](const auto& n) { return in(n.second); });
+        return any_bind([&](const Mount& m) { return m.host_base == host || m.upper == host; });
+    }
+    // ...this, or something in it?
+    [[nodiscard]] bool shows_under(std::string_view host) const {
+        return any_bind([&](const Mount& m) { return under(m.host_base, host) || under(m.upper, host); });
+    }
+    // The host files and directories, as written to, that the guest's mounts
+    // in every namespace but the first show: sorted, each once.
+    [[nodiscard]] std::vector<std::string> shown_elsewhere() const {
+        std::vector<std::string> r;
+        for (const auto& [id, l] : ns_)
+            for (const Mount& m : l)
+                if (id != 0 && is_bind(m)) r.push_back(m.upper.empty() ? m.host_base : m.upper);
+        std::sort(r.begin(), r.end());
+        r.erase(std::unique(r.begin(), r.end()), r.end());
+        return r;
     }
     // That file is `to` now, which `keep` holds on to for as long as they do.
     void show_instead(std::string_view host, const std::string& to, const std::shared_ptr<void>& keep) {
-        const auto in = [&](List& l) {
-            for (Mount& m : l)
-                if (m.guest && !m.producer && m.host_base == host) {
-                    m.host_base = to;
-                    m.scratch = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(m.scratch, keep);
-                }
+        each_bind([&](Mount& m) {
+            if (m.host_base != host && m.upper != host) return;
+            m.host_base = to;
+            m.upper.clear();
+            m.scratch = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(m.scratch, keep);
+        });
+    }
+    // Host path `from` is `to` now (and `to` is `from`, with `swap`), and in
+    // the image, if a layer over it was meant, `low_from` would be `low_to`.
+    void host_moved(const std::string& from, const std::string& to, bool swap,
+                    const std::string& low_from, const std::string& low_to) {
+        const auto one = [](Mount& m, const std::string& a, const std::string& b, const std::string& la, const std::string& lb) {
+            std::string& p = m.upper.empty() ? m.host_base : m.upper;
+            if (!under(p, a)) return false;
+            p = b + p.substr(a.size());
+            if (!m.upper.empty() && !la.empty() && under(m.host_base, la)) m.host_base = lb + m.host_base.substr(la.size());
+            return true;
         };
-        for (auto& [id, l] : ns_) in(l);
-        in(detached_);
+        each_bind([&](Mount& m) {
+            if (!one(m, from, to, low_from, low_to) && swap) (void)one(m, to, from, low_to, low_from);
+        });
     }
     [[nodiscard]] bool any_detached() const noexcept { return !detached_.empty(); }
 
@@ -171,6 +196,17 @@ public:
             l[i].parent = p ? p->id : 0;
         }
         settle(l);
+    }
+
+    // The guest's mounts of what is on the host, wherever they are.
+    [[nodiscard]] static bool is_bind(const Mount& m) { return m.guest && !m.producer && !m.host_base.empty(); }
+    template <class F> [[nodiscard]] bool any_bind(F&& f) const {
+        const auto in = [&](const List& l) { return std::any_of(l.begin(), l.end(), [&](const Mount& m) { return is_bind(m) && f(m); }); };
+        return in(detached_) || std::any_of(ns_.begin(), ns_.end(), [&](const auto& n) { return in(n.second); });
+    }
+    template <class F> void each_bind(F&& f) {
+        for (auto& [id, l] : ns_) for (Mount& m : l) if (is_bind(m)) f(m);
+        for (Mount& m : detached_) if (is_bind(m)) f(m);
     }
 
     // `m` seen from `src` (at or under its prefix), placed at `at`.

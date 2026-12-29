@@ -301,6 +301,14 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME mount_names
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /bin/sh /mnt/mount_names_guest.sh")
     set_tests_properties(mount_names PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # A SIGTRAP somebody sent is a signal like any other, not one of ptrace's stops.
+    add_test(NAME sigtrap_sent COMMAND sh -c
+        "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /bin/sh /mnt/sigtrap_guest.sh")
+    set_tests_properties(sigtrap_sent PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    # Sandboxes beside ordinary programs, and what becomes of a mounted file.
+    add_test(NAME apart COMMAND sh -c
+        "[ -x \"$LINUXITY_TEST_ROOT/usr/bin/python3\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /usr/bin/python3 /mnt/apart_guest.py")
+    set_tests_properties(apart PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
 # The macOS hypervisor backend. Needs the Hypervisor framework and -- because

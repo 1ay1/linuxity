@@ -209,6 +209,7 @@ public:
             const std::size_t wl = load_whiteouts();
             if (is_root_ && wl > 1024 && wl > whiteouts_.size() * 4) rewrite_whiteouts();
             if (is_root_) repair_pacman_db(upper);
+            if (is_root_) drop_kept(upper);
         }
         Mount m;
         m.prefix = std::move(prefix);
@@ -217,6 +218,23 @@ public:
         if (m.prefix == "/tmp" || m.prefix == "/dev/shm") m.fstype = m.source = "tmpfs";
         mt_.add_boot(std::move(m));
         ++layout_version_;
+    }
+    // What the mounts of a run that was killed kept (lift_mounted).
+    static void drop_kept(const std::string& upper) {
+#if defined(__linux__)
+        const std::size_t cut = upper.rfind('/');
+        if (cut == std::string::npos) return;
+        const std::string leaf = upper.substr(cut + 1) + kKept;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator{upper.substr(0, cut + 1), ec}) {
+            const std::string n = e.path().filename().string();
+            if (!n.starts_with(leaf)) continue;
+            const int pid = std::atoi(n.c_str() + leaf.size());
+            if (pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH) std::filesystem::remove_all(e.path(), ec);
+        }
+#else
+        (void)upper;
+#endif
     }
     // A fork child (a guest process started by another guest process) must
     // not do root-only hygiene. Set before the first mount_host.
@@ -480,7 +498,7 @@ public:
         cur_root_ = std::move(r);
         ++layout_version_;
     }
-    [[nodiscard]] bool any_chroot() const noexcept { return !roots_.empty(); }
+    template <class F> void for_each_chrooted(F&& f) const { for (const auto& [pid, r] : roots_) f(pid); }
     // An absolute path as the current process means it, from the tree's root.
     [[nodiscard]] std::string rooted(std::string_view p) const {
         if (cur_root_.empty()) return normalize(p);
@@ -719,7 +737,7 @@ public:
         // An answer is one mount namespace's. (With any but the first none was
         // kept: a Flatpak app, with 115 mounts of its own, paid 0.1 ms and more
         // for every name it asked about, and GIMP took half a minute to open.)
-        const bool keep = cur_root_.empty() && roots_.empty();
+        const bool keep = cur_root_.empty();
         const std::uint64_t ns = mt_.selected();
         if (keep) {
             if (physlink_layout_ != layout_version_) {
@@ -1689,25 +1707,60 @@ public:
     // loader's cache and /etc/passwd among it, was not there.) False: it is
     // no such file, or could not be moved.
     [[nodiscard]] bool keep_mounted(const std::string& host) {
+        const auto a = lift_mounted(host);
+        if (a) shown_from(*a);
+        return a.has_value();
+    }
+    // The same in two steps, for a name another file is to take: the file is
+    // out of the way, and then either the mounts show it there or it is back.
+    struct Lifted { std::string host, to, dir; };
+    [[nodiscard]] std::optional<Lifted> lift_mounted(const std::string& host) const {
 #if defined(__linux__)
         struct ::stat st{};
-        if (!mt_.shows(host) || ::lstat(host.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return false;
-        std::string dir = host::tmp_path("linuxity-tmpfs-" + std::to_string(::getpid()) + "-XXXXXX");
-        if (!::mkdtemp(dir.data())) return false;
-        const std::string to = dir + "/file";
-        if (::rename(host.c_str(), to.c_str()) != 0) { (void)::rmdir(dir.c_str()); return false; }
+        if (!mt_.shows(host) || ::lstat(host.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return std::nullopt;
+        // on its own filesystem: beside the layer it is in, or where linuxity's
+        // tmpfs are
+        std::string dir;
+        for (const Mount& b : mt_.initial())
+            if (!b.upper.empty() && under(host, b.upper)) dir = b.upper + kKept + std::to_string(::getpid()) + "-XXXXXX";
+        if (dir.empty()) dir = host::tmp_path("linuxity-tmpfs-" + std::to_string(::getpid()) + "-XXXXXX");
+        if (!::mkdtemp(dir.data())) return std::nullopt;
+        Lifted a{host, dir + "/file", dir};
+        if (::rename(host.c_str(), a.to.c_str()) == 0) return a;
+        (void)::rmdir(dir.c_str());
+#else
+        (void)host;
+#endif
+        return std::nullopt;
+    }
+    void put_back(const Lifted& a) const {
+        if (host::rename(a.to.c_str(), a.host.c_str()) == 0) (void)std::filesystem::remove(a.dir);
+    }
+    void shown_from(const Lifted& a) {
         const std::string scratch{MetaStore::kScratch};
-        meta_.rename_key(scratch + host, scratch + to);
-        mt_.show_instead(host, to, std::shared_ptr<void>(nullptr, [dir, owner = ::getpid()](void*) {
+        std::string was = scratch + a.host;
+        for (const Mount& b : mt_.initial())
+            if (!b.guest && !b.upper.empty() && under(a.host, b.upper)) was = Table::join(b.prefix, Table::below(a.host, b.upper));
+        meta_.rename_key(was, scratch + a.to);
+        mt_.show_instead(a.host, a.to, std::shared_ptr<void>(nullptr, [dir = a.dir, owner = ::getpid()](void*) {
             std::error_code ec;
             if (::getpid() == owner) std::filesystem::remove_all(dir, ec);
         }));
         ++layout_version_;
-        return true;
-#else
-        (void)host;
-        return false;
-#endif
+    }
+    // Does a mount of the guest's show this host path, or something in it?
+    [[nodiscard]] bool shown_by_mount(const std::string& host) const { return mt_.shows_under(host); }
+    // Host path `from` was renamed `to` (or the two changed places): the
+    // mounts go with what they show.
+    void host_moved(const std::string& from, const std::string& to, bool swap) {
+        std::string lf, lt;
+        for (const Mount& b : mt_.initial())
+            if (!b.upper.empty() && under(from, b.upper) && under(to, b.upper)) {
+                lf = Table::join(b.host_base, Table::below(from, b.upper));
+                lt = Table::join(b.host_base, Table::below(to, b.upper));
+            }
+        mt_.host_moved(from, to, swap, lf, lt);
+        ++layout_version_;
     }
     // A filesystem of its own: a scratch dir (tmpfs), which goes with the last
     // mount of it, or a copy of the one linuxity serves at `origin` (proc).
@@ -1959,7 +2012,7 @@ private:
         if (cut == 0 || cut == std::string::npos) return abs;
         const std::string dir = abs.substr(0, cut);
         // as physlink_cache_, whose answers this is made of
-        if (!cur_root_.empty() || !roots_.empty()) return joined(canonical(dir), abs, cut);
+        if (!cur_root_.empty()) return joined(canonical(dir), abs, cut);
         if (realdir_ver_ != tree_version_ || realdir_layout_ != layout_version_) {
             realdir_cache_.clear();
             realdir_ver_ = tree_version_;
@@ -2006,6 +2059,9 @@ private:
             if (!b.guest && !b.producer && under(host, b.host_base) &&
                 (!own || b.host_base.size() > own->host_base.size()))
                 own = &b;
+#if defined(__linux__)
+        if (own && private_tmp(own->host_base)) own = nullptr;   // (as above)
+#endif
         return own ? Table::join(own->prefix, Table::below(host, own->host_base))
                    : std::string{MetaStore::kScratch} + host;
     }
@@ -2710,10 +2766,13 @@ public:
             if (m.reach)
                 f(m.prefix, m.host_base, m.upper, static_cast<bool>(m.producer), m.ro() || m.guest, !m.origin.empty(), m.id);
     }
-    // Are there mounts the in-guest handler can't describe: another
-    // namespace's, or a tree only an fd knows?
-    [[nodiscard]] bool has_private_mounts() const { return !mt_.only_initial() || mt_.any_detached(); }
+    // The files and directories of the upper layers that a mount in a
+    // namespace other than the first shows, each once.
+    [[nodiscard]] std::vector<std::string> mounted_elsewhere() const { return mt_.shown_elsewhere(); }
+    // Is there a tree of mounts only an fd knows?
+    [[nodiscard]] bool has_detached_mounts() const { return mt_.any_detached(); }
 private:
+    static constexpr const char* kKept = ".kept-";   // UPPER.kept-PID-XXXXXX: files only mounts show
     std::function<void(std::string_view, bool)> on_clean_dir_;
     std::function<void(std::int32_t, int, bool)> on_fd_change_;
     mutable std::uint64_t layout_version_{0};
