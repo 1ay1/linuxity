@@ -95,6 +95,7 @@ mlock = 0 | lock one page
 mlock2 = 1 | mlock2 with a flag there isn't fails
 mlockall = 1 | mlockall of nothing fails
 munlockall = 0 | unlock it all
+remap_file_pages = -EINVAL | remap_file_pages of memory that isn't shared
 futex = 1 | a PI futex is ours, can't be taken twice, and is free after
 timer_create = 1 | a timer that signals this thread
 timerfd_create = 1 | a timerfd on a clock there is, none on one there isn't

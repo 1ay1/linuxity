@@ -148,6 +148,9 @@ public:
         // the registers as the GUEST issued the call, before the entry
         // translation rewrote its pids; a retried call starts from these
         Regs guest_regs{};
+        // where a wait made of short ones goes on from, between two of them
+        // (wait_then_retry); 0: in no such wait
+        std::uint64_t again_pc{0};
         // run at the exit stop of a redirect that didn't wait for it
         std::function<void(std::int64_t)> on_exit{};
         // run once the guest's call is over, whichever way it was served,
@@ -476,6 +479,7 @@ public:
                 if (uring_any_) uring_at_entry(w, rr, t);
                 t.regs = rr;
                 t.guest_regs = rr;
+                t.again_pc = 0;
                 t.in_call = true;
                 translate_entry_args(w, rr, t);
                 fill_frame(f, rr);
@@ -812,10 +816,14 @@ public:
                 // shared memory to write to: a lock in it is to be let go of
                 // when its holder dies. The mapping itself is the host's to make.
                 if (boot_sc == abi::Sysno::mmap) {
-                    exit_stop(w, true);
-                    ig_exit_told(w);
-                    resume_run(w, 0);
-                    continue;
+                    if ((rr.arg(3) & 1 /*MAP_SHARED*/) && (rr.arg(2) & 2 /*PROT_WRITE*/)) {
+                        exit_stop(w, true);
+                        ig_exit_told(w);
+                    }
+                    if (!(rr.arg(3) & 0x2000 /*MAP_LOCKED*/)) {
+                        resume_run(w, 0);
+                        continue;
+                    }
                 }
                 if (booting(w) &&
                     (boot_sc == abi::Sysno::execve ||
@@ -837,6 +845,7 @@ public:
                 if (uring_any_) uring_at_entry(w, rr, t);
                 t.regs = rr;
                 t.guest_regs = rr;
+                t.again_pc = 0;
                 t.in_call = true;
                 translate_entry_args(w, rr, t);
                 fill_frame(f, rr);
@@ -1015,6 +1024,7 @@ public:
                     if (uring_any_) uring_at_entry(w, rr, t);
                     t.regs = rr;
                     t.guest_regs = rr;
+                    t.again_pc = 0;
                     t.in_call = true;
                     translate_entry_args(w, rr, t);
                     fill_frame(f, rr);
@@ -1096,6 +1106,7 @@ public:
             // so a SA_SIGINFO handler sees the SENDER's guest pid rather than
             // a host pid that does not exist in its namespace.
             if (gt_on_signal_stop(w, sig)) continue;   // its tracer decides
+            end_wait(w, sig);
             if (sig == SIGCHLD) {
                 if (!ig_no_wait_.empty()) ig_wait_to_trap(w);
                 siginfo_t csi{};
@@ -2470,15 +2481,7 @@ public:
     [[nodiscard]] bool signal_caught(std::int32_t g, std::int32_t signum) const {
         const ::pid_t tid = host_tid_of(g);
         if (tid <= 0 || signum < 1 || signum > 64) return false;
-        char path[40], line[256];
-        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(tid));
-        std::FILE* f = host::fopen_cloexec(path, "r");
-        if (!f) return false;
-        unsigned long long cgt = 0;
-        while (std::fgets(line, sizeof line, f))
-            if (std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
-        std::fclose(f);
-        return (cgt >> (signum - 1)) & 1;
+        return (caught_by(tid) >> (signum - 1)) & 1;
     }
 
     // struct ucred {pid, uid, gid}. A peer in the guest tree is a guest
@@ -2897,15 +2900,41 @@ public:
         // Harmless while guest pids are small and host pids large; inside a
         // pid namespace (claybin, unshare -p) the ranges overlap and guest 4
         // = host 6 became host 8, so wait4 returned another child or ECHILD.
-        t.on_exit = [w = cur_, again = t.guest_regs, ends](std::int64_t ret) {
+        t.on_exit = [this, w = cur_, again = t.guest_regs, ends](std::int64_t ret) {
             Regs back = again;
             // (ERESTARTNOHAND: with no handler to run the kernel makes it again)
             if (ends && (ret == -514 || ret == -EINTR)) back.set_ret(-514);
             else back.rewind_to_syscall();
+            if (ends && ret == 0) tasks_[w].again_pc = back.pc();
             (void)back.store(w);
         };
         ::ptrace(PTRACE_SYSCALL, cur_, 0, 0);
         return ok();
+    }
+    // A signal between two short waits ends the long one as it would have in
+    // one: else its handler ran and the call went on waiting, for ever if it
+    // was the signal it waited for.
+    void end_wait(::pid_t w, int sig) {
+        const auto it = tasks_.find(w);
+        if (it == tasks_.end() || !it->second.again_pc) return;
+        Regs rr{};
+        if (!Regs::fetch(w, rr) || rr.pc() != it->second.again_pc || !(caught_by(w) >> (sig - 1) & 1)) return;
+        it->second.again_pc = 0;
+        Regs back = it->second.guest_regs;
+        back.set_ret(-EINTR);
+        (void)back.store(w);
+    }
+    // The signals w's process has handlers for.
+    [[nodiscard]] static unsigned long long caught_by(::pid_t w) {
+        unsigned long long cgt = 0;
+        char path[40], line[256];
+        std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(w));
+        if (std::FILE* f = host::fopen_cloexec(path, "r")) {
+            while (std::fgets(line, sizeof line, f))
+                if (std::sscanf(line, "SigCgt: %llx", &cgt) == 1) break;
+            std::fclose(f);
+        }
+        return cgt;
     }
 
     // Overwrite the return of the task stopped at its syscall exit. Only

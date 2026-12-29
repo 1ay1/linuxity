@@ -606,6 +606,7 @@ int main(void) {
         lx_emit("mlock2", LX_SYS3(SYS_mlock2, page, 1, 8) < 0, "mlock2 with a flag there isn't fails");
         lx_emit("mlockall", LX_SYS1(SYS_mlockall, 0) < 0, "mlockall of nothing fails");
         lx_emit("munlockall", LX_SYS0(SYS_munlockall), "unlock it all");
+        lx_emit("remap_file_pages", LX_SYS5(SYS_remap_file_pages, page, 4096, 0, 0, 0), "remap_file_pages of memory that isn't shared");
 
         // the kernel writes the owner's tid into a PI futex's word
         static unsigned word;

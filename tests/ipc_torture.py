@@ -147,6 +147,28 @@ def sysv_semaphores_block_and_wake():
 
 
 @check
+def a_signal_ends_a_waiting_semop():
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    r, w = os.pipe()
+    for i in range(200):
+        sem = libc.semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600)
+        op = struct.pack("hhh", 0, -1, 0)
+
+        def waiter():
+            signal.alarm(5)                      # (the signal is lost: killed)
+            os.write(w, b"x")
+            n = libc.semop(sem, op, 1)
+            return 0 if n == -1 and ctypes.get_errno() == errno.EINTR else 1
+        kid = child(waiter)
+        os.read(r, 1)
+        time.sleep(0.01 + i % 40 * 5e-5)         # at every point of a millisecond
+        os.kill(kid, signal.SIGUSR1)
+        eq(status(kid), 0, f"round {i}: EINTR")
+        libc.semctl(sem, 0, IPC_RMID)
+    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
+
+
+@check
 def sysv_message_queues():
     q = libc.msgget(IPC_PRIVATE, IPC_CREAT | 0o600)
     ok(q >= 0, f"msgget: {err()}")

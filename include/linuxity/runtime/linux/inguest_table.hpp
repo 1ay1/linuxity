@@ -31,8 +31,11 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/statfs.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -109,11 +112,13 @@ public:
     Table& operator=(const Table&) = delete;
     ~Table() { close(); }
 
-    // Create the backing file in `dir`. False leaves the in-guest handler off.
-    // `code` (the blob) goes in after the table, for a process that maps its
-    // region itself.
-    bool open(const std::string& dir, const unsigned char* code = nullptr, std::size_t code_len = 0) {
+    // Create the backing file in `base`, or beside it where that is out of
+    // room. False leaves the in-guest handler off. `code` (the blob) goes in
+    // after the table, for a process that maps its region itself.
+    bool open(const std::string& base, const unsigned char* code = nullptr, std::size_t code_len = 0) {
 #if defined(__linux__)
+        const std::string dir = roomy(base);
+        if (dir.empty()) return false;
         path_ = dir + "/linuxity-fp-" + std::to_string(::getpid()) + "-" +
                 std::to_string(key().k[0] & 0xffffffu);
         const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -150,6 +155,35 @@ public:
     }
 
     [[nodiscard]] bool ok() const noexcept { return t_ != nullptr; }
+    // On a tmpfs, take what the file's holes will need (see roomy()) before
+    // somebody else has. That is a millisecond's work, so not at once: 100 ms
+    // in, which most runs never see, and sooner than anybody fills what
+    // roomy() asks for. (By a timer: a thread costs every run a tenth.)
+    void reserve() {
+#if defined(__linux__)
+        static char path[256];
+        if (!t_ || !in_memory_ || path_.size() >= sizeof path) return;
+        std::memcpy(path, path_.c_str(), path_.size() + 1);
+        const int sig = SIGRTMAX - 1;
+        struct ::sigaction sa{};
+        sa.sa_flags = SA_RESTART;
+        sa.sa_handler = +[](int) {
+            const int was = errno;
+            if (const int fd = ::open(path, O_RDWR | O_CLOEXEC); fd >= 0) {
+                (void)::fallocate(fd, 0, 0, static_cast<off_t>(kFileSize));
+                ::close(fd);
+            }
+            errno = was;
+        };
+        if (::sigaction(sig, &sa, nullptr) != 0) return;
+        ::sigevent ev{};
+        ev.sigev_notify = SIGEV_SIGNAL;
+        ev.sigev_signo = sig;
+        ::timer_t timer{};
+        const ::itimerspec at{{0, 0}, {0, 100'000'000}};
+        if (::timer_create(CLOCK_MONOTONIC, &ev, &timer) == 0) (void)::timer_settime(timer, 0, &at, nullptr);
+#endif
+    }
     // Another program starts with this table. Once a few have, its busy parts
     // are made a 2 MB page each, where the file is in memory and the kernel
     // can: that takes about as long as thirty starts gain by it.
@@ -239,6 +273,25 @@ public:
     static constexpr std::size_t kFileSize = LX_IG_TABLE_SIZE + LX_IG_STATS_SIZE;
     static constexpr std::uint32_t kSettleAfter = 32;
 #if defined(__linux__)
+    // The file has holes, and touching one of a tmpfs that is full is SIGBUS,
+    // in the supervisor and in every guest: `dd of=/tmp/x` till ENOSPC, in a
+    // guest whose /tmp is on the same one, ended them all. So a tmpfs has to
+    // have room to begin with (else the user's own, else the disk), and
+    // reserve() takes it.
+    [[nodiscard]] std::string roomy(const std::string& base) {
+        constexpr std::uint64_t kAhead = 512u << 20;
+        const char* const run = std::getenv("XDG_RUNTIME_DIR");
+        for (const std::uint64_t ahead : {kAhead, std::uint64_t{0}})
+            for (const std::string& d : {base, std::string{run ? run : ""}, std::string{"/var/tmp"}}) {
+                struct ::statfs s{};
+                if (d.empty() || ::statfs(d.c_str(), &s) != 0) continue;
+                in_memory_ = s.f_type == 0x01021994 /*TMPFS_MAGIC*/;
+                if (static_cast<std::uint64_t>(s.f_bavail) * static_cast<std::uint64_t>(s.f_bsize) >=
+                        2 * kFileSize + (in_memory_ ? ahead : 0) && ::access(d.c_str(), W_OK | X_OK) == 0)
+                    return d;
+            }
+        return {};
+    }
     // The file, from an address a 2 MB page can start at.
     static void* map_aligned(int fd) {
         void* const room = ::mmap(nullptr, kFileSize + LX_IG_HUGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -644,6 +697,7 @@ private:
     lx_ig_table* t_{nullptr};
     bool dead_{false};
     bool has_code_{false};
+    bool in_memory_{false};   // the file is a tmpfs's
     std::uint32_t subst_evict_{0};
     std::uint32_t starts_{0};
     lx_ig_stats* stats_{nullptr};

@@ -119,11 +119,16 @@
     // SIOCSIFFLAGS
     [[nodiscard]] Outcome do_set_ifflags(const Regs& r) {
         struct ::ifreq want{};
-        if (!creds::capable(me(), 12 /*CAP_NET_ADMIN*/) ||
-            !mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{&want, 1})))
-            return fwd();
+        const bool read = mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{&want, 1})).has_value();
+        if (read && !creds::capable(me(), 12 /*CAP_NET_ADMIN*/)) return fwd();
         const int fd = fetch_guest_fd(static_cast<int>(r.arg[0]));
         if (fd < 0) return fwd();
+        if (!read) {        // which a socket finds before it asks who may (and Android's policy before either)
+            struct ::stat st{};
+            const bool sock = ::fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+            ::close(fd);
+            return sock ? eno(Errno::efault) : fwd();
+        }
         auto have = want;
         const bool got = ::ioctl(fd, SIOCGIFFLAGS, &have) == 0;
         ::close(fd);

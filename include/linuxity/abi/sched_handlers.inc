@@ -244,6 +244,61 @@
 #endif
     }
 
+#if defined(__linux__)
+    // Would `len` more bytes locked be past the limit `max` the host holds
+    // `task` to? And how much that makes.
+    [[nodiscard]] static bool past_memlock(int task, std::uint64_t len, std::uint64_t max, std::uint64_t& total) {
+        std::uint64_t locked = 0;
+        char path[48], line[128];
+        std::snprintf(path, sizeof path, "/proc/%d/status", task);
+        if (std::FILE* f = host::fopen_cloexec(path, "r")) {
+            while (std::fgets(line, sizeof line, f))
+                if (std::strncmp(line, "VmLck:", 6) == 0) locked = std::strtoull(line + 6, nullptr, 10) << 10;
+            std::fclose(f);
+        }
+        total = locked + len;
+        return total > max;
+    }
+    // The parts of [at, at+len) of `task`'s memory that locking makes its own
+    // copies of (private and writable), and those it only reads in.
+    struct Fill { std::uint64_t at, len; bool write; };
+    [[nodiscard]] static std::vector<Fill> fills_of(int task, std::uint64_t at, std::uint64_t len) {
+        std::vector<Fill> out;
+        std::FILE* f = host::fopen_cloexec(("/proc/" + std::to_string(task) + "/maps").c_str(), "r");
+        if (!f) return {{at, len, false}};
+        char line[4352], prot[5];
+        unsigned long lo = 0, hi = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "%lx-%lx %4s", &lo, &hi, prot) != 3 || hi <= at) continue;
+            if (lo >= at + len) break;
+            const std::uint64_t a = std::max<std::uint64_t>(lo, at), b = std::min<std::uint64_t>(hi, at + len);
+            const bool w = prot[1] == 'w' && prot[3] == 'p';
+            if (!out.empty() && out.back().write == w && out.back().at + out.back().len == a) out.back().len += b - a;
+            else if (out.size() == 16) { out = {{at, len, false}}; break; }
+            else out.push_back({a, b - a, w});
+        }
+        std::fclose(f);
+        return out;
+    }
+#endif
+
+    // mmap(MAP_LOCKED), which is all of mmap that comes here: past what the
+    // host lets its user lock, brought in and not locked, as do_mlock has it.
+    [[nodiscard]] Outcome do_mmap_locked([[maybe_unused]] const Regs& r) {
+#if defined(__linux__)
+        if constexpr (requires { mem_.host_tid(); }) {
+            constexpr std::uint64_t kLocked = 0x2000, kPopulate = 0x8000;
+            struct ::rlimit l{};
+            std::uint64_t total = 0;
+            if (!(r.arg[3] & kLocked) || !creds::capable(me(), 14 /*CAP_IPC_LOCK*/) || !host_rlimit(mem_.host_tid(), 8, l) ||
+                l.rlim_cur == RLIM_INFINITY || !past_memlock(mem_.host_tid(), (r.arg[1] + 4095) & ~std::uint64_t{4095}, l.rlim_cur, total))
+                return fwd();
+            return ArgRewrite{3, (r.arg[3] & ~kLocked) | kPopulate};
+        }
+#endif
+        return fwd();
+    }
+
     // mlock/mlock2/mlockall past what the host lets its user lock, by a guest
     // that may: the pages are checked and brought in as the kernel would, but
     // the host can still swap them.
@@ -267,21 +322,15 @@
             const std::uint64_t page = 4096, off = r.arg[0] & (page - 1);
             const std::uint64_t len = (r.arg[1] + off + page - 1) & ~(page - 1);
             if (len < r.arg[1]) return fwd();
-            std::uint64_t locked = 0;
-            char path[48], line[128];
-            std::snprintf(path, sizeof path, "/proc/%d/status", task);
-            if (std::FILE* f = host::fopen_cloexec(path, "r")) {
-                while (std::fgets(line, sizeof line, f))
-                    if (std::strncmp(line, "VmLck:", 6) == 0) locked = std::strtoull(line + 6, nullptr, 10) << 10;
-                std::fclose(f);
-            }
-            if (locked + len <= l.rlim_cur) return fwd();
-            if (!cap && locked + len > p.soft_over[8] - 1) return fwd();
+            std::uint64_t total = 0;
+            if (!past_memlock(task, len, l.rlim_cur, total)) return fwd();
+            if (!cap && total > p.soft_over[8] - 1) return fwd();
             GuestCalls gc;
-            constexpr std::uint64_t kAdvNormal = 0, kPopulateRead = 22;
+            constexpr std::uint64_t kAdvNormal = 0, kPopulateRead = 22, kPopulateWrite = 23;
             gc.steps = {{Sysno::madvise, {r.arg[0] - off, len, kAdvNormal, 0, 0, 0}}};   // ENOMEM on a hole
             if (sc == Sysno::mlock || !(r.arg[2] & 1))
-                gc.steps.push_back({Sysno::madvise, {r.arg[0] - off, len, kPopulateRead, 0, 0, 0}});
+                for (const Fill& f : fills_of(task, r.arg[0] - off, len))
+                    gc.steps.push_back({Sysno::madvise, {f.at, f.len, f.write ? kPopulateWrite : kPopulateRead, 0, 0, 0}});
             gc.result_of = 0;
             // a mapping (or an old kernel) that can't be populated is locked all the same
             if constexpr (requires { mem_.set_ret_now(0); })

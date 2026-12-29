@@ -384,11 +384,35 @@ def memfd_and_seals():
     eq(run_in_child(kid), 0, "a child reads the inherited memfd")
 
 
+def resident(at, length):
+    """How much of [at, at+length) is in memory, from smaps."""
+    n, here = 0, False
+    with open("/proc/self/smaps") as f:
+        for line in f:
+            head = line.split(None, 1)[0]
+            if "-" in head and not head.endswith(":"):
+                lo, hi = (int(x, 16) for x in head.split("-"))
+                here = lo < at + length and hi > at
+            elif here and head == "Rss:":
+                n += int(line.split()[1]) << 10
+    return min(n, length)
+
+
 @check
 def mlock_and_limits():
     a = anon(4 * PAGE)
     eq(libc.mlock(a, 4 * PAGE), 0, f"mlock 16 KiB ({errname(ctypes.get_errno())})")
     eq(libc.munlock(a, 4 * PAGE), 0, "munlock")
+    if os.geteuid() == 0:                        # root may, whatever the host lets its user lock
+        big = 16 << 20
+        b = anon(big)
+        eq(libc.mlock(b, big), 0, f"mlock 16 MiB ({errname(ctypes.get_errno())})")
+        eq(resident(b, big), big, "and all of it is there")
+        c = libc.mmap(None, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | 0x2000, -1, 0)   # MAP_LOCKED
+        eq(c != MAP_FAILED, True, f"mmap 16 MiB locked ({errname(ctypes.get_errno())})")
+        eq(resident(c, big), big, "and all of that")
+        libc.munmap(b, big)
+        libc.munmap(c, big)
 
     def capped():
         resource.setrlimit(resource.RLIMIT_AS, (512 << 20, 512 << 20))

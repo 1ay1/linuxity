@@ -13,6 +13,7 @@ public:
         const auto code = inguest::blob();
         if (!ig_own_.open(host::tmp_base(), code.data(), code.size())) return;
         ig_table_ = &ig_own_;
+        ig_own_.reserve();
         ig_own_.set_fork_ok(!sys.processes_limited());
         // (no arguments: EINVAL from a kernel that has the call)
         ig_own_.set_thread_ok(!sys.processes_limited() && !host_filters() && ::syscall(435 /*clone3*/, nullptr, 0) == -1 && errno == EINVAL);

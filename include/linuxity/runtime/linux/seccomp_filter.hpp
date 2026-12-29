@@ -177,6 +177,7 @@ inline constexpr int kTrappedX86_64[] = {
     149, 151, 152, 325,          // mlock/mlockall/munlockall/mlock2 (CAP_IPC_LOCK is the guest's)
     302, 310, 311, 312,          // prlimit64/process_vm_readv/writev/kcmp
     256, 279, 274,               // migrate_pages/move_pages/get_robust_list
+    216,                         // remap_file_pages (of a SysV segment)
     222, 283,                    // timer_create (SIGEV_THREAD_ID's tid)/timerfd_create (alarm clocks)
     251, 252,                    // ioprio_set/get
     298,                         // perf_event_open (pid in arg1)
@@ -560,14 +561,16 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
         test(BPF_JEQ, 0, next, trace);
         ret(SECCOMP_RET_ALLOW);
     }
-    // UNTRAPPED(mmap,9): trapped here by argument, only memory both shared
-    // and writable, where a lock can outlive its owner: from then on the
-    // task stops as it exits (see exit_stop). Not the counters page every
-    // process maps for the in-guest handler, nor one the handler asks for
-    // once the task does stop (do_mmap in handler.c: half the key, where the
-    // kernel doesn't look at prot and flags).
-    test(BPF_JEQ, num(abi::Sysno::mmap), next, over(key.armed ? 10 : 6));
+    // UNTRAPPED(mmap,9): trapped here by argument, only memory that is to be
+    // locked (do_mmap_locked), and memory both shared and writable, where a
+    // lock can outlive its owner: from then on the task stops as it exits
+    // (see exit_stop). Not the counters page every process maps for the
+    // in-guest handler, nor one the handler asks for once the task does stop
+    // (do_mmap in handler.c: half the key, where the kernel doesn't look at
+    // prot and flags).
+    test(BPF_JEQ, num(abi::Sysno::mmap), next, over(key.armed ? 11 : 7));
     load(arg(3));
+    test(BPF_JSET, 0x2000 /*MAP_LOCKED*/, trace, next);
     test(BPF_JSET, 1 /*MAP_SHARED*/, next, allow);
     load(arg(2));
     test(BPF_JSET, 2 /*PROT_WRITE*/, next, allow);

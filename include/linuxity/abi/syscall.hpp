@@ -810,6 +810,7 @@ private:
                 return do_sched_get(r, sc);
             case Sysno::mlock: case Sysno::mlock2: case Sysno::mlockall:
                 return do_mlock(r, sc);
+            case Sysno::mmap:         return do_mmap_locked(r);
             case Sysno::munlockall:
                 me().locked_all = false;
                 return fwd();
@@ -985,6 +986,7 @@ private:
             case Sysno::shmat:       return do_shmat(r);
             case Sysno::shmdt:       return do_shmdt(r);
             case Sysno::shmctl:      return do_shmctl(r);
+            case Sysno::remap_file_pages: return do_remap_file_pages(r);
             case Sysno::setns:       return do_setns(r);
             case Sysno::sethostname: return do_set_uts(r, false);
             case Sysno::setdomainname: return do_set_uts(r, true);
@@ -2742,7 +2744,8 @@ private:
             const std::string raw = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)]));
             if (raw.empty() || raw.front() == '/') return Errno::ok;
             struct ::stat st{};
-            if (host_fstat(fd, st) != Errno::ok) return Errno::ebadf;
+            if (const Errno e = host_fstat(fd, st); e != Errno::ok)     // (open, but Android won't say of what: a userfaultfd)
+                return e == Errno::eacces ? Errno::enotdir : Errno::ebadf;
             if (S_ISDIR(st.st_mode)) return Errno::ok;
             // a synthesized directory (/proc) is some other file on the host
             const std::string gp{k_.files().path_of_fd(fd)};

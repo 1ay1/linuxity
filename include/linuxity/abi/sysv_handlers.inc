@@ -721,6 +721,25 @@
         gc.steps = {{Sysno::munmap, {r.arg[0], a->size, 0, 0, 0, 0}}};
         return gc;
     }
+    // remap_file_pages(start, ...) of an attached segment is a detach and a new
+    // attach: of one that is removed, and attached nowhere else, there is
+    // nothing left to attach to.
+    [[nodiscard]] Outcome do_remap_file_pages(const Regs& r) {
+        if (host_has_sysv()) return fwd();
+        const auto pid = ids().pid;
+        const auto a = k_.procs().ipc().attachment(pid, r.arg[0]);
+        if (!a) return fwd();
+        auto& sp = k_.procs().ipc().space(a->ns);
+        const auto j = sp.shm.find(a->shmid);
+        if (j == sp.shm.end() || !j->second.removed || j->second.nattch > 1 || r.arg[1] < a->size) return fwd();
+        const std::uint64_t size = a->size;
+        k_.procs().ipc().detach(pid, r.arg[0]);
+        GuestCalls gc;
+        gc.steps = {{Sysno::munmap, {r.arg[0], size, 0, 0, 0, 0}}};
+        if constexpr (requires { mem_.set_ret_now(0); })
+            gc.before_resume = [this](std::int64_t) { mem_.set_ret_now(-EINVAL); };
+        return gc;
+    }
     // shmctl(id, cmd, buf)
     [[nodiscard]] Outcome do_shmctl(const Regs& r) {
 #if defined(__linux__)

@@ -3514,7 +3514,7 @@ RARE static long do_kill(const struct env* e, const uint64_t* f, long nr) {
    to see no more of them. The key doesn't fit in where it goes otherwise, so
    half of it is in what the kernel doesn't look at of prot and flags. */
 RARE static long do_mmap(const struct env* e, const uint64_t* f) {
-    if (((e->t->off_ops >> 27) & 1) || !load_acq(&e->p->exit_told)) return FALLBACK;
+    if (((e->t->off_ops >> 27) & 1) || (ARG(f, 3) & 0x2000 /*MAP_LOCKED*/) || !load_acq(&e->p->exit_told)) return FALLBACK;
     const uint64_t last[2] = {ARG(f, 4), ARG(f, 5)}, k = e->key[0];
     return lx_ig_gate(NR_mmap, (long)ARG(f, 0), (long)ARG(f, 1), (long)((uint32_t)ARG(f, 2) | k << 32),
                       (long)((uint32_t)ARG(f, 3) | (k >> 32) << 32), last);
