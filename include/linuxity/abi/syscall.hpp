@@ -52,6 +52,7 @@
 #include <sys/uio.h>
 #include <sys/vfs.h>
 #include <fstream>
+#include <csignal>
 #include <iterator>
 #endif
 #include <cstdint>
@@ -597,8 +598,16 @@ private:
                 return thread_sig_checked(tid, static_cast<std::int32_t>(r.arg[2]));
             }
             case Sysno::pidfd_send_signal: return do_pidfd_send_signal(r);
-            case Sysno::mq_open:   return do_mq_open(r);
-            case Sysno::mq_unlink: return do_mq_unlink(r);
+            // pidfd_getfd(pidfd, fd, flags): to the host every process here is
+            // its one user's, but a guest takes fds only where it may trace
+            case Sysno::pidfd_getfd:
+                if constexpr (requires { mem_.pid_of_pidfd(0); })
+                    if (const std::int32_t g = r.arg[2] ? 0 : mem_.pid_of_pidfd(static_cast<int>(r.arg[0])); g > 0)
+                        if (const Errno e = may_attach(k_.procs().view_pid(g)); e != Errno::ok) return eno(e);
+                return fwd();
+            case Sysno::mq_open: case Sysno::mq_unlink: case Sysno::mq_timedsend:
+            case Sysno::mq_timedreceive: case Sysno::mq_notify: case Sysno::mq_getsetattr:
+                return do_mq(sc, r);
             case Sysno::process_vm_readv:  return do_process_vm(r, false);
             case Sysno::process_vm_writev: return do_process_vm(r, true);
 
@@ -765,8 +774,9 @@ private:
             case Sysno::setsid:
                 if constexpr (requires { mem_.models_process_groups(); }) return fwd();
                 // A group leader may not start a session (EPERM): its group
-                // would then straddle two sessions.
-                if (k_.procs().pgid_of(ids().pid) == ids().pid)
+                // would then straddle two sessions. Nor may one that has left
+                // the group with its number to others.
+                if (k_.procs().pgid_of(ids().pid) == ids().pid || !k_.procs().members_of(ids().pid).empty())
                     return eno(Errno::eperm);
                 k_.procs().set_sid(ids().pid);
                 // new session == pid; the host's session has to follow, or
@@ -1559,7 +1569,7 @@ private:
             if (!p.hard_over[res] && !p.soft_over[res] && (!nu || !creds::capable(c, creds::kCapSysResource)))
                 return fwd();   // nothing of ours involved: the host answers
             struct ::rlimit host{};   // = the kernel's rlimit64 on every 64-bit Linux (musl has no rlimit64)
-            if (::syscall(SYS_prlimit64, task, static_cast<int>(res), nullptr, &host) != 0) {
+            if (!host_rlimit(task, res, host)) {
                 // can't look: the task holds what we last gave it, which began
                 // as linuxity's own (inherited across the guest's start)
                 if (::syscall(SYS_prlimit64, 0, static_cast<int>(res), nullptr, &host) != 0) return fwd();
@@ -2359,6 +2369,9 @@ private:
     // Limits linuxity keeps and enforces itself, so root may set them.
     [[nodiscard]] static bool sysctl_is_kept(std::string_view p) noexcept {
         return (p.starts_with("/proc/sys/user/max_") && p.ends_with("_namespaces")) ||
+#if defined(__linux__)
+               (p.starts_with("/proc/sys/fs/mqueue/") && !host::has_posix_mq()) ||
+#endif
                p == "/proc/sys/kernel/msgmni";
     }
     // Files whose mode has no read bit for anyone, root included.
@@ -8953,6 +8966,7 @@ private:
 #include "linuxity/abi/bpf_handlers.inc"
 #include "linuxity/abi/sched_handlers.inc"
 #include "linuxity/abi/tid_handlers.inc"
+#include "linuxity/abi/mqueue_handlers.inc"
 
     // -- guest ptrace (runtime/linux/guest_ptrace.inc) ----------------------
     // A guest tracing another guest is emulated by the backend, which is
@@ -11372,12 +11386,14 @@ public:
             return Errno::ok;
         } else {
             std::set<std::string> inodes;
+            // Android shows nobody the table: there each socket is asked its name.
+            bool table_hidden = false;
             {
                 const std::string table = "/proc/" + std::to_string(mem_.host_tid()) + "/net/unix";
                 FILE* f = std::fopen(table.c_str(), "r");
-                if (!f) return Errno::ok;
+                table_hidden = !f;
                 char line[512];
-                while (std::fgets(line, sizeof line, f)) {
+                while (f && std::fgets(line, sizeof line, f)) {
                     std::string l{line};
                     while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
                     // Num RefCount Protocol Flags Type St Inode Path
@@ -11392,9 +11408,18 @@ public:
                     while (pos < l.size() && l[pos] == ' ') ++pos;
                     if (cols.size() == 7 && l.substr(pos) == want) inodes.insert(cols[6]);
                 }
-                std::fclose(f);
+                if (f) std::fclose(f);
             }
-            if (inodes.empty()) return Errno::ok;   // nobody bound it: the host says ECONNREFUSED
+            if (inodes.empty() && !table_hidden) return Errno::ok;   // nobody bound it: the host says ECONNREFUSED
+            const auto named_so = [&](int pidfd, int fd) {
+                const int h = pidfd < 0 ? -1 : static_cast<int>(::syscall(SYS_pidfd_getfd, pidfd, fd, 0));
+                ::sockaddr_un un{};
+                ::socklen_t n = sizeof un;
+                const bool same = h >= 0 && ::getsockname(h, reinterpret_cast<::sockaddr*>(&un), &n) == 0 && n == len &&
+                                  std::memcmp(&un, sa.data(), len) == 0;
+                if (h >= 0) ::close(h);
+                return same;
+            };
             // which of our processes holds it
             for (const std::int32_t pid : k_.procs().pids()) {
                 const int host = k_.procs().host_of(pid);
@@ -11402,6 +11427,7 @@ public:
                 const std::string dir = "/proc/" + std::to_string(host) + "/fd";
                 DIR* dd = ::opendir(dir.c_str());
                 if (!dd) continue;
+                const int pidfd = table_hidden ? static_cast<int>(::syscall(SYS_pidfd_open, host, 0)) : -1;
                 bool held = false;
                 while (const auto* e = ::readdir(dd)) {
                     char tgt[64];
@@ -11411,15 +11437,19 @@ public:
                     tgt[n] = '\0';
                     std::string_view t{tgt};
                     if (t.starts_with("socket:[") && t.ends_with("]") &&
-                        inodes.count(std::string{t.substr(8, t.size() - 9)})) { held = true; break; }
+                        (table_hidden ? named_so(pidfd, std::atoi(e->d_name)) : inodes.count(std::string{t.substr(8, t.size() - 9)}) != 0)) {
+                        held = true;
+                        break;
+                    }
                 }
+                if (pidfd >= 0) ::close(pidfd);
                 ::closedir(dd);
                 if (held) {
                     const auto* owner = k_.procs().find(pid);
                     return owner && ll::within(owner->landlock, d) ? Errno::ok : Errno::eperm;
                 }
             }
-            return Errno::eperm;   // held outside the guest tree: outside the domain
+            return table_hidden ? Errno::ok : Errno::eperm;   // held outside the guest tree: outside the domain
         }
     }
     // The caller's landlock domain chain (ids, outermost first), for a

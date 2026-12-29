@@ -133,10 +133,17 @@ struct Virtualize {
     // Don't answer yet: make this call in the guest, which may block. If it
     // was woken or interrupted, run the guest's own again; else (a timeout,
     // a fault) its result is the answer.
-    struct WaitCall { Sysno nr; std::array<std::uint64_t, 6> a; };
+    // `words` go on the task's stack; word(i) as an argument is where the i-th is.
+    struct WaitCall {
+        Sysno nr;
+        std::array<std::uint64_t, 6> a;
+        std::array<std::uint64_t, 3> words{};
+        static constexpr std::uint64_t word(std::uint64_t i) { return 0xfeedfacecafe0300ull + i; }
+    };
     std::optional<WaitCall> wait_call{};
     // ...for a call whose success means "look again" (a read of an eventfd),
-    // and which a signal interrupts as it would the guest's own
+    // and which a signal interrupts as it would the guest's own (a call that
+    // SA_RESTART makes again)
     bool wait_any{false};
 
     constexpr explicit Virtualize(std::int64_t v) noexcept : ret{v} {}

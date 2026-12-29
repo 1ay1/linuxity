@@ -27,10 +27,21 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 namespace lx::host {
+
+#if defined(__linux__)
+// Does the host have POSIX message queues? Without them (Android) they are
+// linuxity's own (abi/mqueue_handlers.inc), as with LINUXITY_EMULATE_MQUEUE=1.
+[[nodiscard]] inline bool has_posix_mq() {
+    static const bool has = !std::getenv("LINUXITY_EMULATE_MQUEUE") &&
+                            (::syscall(SYS_mq_unlink, "linuxity.none") == 0 || errno != ENOSYS);
+    return has;
+}
+#endif
 
 class MqBroker {
 public:

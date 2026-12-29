@@ -29,12 +29,29 @@
         return s.policy < 0 || (s.reset_on_fork && s.owner != p.pid) ? nullptr : &s;
     }
 
+    // A limit the host holds a task to. Android's SELinux refuses prlimit64 on
+    // any process but one's own, but its /proc file has them all, in order.
+#if defined(__linux__)
+    [[nodiscard]] static bool host_rlimit(::pid_t task, std::size_t res, struct ::rlimit& l) {
+        if (::syscall(SYS_prlimit64, task, static_cast<int>(res), nullptr, &l) == 0) return true;
+        std::FILE* f = host::fopen_cloexec(("/proc/" + std::to_string(task) + "/limits").c_str(), "r");
+        if (!f) return false;
+        char line[160], soft[24], hard[24];
+        bool got = false;
+        for (std::size_t i = 0; std::fgets(line, sizeof line, f); ++i)   // a heading, then resource 0
+            if (i == res + 1) got = std::strlen(line) > 26 && std::sscanf(line + 26, "%23s %23s", soft, hard) == 2;
+        std::fclose(f);
+        if (!got) return false;
+        const auto num = [](const char* s) { return *s == 'u' ? RLIM_INFINITY : static_cast<rlim_t>(std::strtoull(s, nullptr, 10)); };
+        l = {num(soft), num(hard)};
+        return true;
+    }
+#endif
     // One of `p`'s soft limits as the guest has it.
     [[nodiscard]] std::uint64_t guest_rlimit(const kernel::ProcInfo& p, [[maybe_unused]] int host_task, std::size_t res) const {
         if (p.soft_over[res]) return p.soft_over[res] - 1;
 #if defined(__linux__)
-        struct ::rlimit l{};
-        if (::syscall(SYS_prlimit64, host_task, static_cast<int>(res), nullptr, &l) == 0) return l.rlim_cur;
+        if (struct ::rlimit l{}; host_rlimit(host_task, res, l)) return l.rlim_cur;
 #endif
         return 0;
     }
@@ -219,7 +236,7 @@
             if (!cap && !p.soft_over[8 /*RLIMIT_MEMLOCK*/]) return fwd();
             const int task = mem_.host_tid();
             struct ::rlimit l{};
-            if (::syscall(SYS_prlimit64, task, 8, nullptr, &l) != 0 || l.rlim_cur == RLIM_INFINITY) return fwd();
+            if (!host_rlimit(task, 8, l) || l.rlim_cur == RLIM_INFINITY) return fwd();
             if (sc == Sysno::mlockall) {
                 const auto f = static_cast<std::uint32_t>(r.arg[0]);
                 if (!f || (f & ~7u) || f == 4) return fwd();

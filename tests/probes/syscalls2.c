@@ -538,12 +538,30 @@ int main(void) {
         lx_emit("mq_open", LX_CHECK(q >= 0, q2 < 0), "mq_open with O_EXCL refuses a queue that exists");
         lx_emit("mq_unlink", LX_CHECK(q >= 0, LX_SYS1(SYS_mq_unlink, "lx-probe-mq") == 0),
                 "its owner may unlink it");
+        static char msg[8192];
+        static long attr[8], ask[8];
+        unsigned top = 0;
+        lx_emit("mq_timedsend", LX_CHECK(q >= 0, LX_SYS5(SYS_mq_timedsend, q, "low", 3, 1, 0) == 0 &&
+                                                     LX_SYS5(SYS_mq_timedsend, q, "high", 4, 5, 0) == 0),
+                "unlinked, it still takes messages");
+        lx_emit("mq_getsetattr", LX_CHECK(q >= 0, LX_SYS3(SYS_mq_getsetattr, q, 0, attr) == 0 && attr[1] == 10 && attr[3] == 2),
+                "and says how many it has");
+        lx_emit("mq_timedreceive", LX_CHECK(q >= 0, LX_SYS5(SYS_mq_timedreceive, q, msg, sizeof msg, &top, 0) == 4 && top == 5),
+                "the highest priority comes first");
+        lx_emit("mq_timedreceive", LX_CHECK(q >= 0, LX_SYS5(SYS_mq_timedreceive, q, msg, 8, 0, 0) == -90 /*EMSGSIZE*/),
+                "into a buffer for the longest there may be");
+        ask[1] = 77L << 32;
+        lx_emit("mq_notify", LX_CHECK(q >= 0, LX_SYS2(SYS_mq_notify, q, ask) == -22 /*EINVAL*/),
+                "a notification of no kind there is");
         if (q >= 0) LX_SYS1(SYS_close, q);
 
         const long me = LX_SYS0(SYS_getpid);
         const long pfd = LX_SYS2(434 /*pidfd_open*/, me, 0);
         lx_emit("pidfd_send_signal", LX_CHECK(pfd >= 0, LX_SYS4(424 /*pidfd_send_signal*/, pfd, 0, 0, 0) == 0),
                 "signal 0 to ourselves through a pidfd");
+        const long own = pfd >= 0 ? LX_SYS3(438 /*pidfd_getfd*/, pfd, pfd, 0) : -1;
+        lx_emit("pidfd_getfd", LX_CHECK(pfd >= 0, own >= 0), "an fd of our own");
+        if (own >= 0) LX_SYS1(SYS_close, own);
         if (pfd >= 0) LX_SYS1(SYS_close, pfd);
 
         static char from[8] = "across", to[8];

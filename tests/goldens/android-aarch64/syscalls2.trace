@@ -2,7 +2,7 @@
 # scenario: syscalls2
 # arch: aarch64
 # recorded-by: live Linux kernel on this host
-# kernel: Linux 6.1.172-android14-11-g685790ab5382-ab16614533
+# kernel: Linux 6.1.145-android14-11-gbd17012cc2f7-ab14044926
 fchmodat2 = 1 | fchmodat2 works, or is ENOSYS on a kernel without it
 fchmodat2 = 1 | fchmodat2 on a missing file is ENOENT (or ENOSYS)
 openat2 = 1 | openat2 opens a file
@@ -71,7 +71,13 @@ fgetxattr = 1 | fgetxattr of an attribute that isn't there fails
 flistxattr = 1 | flistxattr on a closed fd fails
 mq_open = 2 | mq_open with O_EXCL refuses a queue that exists
 mq_unlink = 2 | its owner may unlink it
+mq_timedsend = 2 | unlinked, it still takes messages
+mq_getsetattr = 2 | and says how many it has
+mq_timedreceive = 2 | the highest priority comes first
+mq_timedreceive = 2 | into a buffer for the longest there may be
+mq_notify = 2 | a notification of no kind there is
 pidfd_send_signal = 1 | signal 0 to ourselves through a pidfd
+pidfd_getfd = 1 | an fd of our own
 process_vm_readv = 1 | read our own memory by pid
 process_vm_writev = 1 | and write it
 sched_setscheduler = 0 | SCHED_OTHER is anyone's

@@ -634,7 +634,7 @@ public:
                     }
                     if constexpr (requires { trap_.wait_then_retry(std::int64_t{0}); }) {
                         if (v.wait_call) {
-                            auto st = trap_.call_then_retry(v.wait_call->nr, v.wait_call->a, v.wait_any);
+                            auto st = trap_.call_then_retry(*v.wait_call, v.wait_any);
                             if (!st) return recover(st.error());
                             return Step::next;
                         }
@@ -910,11 +910,16 @@ private:
                             kernel_.procs().inherit_ns(pi, *pp, kernel_.procs().take_clone_ns(pi.ppid) | ns_flags_of(e));
                         }
                         pi.state = 'R';
+                        // its parent's group and session, wherever that goes next
+                        pi.pgid = kernel_.procs().pgid_of(pi.ppid);
+                        pi.sid = kernel_.procs().sid_of(pi.ppid);
                         // The child may have run (and setsid/setpgid/setuid'd)
                         // before this event is applied; then it already has a
                         // record and only the gaps get filled from here.
                         if (auto* existing = kernel_.procs().find_mut(pi.pid); existing && existing->live_seen) {
                             if (existing->ppid == 0) existing->ppid = pi.ppid;
+                            if (existing->pgid == 0) existing->pgid = pi.pgid;
+                            if (existing->sid == 0) existing->sid = pi.sid;
                             if (existing->comm == "linuxity" || existing->comm.empty()) {
                                 existing->comm = pi.comm;
                                 existing->cmdline = pi.cmdline;

@@ -402,6 +402,29 @@ int main(void) {
                 "a child's setpgid(0,0) does not move its parent");
     }
     {
+        // ...nor the parent's its child, which keeps the group it was born to,
+        // and with it the number: no session may be made of that one yet.
+        const long shell = LX_SYS1(SYS_getpgid, 0);
+        const long c = do_fork();
+        if (c == 0) {
+            LX_SYS2(SYS_setpgid, 0, 0);
+            const long me = LX_SYS0(SYS_getpid);
+            const long k = do_fork();
+            if (k == 0) { park(); LX_SYS1(SYS_exit_group, 0); }
+            const long left = LX_SYS2(SYS_setpgid, 0, shell);
+            const long kept = LX_SYS1(SYS_getpgid, k) == me;
+            const long sid = LX_SYS0(SYS_setsid);
+            LX_SYS2(SYS_kill, k, 9);
+            LX_SYS1(SYS_exit_group, left != 0 ? 9 : (kept ? 1 : 0) | (sid == -1 /*EPERM*/ ? 2 : 0));
+        }
+        int st = 0;
+        LX_SYS4(SYS_wait4, c, &st, 0, 0);
+        lx_emit("setpgid", LX_CHECK(c > 0, (exited_with(st) & 1) != 0),
+                "a parent that joins another group leaves its child in the old one");
+        lx_emit("setsid", LX_CHECK(c > 0, (exited_with(st) & 2) != 0),
+                "and may not start a session while that group has members");
+    }
+    {
         // kill(-pgid) reaches every member, and only them.
         const long a = do_fork();
         if (a == 0) { park(); LX_SYS1(SYS_exit_group, 0); }

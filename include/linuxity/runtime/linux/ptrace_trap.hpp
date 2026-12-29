@@ -185,6 +185,9 @@ public:
         // call coming in is that wait going on (see rerun_if_ignored)
         std::chrono::steady_clock::time_point wait_end{};
         bool wait_on{false};
+        // arm64: the wait a kick is about to cut short, its first argument
+        // being where the kernel then puts EINTR (see kick)
+        std::uint64_t kicked_sp{0}, kicked_nr{0}, kicked_a0{0};
         // A call of the 1990s the host refused and that runs again as the
         // one that replaced it (rerun_as_allowed): the number and arguments
         // the guest made it with, to give back when it is over, where it
@@ -1125,11 +1128,22 @@ public:
     // (see set_watching), so one with a timeout can start over too.
     // `dropped`: the signal goes nowhere whatever /proc says of it.
     void rerun_if_ignored(::pid_t w, int sig, bool kicked = false, bool dropped = false) {
-#if defined(__x86_64__)
         Regs rr{};
         if (!Regs::fetch(w, rr) || static_cast<std::int64_t>(rr.ret()) != -EINTR) return;
         using S = abi::Sysno;
         const S sc = abi::decode(kTraceeArch, rr.nr());
+#if defined(__aarch64__)
+        // The answer is where the first argument was. That is known of a wait
+        // that was asleep when kicked, and of sigtimedwait, which stops as it
+        // is made.
+        const auto made = tasks_.find(w);
+        if (made == tasks_.end()) return;
+        const Task& t = made->second;
+        if (kicked && t.kicked_sp && t.kicked_sp == rr.sp() && t.kicked_nr == rr.nr()) rr.set_arg(0, t.kicked_a0);
+        else if (sc == S::rt_sigtimedwait && abi::decode(kTraceeArch, t.regs.nr()) == sc && t.regs.sp() == rr.sp())
+            rr.set_arg(0, t.regs.arg(0));
+        else return;
+#endif
         // With a timeout only sigtimedwait, whose start we saw; the rest get
         // their EINTR rather than a wait that starts over.
         switch (sc) {
@@ -1165,9 +1179,6 @@ public:
         if (sc == S::rt_sigtimedwait) tasks_[w].wait_on = true;
         rr.rewind_to_syscall();
         (void)rr.store(w);
-#else
-        (void)w; (void)sig;   // the first argument is gone by now
-#endif
     }
 
     // PTRACE_GET_SYSCALL_INFO's op for a syscall stop: 1 entry, 2 exit,
@@ -2029,6 +2040,20 @@ public:
             else kick(tid);
         }
     }
+    // The current task's fd `fd` is another socket now: have a thread of its
+    // process that sleeps in a recv of the old one make the call again.
+    void kick_recv(int fd) {
+        const ::pid_t tg = host_tgid_of(cur_);
+        for (const auto& [tid, t] : tasks_) {
+            if (tid == cur_ || stopped_.count(tid) || host_tgid_of(tid) != tg) continue;
+            std::ifstream f{"/proc/" + std::to_string(tid) + "/syscall"};
+            std::string nr, at;
+            if (!(f >> nr)) continue;
+            if (nr != "running" && nr != std::to_string(SYS_recvfrom) && nr != std::to_string(SYS_recvmsg)) continue;
+            if (f >> at && std::strtoull(at.c_str(), nullptr, 16) != static_cast<unsigned>(fd)) continue;
+            kick(tid);
+        }
+    }
     // For the current call (Task::on_done).
     void set_on_done(std::function<void(std::int64_t)> f) { tasks_[cur_].on_done = std::move(f); any_on_done_ = true; }
     // Called as a task exits, its files and memory still there.
@@ -2058,6 +2083,15 @@ private:
     std::chrono::steady_clock::time_point late_kicks_at_{};
 
     void kick(::pid_t tid) {
+#if defined(__aarch64__)
+        if (const auto it = tasks_.find(tid); it != tasks_.end()) {
+            unsigned long long nr = 0, a0 = 0, sp = 0;
+            const bool in = std::sscanf(proc_line(tid, "syscall").c_str(), "%llu %llx %*x %*x %*x %*x %*x %llx", &nr, &a0, &sp) == 3;
+            it->second.kicked_sp = in ? sp : 0;
+            it->second.kicked_nr = nr;
+            it->second.kicked_a0 = a0;
+        }
+#endif
         siginfo_t si{};
         si.si_code = SI_QUEUE;
         si.si_value.sival_int = kKickMark;
@@ -2750,18 +2784,31 @@ public:
     // Virtualize::wait_call: `nr` in place of the task's own call, not waited
     // for here. A wakeup, a changed word or a signal runs the task's own again.
     // `any`: so does success, and a signal interrupts it (Virtualize::wait_any).
-    [[nodiscard]] Status call_then_retry(abi::Sysno nr, const std::array<std::uint64_t, 6>& a, bool any = false) {
+    [[nodiscard]] Status call_then_retry(const abi::Virtualize::WaitCall& c, bool any = false) {
         Task& t = tasks_[cur_];
         Regs r = t.regs;
-        for (int k = 0; k < 6; ++k) r.set_arg(k, a[static_cast<std::size_t>(k)]);
-        r.set_nr(encode(kTraceeArch, nr));
+        std::uint64_t words = 0;
+        for (int k = 0; k < 6; ++k) {
+            std::uint64_t v = c.a[static_cast<std::size_t>(k)];
+            if (const std::uint64_t i = v - c.word(0); i < c.words.size()) {
+                if (!words) {
+                    words = (t.regs.sp() - 256 - sizeof c.words - 8) & ~std::uint64_t{15};
+                    std::string raw(sizeof c.words, '\0');
+                    std::memcpy(raw.data(), c.words.data(), raw.size());
+                    if (!poke_scratch(words, raw)) return err(Errno::efault);
+                }
+                v = words + i * 8;
+            }
+            r.set_arg(k, v);
+        }
+        r.set_nr(encode(kTraceeArch, c.nr));
         if (!r.store(cur_) || !r.commit_nr(cur_)) return err(Errno::eio);
         t.action = Action::none;
         t.on_exit = [w = cur_, own = t.guest_regs, any](std::int64_t ret) {
             Regs back = own;
             const bool restart = !any && ret <= -512 && ret >= -516;   // ERESTART*
             if ((any && ret > 0) || ret == 0 || ret == -EAGAIN || ret == -EINTR || restart) back.rewind_to_syscall();
-            else back.set_ret(ret);
+            else back.set_ret(ret == -514 ? -512 : ret);   // a ppoll's ERESTARTNOHAND: ERESTARTSYS for what it stands for
             (void)back.store(w);
         };
         ::ptrace(PTRACE_SYSCALL, cur_, 0, 0);

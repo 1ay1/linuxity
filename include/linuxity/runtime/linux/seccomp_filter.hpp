@@ -74,6 +74,7 @@
 #include <unistd.h>
 
 #include "linuxity/abi/wire/fcntl.hpp"
+#include "linuxity/host/mq_broker.hpp"
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/runtime/linux/seccomp_arch.hpp"
@@ -160,6 +161,7 @@ inline constexpr int kTrappedX86_64[] = {
     234,                         // tgkill                (guest tid in)
     434,                         // pidfd_open            (guest pid in)
     424,                         // pidfd_send_signal     (/proc/<pid> as a pidfd; guest ids)
+    438,                         // pidfd_getfd           (whose fds one may take is the guest's to say)
     240, 241,                    // mq_open/mq_unlink     (owners and modes are the guest's)
     129,                         // rt_sigqueueinfo       (guest pid in, siginfo ids)
     55,                          // getsockopt            (SO_PEERCRED pid out)
@@ -374,6 +376,12 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     for (const std::uint64_t nr : kTrappedAll)
         if (nr != kNoSysno && nr != encode(kHostArch, abi::Sysno::fcntl) && nr != encode(kHostArch, abi::Sysno::ioctl))
             trapped.push_back(static_cast<std::uint32_t>(nr));
+    // UNTRAPPED(mq_timedsend,242), UNTRAPPED(mq_timedreceive,243),
+    // UNTRAPPED(mq_notify,244), UNTRAPPED(mq_getsetattr,245): trapped here,
+    // where the host has no queues and they are linuxity's own.
+    if (!host::has_posix_mq())
+        for (const auto sc : {abi::Sysno::mq_timedsend, abi::Sysno::mq_timedreceive, abi::Sysno::mq_notify, abi::Sysno::mq_getsetattr})
+            trapped.push_back(static_cast<std::uint32_t>(encode(kHostArch, sc)));
     // UNTRAPPED(sendto,44): trapped by argument below. A send with a
     // destination address is trapped, since landlock's abstract-socket scope
     // has to see where it goes. The filter can't read the address, and its
@@ -529,6 +537,12 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JEQ, 0, next, trace);
     load(arg(3));
     test(BPF_JSET, 0x6u /*SQ_WAKEUP, SQ_WAIT*/, trace, allow);
+    // UNTRAPPED(socketpair,53): trapped here by argument, all but AF_UNIX's:
+    // of the rest there is nothing but refusals, in the host's words
+    // (family_refused).
+    test(BPF_JEQ, num(abi::Sysno::socketpair), next, over(2));
+    load(arg(0));
+    test(BPF_JEQ, AF_UNIX, allow, trace);
     // UNTRAPPED(recvfrom,45): trapped here by argument, only with the DNS
     // forwarder running (Android) and only with a source address wanted:
     // a reply from it must read back as port 53 (see dns_proxy.hpp).
