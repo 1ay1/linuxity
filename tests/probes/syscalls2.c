@@ -261,6 +261,17 @@ int main(void) {
             if (e >= 0) LX_SYS1(SYS_close, e);
             LX_SYS3(SYS_unlinkat, AT_FDCWD, SOK ".d", 0);
         }
+        {
+            static int pair[2];
+            static char over[8];
+            const long p = LX_SYS4(SYS_socketpair, 1, 1, 0, pair);
+            lx_emit("socketpair", p, "an AF_UNIX pair");
+            const long pw = (p == 0) ? LX_SYS3(SYS_write, pair[1], "pair", 4) : -1;
+            const long pr = (pw == 4) ? LX_SYS3(SYS_read, pair[0], over, sizeof over) : -1;
+            lx_emit("socketpair", LX_CHECK(p == 0, pr == 4 && memcmp(over, "pair", 4) == 0), "what goes in one end comes out of the other");
+            lx_emit("socketpair", LX_SYS4(SYS_socketpair, 1, 9, 0, pair), "of a type there is none of");
+            if (p == 0) { LX_SYS1(SYS_close, pair[0]); LX_SYS1(SYS_close, pair[1]); }
+        }
         if (c >= 0) LX_SYS1(SYS_close, c);
         if (s >= 0) LX_SYS1(SYS_close, s);
         LX_SYS3(SYS_unlinkat, AT_FDCWD, SOK, 0);

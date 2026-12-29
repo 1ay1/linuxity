@@ -952,6 +952,9 @@ private:
             case Sysno::statfs:      return path_statfs(r);
             case Sysno::fstatfs:     return do_fstatfs(r);
             case Sysno::socket:      return do_socket(r);
+            case Sysno::socketpair:
+                if (const Errno e = family_refused(r); e != Errno::ok) return eno(e);
+                return fwd();
             case Sysno::getsockname: return do_sockname(r, false);
             case Sysno::syslog:      return do_syslog(r);
             case Sysno::reboot:      return do_reboot(r);
@@ -2689,6 +2692,7 @@ private:
             case Sysno::utimensat: case Sysno::futimesat: case Sysno::execveat:
             case Sysno::file_getattr: case Sysno::file_setattr:
                 return {1, 0};
+            case Sysno::inotify_add_watch: return {1};
             // the target is text, not a path that gets walked
             case Sysno::symlink:   return {1};
             case Sysno::symlinkat: return {2, 1};
@@ -2773,17 +2777,32 @@ private:
         if (!null_ok && ((symlink && null_path_arg(r, 0)) || null_path_arg(r, a.path) ||
                          (a.path2 >= 0 && null_path_arg(r, a.path2))))
             return Errno::efault;
-        if ((symlink && bad_cstr(r, 0)) || bad_cstr(r, a.path) || (a.path2 >= 0 && bad_cstr(r, a.path2)))
+        if (symlink) {
+            // (text: no name in it is too long)
+            const bool before = path_too_long_, bad = bad_cstr(r, 0), none = !bad && empty_cstr_arg(r, 0);
+            path_too_long_ = before;
+            if (bad || (none && bad_cstr(r, a.path))) return Errno::efault;
+            if (none) return Errno::ok;        // ENOENT, nothing is walked
+        }
+        if (bad_cstr(r, a.path) || (a.path2 >= 0 && bad_cstr(r, a.path2)))
             return Errno::efault;
-        if (symlink && empty_cstr_arg(r, 0)) return Errno::ok;        // ENOENT, nothing is walked
         auto one = [&](int path, int dirfd) {
             if (!null_path_arg(r, path) && read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)])).size() >= 4096)
                 return Errno::enametoolong;
             if (const Errno e = dirfd_error(r, path, dirfd); e != Errno::ok) return e;
             if (too_many_links(r, path, dirfd)) return Errno::eloop;
             if (link_follow_refused(r, path, dirfd, path == a.path && leaf_followed(sc, r))) return Errno::eacces;
-            if (privileged() || !walk_denied(r, path, dirfd, path == a.path && leaf_followed(sc, r))) return Errno::ok;
-            return path_too_long_ ? Errno::enametoolong : Errno::eacces;
+            if (!privileged() && walk_denied(r, path, dirfd, path == a.path && leaf_followed(sc, r)))
+                return path_too_long_ ? Errno::enametoolong : Errno::eacces;
+            const bool node = sc == Sysno::mknod || sc == Sysno::mknodat;
+            if (path != a.path || !(node || wants_it_there(sc, r)) || null_path_arg(r, path)) return Errno::ok;
+            const std::string raw = read_cstr(uaddr(r.arg[static_cast<std::size_t>(path)]));
+            if (raw.empty() || (raw.back() != '/' && raw.find('.') == std::string::npos)) return Errno::ok;
+            Regs q = r;
+            if (dirfd >= 0) q.arg[0] = r.arg[static_cast<std::size_t>(dirfd)];
+            if (!node) return form_error(raw, dir_base(q, dirfd >= 0));
+            // (no directory is made here, so there is none to be one)
+            return path_syntax(raw) == PathSyntax::needs_dir && !guest_exists(resolve_raw(q, raw, dirfd >= 0, false)) ? Errno::enoent : Errno::ok;
         };
         if (const Errno e = one(a.path, a.dirfd); e != Errno::ok || a.path2 < 0) return e;
         // link stops at a missing source and never walks the new name
@@ -2845,6 +2864,10 @@ private:
         const std::string raw =
             read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)]));
         if (raw.find('.') == std::string::npos) return Errno::ok;
+        return dot_prefix_error(raw, dir_base(r, at));
+    }
+    [[nodiscard]] Errno dot_prefix_error(const std::string& raw, const std::string& start) {
+        if (raw.find('.') == std::string::npos) return Errno::ok;
 
         // Split into components, remembering where the first dot sits.
         std::vector<std::string> comps;
@@ -2872,8 +2895,7 @@ private:
         if (first_dot == 0) {
             if (comps.size() > 1) return Errno::ok;
             const std::string base =
-                (!raw.empty() && raw.front() == '/') ? root_dir()
-                                                     : dir_base(r, at);
+                (!raw.empty() && raw.front() == '/') ? root_dir() : start;
             auto pc = k_.files().classify(base, /*for_write=*/false,
                                           /*follow=*/true);
             if (pc.realm == kernel::Realm2::host_backed &&
@@ -2887,7 +2909,7 @@ private:
         // require each to be a real directory.
         std::string cur = (!raw.empty() && raw.front() == '/')
                               ? root_dir()
-                              : std::string{dir_base(r, at)};
+                              : start;
         for (std::size_t i = 0; i < first_dot; ++i) {
             if (cur.empty() || cur.back() != '/') cur += '/';
             cur += comps[i];
@@ -2909,6 +2931,43 @@ private:
                 return Errno::eacces;
         }
         return Errno::ok;
+    }
+
+    // How a path that has to lead to something is written: the dots in it (see
+    // above), and a slash at its end, which goes through a last symlink and
+    // wants a directory there. Handlers are given names without either.
+    [[nodiscard]] Errno form_error(const std::string& raw, const std::string& start) {
+        if (const Errno e = dot_prefix_error(raw, start); e != Errno::ok) return e;
+        if (path_syntax(raw) != PathSyntax::needs_dir) return Errno::ok;
+        const std::string abs = k_.files().out_of_root(k_.files().absolutize(raw, raw.front() == '/' ? std::string_view{} : std::string_view{start}));
+        const auto pc = k_.files().classify(abs, /*for_write=*/false, /*follow=*/true);
+        if (pc.realm == kernel::Realm2::virtual_file) {
+            const auto vf = k_.files().produce(pc.virtual_path.empty() ? abs : pc.virtual_path);
+            // (a link there is for the handler to follow)
+            return vf && !vf->is_dir && vf->symlink_target.empty() && vf->redirect_host.empty() ? Errno::enotdir : Errno::ok;
+        }
+        if (pc.realm != kernel::Realm2::host_backed || pc.host_path.empty()) return Errno::ok;
+        struct ::stat st{};
+        if (::stat(pc.host_path.c_str(), &st) != 0) return access_errno();
+        return S_ISDIR(st.st_mode) ? Errno::ok : Errno::enotdir;
+    }
+    // Calls that ask about, or change, what is there already.
+    [[nodiscard]] bool wants_it_there(Sysno sc, const Regs& r) const noexcept {
+        switch (sc) {
+            case Sysno::open:   return !wire::has(r.arg[1], wire::OpenFlag::creat);
+            case Sysno::openat: return !wire::has(r.arg[2], wire::OpenFlag::creat);
+            case Sysno::stat: case Sysno::lstat: case Sysno::newfstatat: case Sysno::statx:
+            case Sysno::access: case Sysno::faccessat: case Sysno::faccessat2:
+            case Sysno::chdir: case Sysno::chroot: case Sysno::statfs: case Sysno::truncate:
+            case Sysno::chmod: case Sysno::fchmodat: case Sysno::fchmodat2:
+            case Sysno::chown: case Sysno::lchown: case Sysno::fchownat:
+            case Sysno::utime: case Sysno::utimes: case Sysno::utimensat: case Sysno::futimesat:
+            case Sysno::execve: case Sysno::execveat: case Sysno::inotify_add_watch:
+            case Sysno::getxattr: case Sysno::lgetxattr: case Sysno::listxattr: case Sysno::llistxattr:
+            case Sysno::setxattr: case Sysno::lsetxattr: case Sysno::removexattr: case Sysno::lremovexattr:
+                return true;
+            default: return false;
+        }
     }
 
     // The directory a relative path starts from: the dirfd for an *at form,
@@ -3573,9 +3632,9 @@ private:
         if (pc.realm == kernel::Realm2::host_backed && !pc.host_path.empty() &&
             path_syntax(read_cstr(uaddr(r.arg[static_cast<std::size_t>(path_arg)]))) ==
                 PathSyntax::needs_dir) {
-            if (host_lexists(pc.host_path)) {
-                if (!host_path_is_dir(pc.host_path)) return eno(Errno::enotdir);
-            } else if (wire::has(flags, wire::OpenFlag::creat)) {
+            if (!wire::has(flags, wire::OpenFlag::creat)) {
+                if (host_lexists(pc.host_path) && !host_path_is_dir(pc.host_path)) return eno(Errno::enotdir);
+            } else if (host_lexists(pc.host_path) || !host_path_is_dir(pc.host_path)) {
                 return eno(Errno::eisdir);
             }
         }
@@ -5385,7 +5444,26 @@ private:
             };
             return gc;
         }
+        if (const Errno e = family_refused(r); e != Errno::ok) return eno(e);
         return fwd();
+    }
+    // A sandbox around linuxity (Android's) says EACCES to every kind of socket
+    // it doesn't let an app have, which no kernel answers: programs take it for
+    // a failure, and go on without at what a kernel lacking it says.
+    [[nodiscard]] static Errno family_refused([[maybe_unused]] const Regs& r) {
+#if defined(__linux__)
+        const auto family = static_cast<int>(r.arg[0]), type = static_cast<int>(r.arg[1] & 0xf), proto = static_cast<int>(r.arg[2]);
+        const bool inet = family == AF_INET || family == AF_INET6;
+        if (family == AF_UNIX || family == AF_NETLINK) return Errno::ok;
+        if (inet && type != SOCK_RAW && (proto == 0 || proto == IPPROTO_TCP || proto == IPPROTO_UDP)) return Errno::ok;
+        const int fd = ::socket(family, type | SOCK_CLOEXEC, proto);
+        if (fd >= 0) { ::close(fd); return Errno::ok; }
+        if (errno != EACCES) return Errno::ok;
+        if (!inet) return Errno::eafnosupport;
+        return type == SOCK_RAW ? Errno::eperm : Errno::eprotonosupport;
+#else
+        return Errno::ok;
+#endif
     }
 
     // Extended-attribute path family: get/set/list/remove xattr and their l*
@@ -7130,7 +7208,11 @@ private:
                 read_cstr(uaddr(r.arg[static_cast<std::size_t>(a1)]));
             const std::string raw2 =
                 read_cstr(uaddr(r.arg[static_cast<std::size_t>(a2)]));
-            const bool slash1 = path_syntax(raw1) == PathSyntax::needs_dir;
+            const auto dir_named = [](const std::string& p) {   // "a/.", ".."
+                const std::string_view last = std::string_view{p}.substr(p.rfind('/') + 1);
+                return path_syntax(p) == PathSyntax::needs_dir || last == "." || last == "..";
+            };
+            const bool slash1 = dir_named(raw1);
             const bool slash2 = path_syntax(raw2) == PathSyntax::needs_dir;
             if (slash1 || slash2) {
                 // LSTAT throughout: link acts on the NAME, so a dangling
@@ -7138,8 +7220,9 @@ private:
                 if (Errno why = Errno::ok;
                     !host_lexists(ps.host_path, &why))
                     return eno(why);
-                if (slash1 && !host_path_is_dir_nofollow(ps.host_path))
-                    return eno(Errno::enotdir);
+                // (but one with a slash after it is gone through)
+                if (slash1)
+                    if (const Errno e = form_error(raw1, dir_base(r, at)); e != Errno::ok) return eno(e);
                 // LSTAT: a DANGLING symlink still occupies the name, so
                 // linking onto it is EEXIST. Following it reported ENOENT and
                 // then fell through to the no-directory-links EPERM.
@@ -7158,7 +7241,7 @@ private:
                 // no-directory-links EPERM -- which only applies when the
                 // caller named the destination without a slash.
                 if (slash2) return eno(Errno::enoent);
-                if (host_path_is_dir(ps.host_path)) return eno(Errno::eperm);
+                if (slash1 || host_path_is_dir(ps.host_path)) return eno(Errno::eperm);
                 return eno(Errno::enoent);
             }
         }
@@ -7747,7 +7830,15 @@ private:
         // not. (This used to unlink it first, so a second bind silently
         // stole the first one's name.)
         if (guest_search_denied(guest_path)) return eno(Errno::eacces);
-        if (for_bind && guest_exists(guest_path)) {
+        const bool exists = for_bind && guest_exists(guest_path);
+        // (how it is written: see path_gate)
+        const std::string start{k_.files().cwd()};
+        if (const Errno e = !for_bind ? form_error(raw_guest_path, start)
+                            : path_syntax(raw_guest_path) == PathSyntax::needs_dir && !exists ? Errno::enoent
+                                                                                             : dot_prefix_error(raw_guest_path, start);
+            e != Errno::ok)
+            return eno(e);
+        if (exists) {
 #if defined(__linux__)
             // a socket of another family says so first
             if (const int h = fetch_guest_fd(static_cast<int>(r.arg[0])); h >= 0) {
@@ -9381,9 +9472,8 @@ private:
     std::pair<std::int32_t, std::string> pending_map_;
     struct MapFile { std::string host; std::int32_t pid; std::string which; };
     std::vector<MapFile> map_files_;
-    // SysV IPC: segment file serial, and when each blocked semop started
+    // SysV IPC: segment file serial
     std::uint64_t shm_serial_{0};
-    std::unordered_map<std::int32_t, std::chrono::steady_clock::time_point> sem_waits_;
     // The guest's kernel log: /dev/kmsg, /proc/kmsg and syslog(2) read it,
     // writes to /dev/kmsg append to it.
     struct KmsgRec { std::uint64_t seq; std::uint64_t ts_us; int prio; std::string text; };
@@ -10356,14 +10446,15 @@ public:
     // landlock rule to the inode, so the rule moves with it; ours are keyed
     // by path, so rewrite them, in rule sets being built and in live domains.
     // `all`: the fds open on it too (else the caller sees to those).
-    void note_moved(const std::string& from, const std::string& to, bool all = true) {
+    // `image_too`: the image may have the old name as well.
+    void note_moved(const std::string& from, const std::string& to, bool all = true, bool image_too = true) {
         namespace ll = kernel::landlock;
         k_.files().meta().rename(from, to);
         links_moved(from, to);
         socks_moved(from, to);
         if (all) k_.files().moved(from, to);
         // (a file of the image that was renamed stayed where it was as well)
-        hide_lower(from);
+        if (image_too) hide_lower(from);
         if (ll_sets_.empty() && ll_layers_ == 0) return;
         auto fix = [&](std::string& p) {
             if (ll::under(p, from) && from != "/") p = to + p.substr(from.size());
@@ -11032,6 +11123,11 @@ public:
         const std::size_t size = static_cast<std::size_t>(r.arg[1]);
         if (size < 8) return eno(Errno::einval);
         if (size > 4096) return eno(Errno::e2big);
+        std::vector<std::byte> given(size);
+        if (!mem_.copy_in(uaddr(r.arg[0]), given)) return eno(Errno::efault);
+        // (fields of a newer kernel's, asked for)
+        if (size > 24 && std::any_of(given.begin() + 24, given.end(), [](std::byte b) { return b != std::byte{0}; }))
+            return eno(Errno::e2big);
         ll::Ruleset rs;
         rs.handled_fs = u64_at(r.arg[0]);
         if (size >= 16) rs.handled_net = u64_at(r.arg[0] + 8);
@@ -11051,8 +11147,9 @@ public:
     [[nodiscard]] Outcome do_ll_add_rule(const Regs& r) {
         namespace ll = kernel::landlock;
         if (r.arg[3] != 0) return eno(Errno::einval);
-        auto it = ll_sets_.find(ll_fd_ino(static_cast<int>(r.arg[0])));
-        if (it == ll_sets_.end()) return eno(Errno::ebadf);
+        const std::uint64_t ino = ll_fd_ino(static_cast<int>(r.arg[0]));
+        auto it = ll_sets_.find(ino);
+        if (it == ll_sets_.end()) return eno(ino ? Errno::ebadfd : Errno::ebadf);   // open, and no rule set
         ll::Ruleset& rs = it->second;
         if (r.arg[2] == 0) return eno(Errno::efault);
         const std::uint64_t access = u64_at(r.arg[2]);
@@ -11092,8 +11189,9 @@ public:
     [[nodiscard]] Outcome do_ll_restrict_self(const Regs& r) {
         namespace ll = kernel::landlock;
         if (r.arg[1] != 0) return eno(Errno::einval);   // ABI 6 has no flags
-        auto it = ll_sets_.find(ll_fd_ino(static_cast<int>(r.arg[0])));
-        if (it == ll_sets_.end()) return eno(Errno::ebadf);
+        const std::uint64_t ino = ll_fd_ino(static_cast<int>(r.arg[0]));
+        auto it = ll_sets_.find(ino);
+        if (it == ll_sets_.end()) return eno(ino ? Errno::ebadfd : Errno::ebadf);   // open, and no rule set
         auto& p = me();
         // the kernel's rule: no_new_privs, or CAP_SYS_ADMIN in the namespace
         if (!p.no_new_privs && !creds::capable(p, 21)) return eno(Errno::eperm);

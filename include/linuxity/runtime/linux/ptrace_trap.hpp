@@ -2815,7 +2815,8 @@ public:
         if (h.pending) settle(head + 16, h.pending);
     }
 
-    [[nodiscard]] Status wait_then_retry(std::int64_t ns) {
+    // `ends`: a signal's handler interrupts it (Virtualize::retry_ends).
+    [[nodiscard]] Status wait_then_retry(std::int64_t ns, bool ends = false) {
         Task& t = tasks_[cur_];
         const Regs entry = t.regs;
         Regs r = entry;
@@ -2838,9 +2839,11 @@ public:
         // Harmless while guest pids are small and host pids large; inside a
         // pid namespace (claybin, unshare -p) the ranges overlap and guest 4
         // = host 6 became host 8, so wait4 returned another child or ECHILD.
-        t.on_exit = [w = cur_, again = t.guest_regs](std::int64_t) {
+        t.on_exit = [w = cur_, again = t.guest_regs, ends](std::int64_t ret) {
             Regs back = again;
-            back.rewind_to_syscall();
+            // (ERESTARTNOHAND: with no handler to run the kernel makes it again)
+            if (ends && (ret == -514 || ret == -EINTR)) back.set_ret(-514);
+            else back.rewind_to_syscall();
             (void)back.store(w);
         };
         ::ptrace(PTRACE_SYSCALL, cur_, 0, 0);

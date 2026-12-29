@@ -127,6 +127,9 @@ struct Virtualize {
     // Nonzero: don't answer yet. Wait this long in the guest's kernel and run
     // the call again (an open that has to block on another guest task).
     std::int64_t retry_ns{0};
+    // ...and a handler that runs meanwhile ends it with EINTR, SA_RESTART or not
+    // (msgrcv, semop).
+    bool retry_ends{false};
     // Don't answer yet: make this call in the guest, which may block. If it
     // was woken or interrupted, run the guest's own again; else (a timeout,
     // a fault) its result is the answer.
@@ -140,6 +143,11 @@ struct Virtualize {
     [[nodiscard]] static constexpr Virtualize retry_after(std::int64_t ns) noexcept {
         Virtualize x{0};
         x.retry_ns = ns;
+        return x;
+    }
+    [[nodiscard]] static constexpr Virtualize retry_until_signal(std::int64_t ns) noexcept {
+        Virtualize x = retry_after(ns);
+        x.retry_ends = true;
         return x;
     }
     [[nodiscard]] static constexpr Virtualize mirrored(std::int64_t v) noexcept {

@@ -73,6 +73,7 @@ namespace lx::runtime::inguest {
         case S::rename: case S::renameat: case S::renameat2: case S::link: case S::linkat: case S::mmap:
         case S::sched_getaffinity: case S::getppid: case S::getresuid: case S::getresgid: case S::uname:
         case S::getsockname: case S::getpeername:
+        case S::chmod: case S::fchmodat: case S::fchmodat2: case S::symlink: case S::symlinkat:
             return true;
         default:
             return false;

@@ -18,6 +18,8 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -48,7 +50,6 @@ struct SemSet {
     IpcPerm perm;
     std::vector<Sem> sems;
     std::int64_t otime{0}, ctime{0};
-    std::uint32_t ncnt{0}, zcnt{0};   // tasks waiting (approximate, for GETNCNT/GETZCNT)
 };
 
 struct ShmSeg {
@@ -66,6 +67,14 @@ struct IpcSpace {
     std::map<std::int32_t, MsgQueue> msq;
     std::map<std::int32_t, SemSet> sem;
     std::map<std::int32_t, ShmSeg> shm;
+    // The object made last under each key (gone by now, perhaps: look).
+    std::unordered_map<std::int32_t, std::int32_t> msq_keys, sem_keys, shm_keys;
+    template <class Map>
+    [[nodiscard]] std::unordered_map<std::int32_t, std::int32_t>& keys_of(const Map& m) {
+        if constexpr (std::is_same_v<typename Map::mapped_type, MsgQueue>) return (void)m, msq_keys;
+        else if constexpr (std::is_same_v<typename Map::mapped_type, SemSet>) return (void)m, sem_keys;
+        else return (void)m, shm_keys;
+    }
     std::uint16_t seq{0};
     template <class M> [[nodiscard]] std::int32_t new_id(const M& m) {
         for (std::int32_t idx = 0; idx < 32000; ++idx) {

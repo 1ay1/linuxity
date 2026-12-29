@@ -83,6 +83,8 @@
 /* ioctl(-1, LX_IG_PID_CMD, host pid): the guest pid of a process a wait of
    ours returned, when stats.pids has no room for it. */
 #define LX_IG_PID_CMD     0x6c780002u
+/* ioctl(-1, LX_IG_FLUSH_CMD): "read my logs" (the fd events, stats.names). */
+#define LX_IG_FLUSH_CMD   0x6c780003u
 #define LX_IG_READY       0x59444145524c584cULL /* the region is whole */
 /* Bump when a stub's contract with the blob changes: rewritten copies made
    for another value are not used. */

@@ -484,6 +484,7 @@ inline std::string Scenario::key() const {
                     .exercising(abi::Sysno::bind)
                     .exercising(abi::Sysno::connect)
                     .exercising(abi::Sysno::socket)
+                    .exercising(abi::Sysno::socketpair)
                     .exercising(abi::Sysno::getsockname)
                     .exercising(abi::Sysno::sendmsg)
                     .exercising(abi::Sysno::sendto)

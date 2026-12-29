@@ -36,7 +36,7 @@ enum class Errno : std::int32_t {
     enotempty = 39, eloop  = 40,  enametoolong = 36,
     enotsup = 95,  eprotonosupport = 93,
     econnrefused = 111, etimedout = 110, eaddrinuse = 98,
-    enomsg = 42, eidrm = 43, enodata = 61,
+    enomsg = 42, ebadfd = 77, eidrm = 43, enodata = 61,
     // the rest of what a host can report and a guest branches on
     etxtbsy = 26, edom = 33, edeadlk = 35, enolck = 37,
     enostr = 60, etime = 62, enosr = 63, eremote = 66, enolink = 67,

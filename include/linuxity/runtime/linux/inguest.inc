@@ -31,7 +31,7 @@ public:
         fs.links().set_change_log(&ig_link_log_);
         fs.set_on_move([this](std::string_view from, std::string_view to) { ig_own_.move_cwds(from, to); });
         ig_on_name_ = [&sys](const std::string& from, const std::string& to, bool moved) {
-            if (moved) sys.note_moved(from, to, false);
+            if (moved) sys.note_moved(from, to, /*all=*/false, /*image_too=*/false);   // (nor does the blob move what the image has)
             else sys.note_linked(from, to);
         };
         ig_rebuild(k, sys);
@@ -95,6 +95,7 @@ public:
         if (!ig_table_ || !ig_own_.names_waiting()) return;
         auto& fs = k.files();
         const kernel::MetaStore::Batch batch{fs.meta()};
+        bool renamed = false;
         ig_own_.take_names([&](const lx_ig_name& m, const lx_ig_name* other, bool sure) {
             const std::string p(m.path, m.len), to = other ? std::string(other->path, other->len) : std::string{};
             const bool made = m.op == LX_IG_NAME_MADE, moved = m.op == LX_IG_NAME_FROM;
@@ -115,11 +116,11 @@ public:
                 ig_on_name_(p, to, moved);
                 if (moved) {
                     ig_moves_.push_back({p, to, other->dev, other->ino});
-                    fs.name_moved();
+                    renamed = true;
                 }
             } else {
                 fs.meta().forget(p);
-                if (m.op == LX_IG_NAME_NODIR) fs.name_moved();
+                if (m.op == LX_IG_NAME_NODIR) renamed = true;
                 if (made && (m.uid || m.gid)) fs.meta().set_owner(p, m.uid, m.gid);
                 if (made && m.mode != LX_IG_OWN_HOST_MODE) fs.meta().set_mode(p, m.mode);
             }
@@ -129,6 +130,7 @@ public:
             // (in the table now; and it changes nobody's way to anywhere)
             if (ig_meta_log_.size() > logged) ig_meta_log_.resize(logged);
         });
+        if (renamed) fs.name_moved();
     }
     // The fds open on a file the blob renamed have its new name. By now their
     // tables have what was opened before that, and since: one opened by the
@@ -204,6 +206,12 @@ public:
         if (sc == abi::Sysno::ioctl && static_cast<std::uint32_t>(ar.arg[1]) == LX_IG_PID_CMD &&
             static_cast<std::int32_t>(ar.arg[0]) == -1) {
             (void)resume(gpid_of(static_cast<::pid_t>(static_cast<std::int32_t>(ar.arg[2]))));
+            return true;
+        }
+        // the blob's logs were full; they have been read by now (ig_before_dispatch)
+        if (sc == abi::Sysno::ioctl && static_cast<std::uint32_t>(ar.arg[1]) == LX_IG_FLUSH_CMD &&
+            static_cast<std::int32_t>(ar.arg[0]) == -1) {
+            (void)resume(0);
             return true;
         }
         if (!inguest::handled(sc)) return false;

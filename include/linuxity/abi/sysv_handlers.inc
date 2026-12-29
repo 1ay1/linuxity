@@ -143,9 +143,10 @@
     [[nodiscard]] Outcome ipc_get(Map& m, std::int32_t key, std::uint32_t flg, Make make) {
         constexpr std::uint32_t kCreat = 01000, kExcl = 02000;
         if (key != 0) {
-            for (auto& [id, o] : m) {
-                if (o.perm.key != key) continue;
-                if constexpr (requires { o.removed; }) if (o.removed) continue;
+            const auto& keys = ipc_space().keys_of(m);
+            const auto k = keys.find(key);
+            if (const auto at = k == keys.end() ? m.end() : m.find(k->second); at != m.end() && at->second.perm.key == key) {
+                auto& [id, o] = *at;
                 if ((flg & kCreat) && (flg & kExcl)) return eno(Errno::eexist);
                 if (const Errno e = make(o, false); e != Errno::ok) return eno(e);
                 if (!ipc_allowed(o.perm, ipc_want(flg))) return eno(Errno::eacces);
@@ -153,6 +154,9 @@
             }
             if (!(flg & kCreat)) return eno(Errno::enoent);
         }
+        // msgmni, semmni, shmmni (/proc/sys/kernel)
+        constexpr std::size_t kMost = std::is_same_v<typename Map::mapped_type, kernel::ShmSeg> ? 4096 : 32000;
+        if (m.size() >= kMost) return eno(Errno::enospc);
         const std::int32_t id = ipc_space().new_id(m);
         if (id < 0) return eno(Errno::enospc);
         typename Map::mapped_type o{};
@@ -163,8 +167,42 @@
         o.perm.seq = static_cast<std::uint16_t>(id / 32768);
         if (const Errno e = make(o, true); e != Errno::ok) return eno(e);
         m.emplace(id, std::move(o));
+        if (key != 0) ipc_space().keys_of(m)[key] = id;
         return val(id);
     }
+    // A call that waits on an object is made again every so often, by the
+    // guest's kernel (Virtualize::retry_after). What each task waits for since
+    // when: a removed object is EIDRM to it, EINVAL to anyone else.
+    struct IpcWait {
+        char kind{0};   // 'm', 's'
+        std::uint64_t ns{0};
+        std::int32_t id{0};
+        int num{0};         // of a semaphore, and
+        bool zero{false};   // whether it is to be zero
+        std::chrono::steady_clock::time_point since{}, last{};
+    };
+    std::unordered_map<std::int32_t, IpcWait> ipc_waits_;   // by guest tid
+    // (one that a signal ended is not made again)
+    [[nodiscard]] static bool ipc_waiting(const IpcWait& w) {
+        return std::chrono::steady_clock::now() - w.last < std::chrono::seconds{1};
+    }
+    [[nodiscard]] Errno ipc_gone(char kind, std::int32_t id) {
+        const auto w = ipc_waits_.find(ids().tid);
+        if (w == ipc_waits_.end()) return Errno::einval;
+        const bool mine = w->second.kind == kind && w->second.id == id && w->second.ns == ipc_ns() && ipc_waiting(w->second);
+        ipc_waits_.erase(w);
+        return mine ? Errno::eidrm : Errno::einval;
+    }
+    IpcWait& ipc_wait(char kind, std::int32_t id, int num = 0, bool zero = false) {
+        auto& w = ipc_waits_[ids().tid];
+        const auto now = std::chrono::steady_clock::now();
+        if (w.kind != kind || w.id != id || w.ns != ipc_ns() || !ipc_waiting(w)) w = {kind, ipc_ns(), id, num, zero, now, now};
+        w.num = num;
+        w.zero = zero;
+        w.last = now;
+        return w;
+    }
+    void ipc_done() { if (!ipc_waits_.empty()) ipc_waits_.erase(ids().tid); }
     template <class V>
     static void put_at(std::vector<std::byte>& b, std::size_t off, V v) { std::memcpy(b.data() + off, &v, sizeof v); }
     void put_perm(std::vector<std::byte>& b, const kernel::IpcPerm& p) {
@@ -233,7 +271,7 @@
         const auto sz = static_cast<std::int64_t>(r.arg[2]);
         const auto flg = static_cast<std::uint32_t>(r.arg[3]);
         auto it = sp.msq.find(id);
-        if (it == sp.msq.end()) return eno(Errno::einval);
+        if (it == sp.msq.end()) return eno(ipc_gone('m', id));
         if (sz < 0 || sz > 8192 /*MSGMAX*/) return eno(Errno::einval);
         auto& q = it->second;
         if (!ipc_allowed(q.perm, 2)) return eno(Errno::eacces);
@@ -244,8 +282,10 @@
         if (mtype < 1) return eno(Errno::einval);
         if (q.cbytes + static_cast<std::uint64_t>(sz) > q.qbytes) {
             if (flg & 04000 /*IPC_NOWAIT*/) return eno(Errno::eagain);
-            return Virtualize::retry_after(2'000'000);   // full: wait for a reader
+            (void)ipc_wait('m', id);
+            return Virtualize::retry_until_signal(2'000'000);   // full: wait for a reader
         }
+        ipc_done();
         q.msgs.emplace_back(mtype, std::string(reinterpret_cast<const char*>(buf.data() + 8),
                                                static_cast<std::size_t>(sz)));
         q.cbytes += static_cast<std::uint64_t>(sz);
@@ -266,7 +306,7 @@
         const auto flg = static_cast<std::uint32_t>(r.arg[4]);
         constexpr std::uint32_t kNoWait = 04000, kNoError = 010000, kExcept = 020000, kCopy = 040000;
         auto it = sp.msq.find(id);
-        if (it == sp.msq.end()) return eno(Errno::einval);   // or removed while we waited (EIDRM)
+        if (it == sp.msq.end()) return eno(ipc_gone('m', id));
         if (cap < 0) return eno(Errno::einval);
         auto& q = it->second;
         if (!ipc_allowed(q.perm, 4)) return eno(Errno::eacces);
@@ -286,8 +326,10 @@
         }
         if (pick == q.msgs.end()) {
             if (flg & kNoWait) return eno(Errno::enomsg);
-            return Virtualize::retry_after(2'000'000);   // wait for a sender
+            (void)ipc_wait('m', id);
+            return Virtualize::retry_until_signal(2'000'000);   // wait for a sender
         }
+        ipc_done();
         const auto len = static_cast<std::int64_t>(pick->second.size());
         if (len > cap && !(flg & kNoError)) return eno(Errno::e2big);
         const auto n = static_cast<std::size_t>(std::min(len, cap));
@@ -408,7 +450,7 @@
         if (nsops == 0) return eno(Errno::einval);
         if (nsops > 500 /*SEMOPM*/) return eno(Errno::e2big);
         auto it = sp.sem.find(id);
-        if (it == sp.sem.end()) return eno(Errno::einval);
+        if (it == sp.sem.end()) return eno(ipc_gone('s', id));
         auto& s = it->second;
         std::vector<std::byte> raw(nsops * 6);
         if (!mem_.copy_in(uaddr(r.arg[1]), raw)) return eno(Errno::efault);
@@ -430,7 +472,7 @@
                 v = static_cast<std::uint16_t>(v + o.op);
             } else if (o.op < 0 ? static_cast<int>(v) + o.op < 0 : v != 0) {
                 if (nowait) return eno(Errno::eagain);
-                return sem_wait(r, timed);
+                return sem_wait(r, timed, id, o.num, o.op == 0);
             } else if (o.op < 0) {
                 v = static_cast<std::uint16_t>(v + o.op);
             }
@@ -443,28 +485,26 @@
         }
         s.sems = std::move(vals);
         s.otime = now_s();
-        sem_waits_.erase(ids().tid);
+        ipc_done();
         return val(0);
     }
     // A semop that has to block waits in the guest's kernel and tries again;
     // a timed one gives up with EAGAIN once its timeout has passed.
-    [[nodiscard]] Outcome sem_wait(const Regs& r, bool timed) {
-        const auto tid = ids().tid;
-        const auto now = std::chrono::steady_clock::now();
-        const auto start = sem_waits_.try_emplace(tid, now).first->second;
+    [[nodiscard]] Outcome sem_wait(const Regs& r, bool timed, std::int32_t id, int num, bool zero) {
+        const auto start = ipc_wait('s', id, num, zero).since;
         if (timed && r.arg[3]) {
             std::array<std::byte, 16> ts{};
-            if (!mem_.copy_in(uaddr(r.arg[3]), ts)) { sem_waits_.erase(tid); return eno(Errno::efault); }
+            if (!mem_.copy_in(uaddr(r.arg[3]), ts)) { ipc_done(); return eno(Errno::efault); }
             std::int64_t sec, nsec;
             std::memcpy(&sec, ts.data(), 8);
             std::memcpy(&nsec, ts.data() + 8, 8);
-            if (sec < 0 || nsec < 0 || nsec >= 1'000'000'000) { sem_waits_.erase(tid); return eno(Errno::einval); }
-            if (now - start >= std::chrono::seconds{sec} + std::chrono::nanoseconds{nsec}) {
-                sem_waits_.erase(tid);
+            if (sec < 0 || nsec < 0 || nsec >= 1'000'000'000) { ipc_done(); return eno(Errno::einval); }
+            if (std::chrono::steady_clock::now() - start >= std::chrono::seconds{sec} + std::chrono::nanoseconds{nsec}) {
+                ipc_done();
                 return eno(Errno::eagain);
             }
         }
-        return Virtualize::retry_after(1'000'000);
+        return Virtualize::retry_until_signal(1'000'000);
     }
     // semctl(id, num, cmd, arg)
     [[nodiscard]] Outcome do_semctl(const Regs& r) {
@@ -535,7 +575,10 @@
                 const auto& sem = s.sems[static_cast<std::size_t>(num)];
                 if (cmd == 11) return val(global_to_view(sem.pid));
                 if (cmd == 12) return val(sem.val);
-                return val(0);
+                return val(std::count_if(ipc_waits_.begin(), ipc_waits_.end(), [&](const auto& e) {
+                    const IpcWait& w = e.second;
+                    return w.kind == 's' && w.id == id && w.ns == ipc_ns() && w.num == num && w.zero == (cmd == 15) && ipc_waiting(w);
+                }));
             }
             case 13: {   // GETALL
                 if (!ipc_allowed(s.perm, 4)) return eno(Errno::eacces);
@@ -587,7 +630,8 @@
                        static_cast<std::uint32_t>(r.arg[2]),
                        [&](kernel::ShmSeg& g, bool fresh) {
                            if (!fresh) return size > g.size ? Errno::einval : Errno::ok;
-                           if (size < 1 || size > (std::uint64_t{1} << 40)) return Errno::einval;
+                           if (size < 1) return Errno::einval;
+                           if (size > (std::uint64_t{1} << 40)) return Errno::enomem;
                            const std::string dir = k_.procs().ipc().seg_dir();
                            if (dir.empty()) return Errno::enomem;
                            g.file = dir + "/seg-" + std::to_string(++shm_serial_);
@@ -686,7 +730,8 @@
         const int cmd = static_cast<int>(r.arg[1] & ~0x100u);
         if (cmd == 3 /*IPC_INFO*/) {
             // struct shminfo: shmmax shmmin shmmni shmseg shmall + 4 unused
-            std::array<std::uint64_t, 9> si{std::uint64_t{1} << 40, 1, 4096, 4096, std::uint64_t{1} << 40, 0, 0, 0, 0};
+            constexpr std::uint64_t kAll = ~std::uint64_t{0} - (1u << 24);   // (as /proc/sys/kernel has them)
+            std::array<std::uint64_t, 9> si{kAll, 1, 4096, 4096, kAll, 0, 0, 0, 0};
             if (!copy_struct(r.arg[2], si.data(), sizeof si)) return eno(Errno::efault);
             return val(max_index(sp.shm));
         }

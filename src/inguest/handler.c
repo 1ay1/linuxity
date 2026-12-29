@@ -87,6 +87,7 @@ enum {
     NR_rename = 82, NR_renameat = 264, NR_renameat2 = 316, NR_link = 86, NR_linkat = 265, NR_mmap = 9, NR_rmdir = 84,
     NR_sched_getaffinity = 204, NR_read = 0, NR_write = 1, NR_getppid = 110, NR_getresuid = 118, NR_getresgid = 120,
     NR_uname = 63, NR_getsockname = 51, NR_getpeername = 52, NR_memfd_create = 319,
+    NR_chmod = 90, NR_fchmodat = 268, NR_fchmodat2 = 452, NR_symlink = 88, NR_symlinkat = 266,
 };
 struct kstat {
     uint64_t dev, ino, nlink;
@@ -121,6 +122,7 @@ enum {
     NR_rename = -12, NR_renameat = 38, NR_renameat2 = 276, NR_link = -13, NR_linkat = 37, NR_mmap = 222, NR_rmdir = -14,
     NR_sched_getaffinity = 123, NR_read = 63, NR_write = 64, NR_getppid = 173, NR_getresuid = 148, NR_getresgid = 150,
     NR_uname = 160, NR_getsockname = 204, NR_getpeername = 205, NR_memfd_create = 279,
+    NR_chmod = -15, NR_fchmodat = 53, NR_fchmodat2 = 452, NR_symlink = -16, NR_symlinkat = 36,
 };
 struct kstat {
     uint64_t dev, ino;
@@ -1022,7 +1024,7 @@ static uint32_t judge(const struct env* e, const struct res* r) {
    parent it names; a "." or ".." further in is left to the supervisor.
    A link's text is the guest's own (do_readlink hands it out as it is).
    0 ok, -1 fall back. */
-static int expand(const struct env* e, struct res* r, uint32_t end, const char* hp, int hn) {
+RARE static int expand(const struct env* e, struct res* r, uint32_t end, const char* hp, int hn) {
     char* g = r->g;
     const uint32_t gn = (uint32_t)r->gn;
     if (end == 0 || end > gn) return -1;
@@ -1230,7 +1232,7 @@ static int may_walk(const struct env* e);
 
 /* r->g[0..*o) must be a directory the caller may search: put the place it
    really is there instead. */
-__attribute__((noinline)) static int settle(const struct env* e, struct res* r, uint32_t* o) {
+RARE static int settle(const struct env* e, struct res* r, uint32_t* o) {
     struct res q;
     q.gn = *o ? *o : 1;
     q.g[0] = '/';
@@ -1258,7 +1260,7 @@ __attribute__((noinline)) static int settle(const struct env* e, struct res* r, 
    g[0..phys), the cwd, there are none to follow. A "." that more follows
    says nothing, one at the end that the name is a directory. 0 ok, -1 fall
    back. */
-__attribute__((noinline)) static int undot(const struct env* e, struct res* r, uint32_t n, uint32_t phys) {
+RARE static int undot(const struct env* e, struct res* r, uint32_t n, uint32_t phys) {
     char in[LX_IG_PATH_MAX];
     char* const g = r->g;
     if (n >= LX_IG_PATH_MAX) return -1;
@@ -1994,6 +1996,11 @@ RARE static long do_link(const struct env* e, const uint64_t* f, long nr) {
 
 /* fchmod of a file in the layer written to, to a mode the host's copy can
    carry itself: then nothing goes on record. */
+/* What asking for a file's ACL said (acl_key() in abi/syscall.hpp). Its mask
+   goes with the mode: a chmod of such a file is the supervisor's to do. */
+static const char acl_key[] = "user.linuxity.system.posix_acl_access";
+static int has_acl(long r) { return r != -ENODATA_ && r != -ENOTSUP_; }
+
 RARE static long do_fchmod(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     const uint32_t mode = (uint32_t)ARG(f, 1);
@@ -2015,13 +2022,55 @@ RARE static long do_fchmod(const struct env* e, uint64_t* f) {
         guest_meta(e, ent.path, ent.len, &st);
         if (caller_fsuid(e, 0) != (long)st.uid) return FALLBACK;
     }
-    if (!table_unchanged(e)) return FALLBACK;
+    if (has_acl(sys(e, NR_fgetxattr, fd, (long)acl_key, 0, 0)) || !table_unchanged(e)) return FALLBACK;
     return sys(e, NR_fchmod, fd, (long)(mode & 0777u), 0, 0) == 0 ? 0 : FALLBACK;
 }
 
 /* fchown to the owner the file has already, and is shown with: what tar, cp -a
    and every package manager do as root for each file they make. There is
    nothing to put on record, only a set-id bit would go. */
+/* chmod of a file by name, which tar, dpkg and install do to all they unpack:
+   as fchmod, once the name has led to the file. */
+RARE static long do_chmod(const struct env* e, uint64_t* f, long nr) {
+    const int at = nr != NR_chmod;
+    const uint32_t mode = (uint32_t)ARG(f, at ? 2 : 1);
+    if ((nr == NR_fchmodat2 && (uint32_t)ARG(f, 3)) || (mode & 07000u) || (mode & 0600u) != 0600u) return FALLBACK;
+    struct res r;
+    struct pend p;
+    if (!owner(e) || guest_path(e, at ? (long)(int)ARG(f, 0) : AT_FDCWD_, ARG(f, at ? 1 : 0), 0, &r) != 0) return FALLBACK;
+    r.unpriv = !may_walk(e);
+    const int rs = resolve(e, &r, 1);
+    if (rs > 0) return table_unchanged(e) ? -ENOENT_ : FALLBACK;
+    if (rs < 0 || r.dots || (r.st.mode & S_IFMT_) != S_IFREG_ || (r.st.mode & 07000u) || r.gn >= LX_IG_FD_PATH ||
+        (r.hp != r.up && r.m->kind != LX_IG_MNT_BIND)) return FALLBACK;
+    if (on_record(e, r.g, r.gn) == 2 || (name_pending(e, &r.st, &p) && p.mode != LX_IG_OWN_HOST_MODE)) return FALLBACK;
+    if (r.unpriv) {
+        guest_meta(e, r.g, r.gn, &r.st);
+        if (caller_fsuid(e, 0) != (long)r.st.uid) return FALLBACK;
+    }
+    if (has_acl(sys(e, NR_lgetxattr, (long)r.hp, (long)acl_key, 0, 0)) || !table_unchanged(e)) return FALLBACK;
+    return sys(e, NR_fchmodat, AT_FDCWD_, (long)r.hp, (long)(mode & 0777u), 0) == 0 ? 0 : FALLBACK;
+}
+
+RARE static long do_symlink(const struct env* e, uint64_t* f, long nr) {
+    const int at = nr == NR_symlinkat;
+    struct res r;
+    struct kstat st;
+    char first;
+    uint32_t uid, gid, idx = 0;
+    if (lx_ig_copy(&first, (const void*)ARG(f, 0), 1) != 0 || !first) return FALLBACK;
+    if (!owner(e) || guest_path(e, at ? (long)(int)ARG(f, 1) : AT_FDCWD_, ARG(f, at ? 2 : 1), 0, &r) != 0 || r.dots) return FALLBACK;
+    r.unpriv = !may_walk(e);
+    if (resolve(e, &r, 0) <= 0 || r.dir_gone || may_change_dir(e, &r, 0, &uid, &gid) != 0) return FALLBACK;
+    const int tell = uid || gid || r.m->kind == LX_IG_MNT_BIND || on_record(e, r.g, (uint32_t)r.gn);
+    if (!table_unchanged(e)) return FALLBACK;
+    struct lx_ig_name* const m = tell ? name_take(e, &r, LX_IG_NAME_MADE, uid, gid, LX_IG_OWN_HOST_MODE, &idx) : 0;
+    const int made = (m || !tell) && sys(e, NR_symlinkat, (long)ARG(f, 0), AT_FDCWD_, (long)r.hp, 0) == 0;
+    const int seen = made && m && sys(e, NR_newfstatat, AT_FDCWD_, (long)r.hp, (long)&st, AT_SYMLINK_NOFOLLOW_) == 0;
+    name_done(m, idx, seen ? &st : 0);
+    return made ? 0 : FALLBACK;
+}
+
 RARE static long do_fchown(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     const uint32_t uid = (uint32_t)ARG(f, 1), gid = (uint32_t)ARG(f, 2);
@@ -2043,7 +2092,7 @@ RARE static long do_fchown(const struct env* e, uint64_t* f) {
 
 /* statfs, of a name that isn't there: libselinux asks for its filesystem as
    every program linked with it starts. */
-static long do_statfs(const struct env* e, uint64_t* f) {
+RARE static long do_statfs(const struct env* e, uint64_t* f) {
     static const char sel[] = "/sys/fs/selinux";
     struct res r;
     if (guest_path(e, AT_FDCWD_, ARG(f, 0), 0, &r) != 0) return FALLBACK;
@@ -2977,7 +3026,7 @@ static long do_getdents(const struct env* e, uint64_t* f) {
     ev_commit(e, &ev, tg, LX_IG_EV_OPEN, fd, &ent);
     return sys(e, NR_getdents64, fd, (long)ARG(f, 1), (long)ARG(f, 2), 0);
 }
-static long do_lseek(const struct env* e, uint64_t* f) {
+RARE static long do_lseek(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     struct lx_ig_fd ent;
     struct kstat st;
@@ -3012,7 +3061,7 @@ struct ctx { const struct env* e; uint64_t* frame; long nr; unsigned site; };
 /* getcwd: the directory the supervisor has on record for this process,
    which it keeps in the table. A directory since removed has no name
    (ENOENT), a buffer too small is ERANGE: the supervisor's order. */
-static long do_getcwd(const struct env* e, uint64_t* f) {
+RARE static long do_getcwd(const struct env* e, uint64_t* f) {
     const uint64_t buf = ARG(f, 0), cap = ARG(f, 1);
     const long tg = self(e);
     if (tg <= 0) return FALLBACK;
@@ -3086,7 +3135,7 @@ RARE static long do_chdir(const struct env* e, uint64_t* f, long nr) {
 
 /* pread at offset 0 is the supervisor's to see, for a file it writes anew
    each time it is read from the start (/proc's). A host file is the host's. */
-static long do_pread0(const struct env* e, uint64_t* f) {
+RARE static long do_pread0(const struct env* e, uint64_t* f) {
     const long fd = (long)(int)ARG(f, 0);
     struct lx_ig_fd ent;
     struct kstat st;
@@ -3096,7 +3145,7 @@ static long do_pread0(const struct env* e, uint64_t* f) {
 
 /* A process reading a limit of its own (every libc does, for the stack's, as
    a program starts): the host's answer, unless the supervisor keeps one. */
-static long do_getlimit(const struct env* e, uint64_t* f) {
+RARE static long do_getlimit(const struct env* e, uint64_t* f) {
     const uint32_t res = (uint32_t)ARG(f, 1);
     const uint32_t own = load_acq(&e->p->own_limits);
     if (!(own & LX_IG_LIMITS_KNOWN) || res >= 16 || ((own >> res) & 1)) return FALLBACK;
@@ -3290,6 +3339,10 @@ static long work(void* arg) {
         r = off & 65536 ? FALLBACK : do_unlink(e, c->frame, nr);
     else if (nr == NR_fchmod)
         r = off & 131072 ? FALLBACK : do_fchmod(e, c->frame);
+    else if (nr == NR_chmod || nr == NR_fchmodat || nr == NR_fchmodat2)
+        r = off & 131072 ? FALLBACK : do_chmod(e, c->frame, nr);
+    else if (nr == NR_symlink || nr == NR_symlinkat)
+        r = off & 32768 ? FALLBACK : do_symlink(e, c->frame, nr);
     else if (nr == NR_fchown)   /* (an immutable file: as utimensat, below) */
         r = off & (131072 | 1u << 21) ? FALLBACK : do_fchown(e, c->frame);
     else if (nr == NR_statfs)
@@ -3394,7 +3447,7 @@ RARE static long do_kill(const struct env* e, const uint64_t* f, long nr) {
    stops as it exits (exit_stop in ptrace_trap.hpp), and the supervisor needs
    to see no more of them. The key doesn't fit in where it goes otherwise, so
    half of it is in what the kernel doesn't look at of prot and flags. */
-static long do_mmap(const struct env* e, const uint64_t* f) {
+RARE static long do_mmap(const struct env* e, const uint64_t* f) {
     if (((e->t->off_ops >> 27) & 1) || !load_acq(&e->p->exit_told)) return FALLBACK;
     const uint64_t last[2] = {ARG(f, 4), ARG(f, 5)}, k = e->key[0];
     return lx_ig_gate(NR_mmap, (long)ARG(f, 0), (long)ARG(f, 1), (long)((uint32_t)ARG(f, 2) | k << 32),
@@ -3483,7 +3536,8 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_fork ||
            nr == NR_set_robust_list || nr == NR_rseq || nr == NR_sched_getaffinity ||
            nr == NR_getppid || nr == NR_getresuid || nr == NR_getresgid || nr == NR_uname ||
-           nr == NR_getsockname || nr == NR_getpeername;
+           nr == NR_getsockname || nr == NR_getpeername ||
+           nr == NR_chmod || nr == NR_fchmodat || nr == NR_fchmodat2 || nr == NR_symlink || nr == NR_symlinkat;
 }
 
 /* Where things are. 0: nothing is to be answered here now. */
@@ -3499,6 +3553,12 @@ static int find_env(struct env* e) {
     e->seq = load_acq(&e->t->seq);
     e->moved = load_acq(&e->s->moved);
     return !(e->seq & 1);
+}
+
+/* The logs the supervisor reads at its next stop are about full. */
+static int logs_full(const struct env* e) {
+    return load_acq(&e->s->names_wr) - load_acq(&e->s->names_rd) > LX_IG_NAMES - 3 ||
+           load_acq(&e->p->ev_wr) - load_acq(&e->p->ev_rd) > LX_IG_EVENTS - 3;
 }
 
 /* One of the private stacks for the thread that was called with `frame`
@@ -3670,6 +3730,13 @@ static long handle(uint64_t* frame, unsigned nr, unsigned site) {
     if ((long)(int)nr == NR_fork) return do_fork(&e, frame, NR_fork);
     if ((long)(int)nr == NR_kill || (long)(int)nr == NR_tkill || (long)(int)nr == NR_tgkill) return do_kill(&e, frame, (long)(int)nr);
     if ((long)(int)nr == NR_mmap) return do_mmap(&e, frame);
+    if (__builtin_expect(logs_full(&e), 0)) {
+        /* have it read them now, and nothing else: left to a call with no room
+           to log what it does, that call would be the supervisor's as well */
+        const uint64_t none[2] = {0, 0};
+        (void)lx_ig_gate(NR_ioctl, -1, LX_IG_FLUSH_CMD, 0, 0, none);
+        if (!find_env(&e)) return FALLBACK;
+    }
 
     /* No signal masking: the supervisor keeps signals off the private stacks
        (struct lx_ig_crit). A thread that finds none free falls back. A fault

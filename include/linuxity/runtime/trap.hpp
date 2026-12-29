@@ -639,7 +639,7 @@ public:
                             return Step::next;
                         }
                         if (v.retry_ns > 0) {
-                            auto st = trap_.wait_then_retry(v.retry_ns);
+                            auto st = trap_.wait_then_retry(v.retry_ns, v.retry_ends);
                             if (!st) return recover(st.error());
                             return Step::next;
                         }
