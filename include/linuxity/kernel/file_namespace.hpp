@@ -1737,11 +1737,10 @@ public:
         if (host::rename(a.to.c_str(), a.host.c_str()) == 0) (void)std::filesystem::remove(a.dir);
     }
     void shown_from(const Lifted& a) {
-        const std::string scratch{MetaStore::kScratch};
-        std::string was = scratch + a.host;
+        std::string was = std::string{MetaStore::kScratch} + a.host;
         for (const Mount& b : mt_.initial())
             if (!b.guest && !b.upper.empty() && under(a.host, b.upper)) was = Table::join(b.prefix, Table::below(a.host, b.upper));
-        meta_.rename_key(was, scratch + a.to);
+        meta_.rename_key(was, key_of_host(a.to));
         mt_.show_instead(a.host, a.to, std::shared_ptr<void>(nullptr, [dir = a.dir, owner = ::getpid()](void*) {
             std::error_code ec;
             if (::getpid() == owner) std::filesystem::remove_all(dir, ec);
@@ -2053,7 +2052,10 @@ private:
 #endif
             return abs;
         }
-        const std::string host = Table::join(m->host_base, Table::below(abs, m->prefix));
+        return key_of_host(Table::join(m->host_base, Table::below(abs, m->prefix)));
+    }
+    // ...for what a mount of the guest's has at this host path.
+    [[nodiscard]] std::string key_of_host(const std::string& host) const {
         const Mount* own = nullptr;
         for (const Mount& b : mt_.initial())
             if (!b.guest && !b.producer && under(host, b.host_base) &&
