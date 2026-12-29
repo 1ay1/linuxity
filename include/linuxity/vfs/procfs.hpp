@@ -1517,7 +1517,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                     }
                     return ok(dir_file(std::move(e)));
                 }
-                const std::string_view leaf = tail.substr(5);
+                const std::string_view leaf = std::string_view{tail}.substr(5);
                 if (leaf.empty() || leaf.find('/') != std::string_view::npos || leaf.starts_with("."))
                     return err<kernel::VirtualFile>(Errno::enoent);
                 std::string hp = hd + "/" + std::string{leaf};
