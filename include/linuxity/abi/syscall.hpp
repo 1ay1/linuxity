@@ -1871,7 +1871,8 @@ private:
         const auto give = [&](kernel::NsKind k, std::uint64_t v) -> Outcome {
             const std::string kind{kernel::kNsName[kernel::ns_index(k)]};
             GuestCalls gc;
-            gc.strings = {"/proc/self/ns/" + kind};
+            const char* const own = ns_stand_in(kind);
+            gc.strings = {own ? std::string{own} : "/proc/self/ns/" + kind};
             gc.steps = {{Sysno::openat, {static_cast<std::uint64_t>(wire::kAtFdCwd), GuestCalls::str0,
                                          static_cast<std::uint64_t>(O_RDONLY | O_CLOEXEC), 0, 0, 0}}};
             const std::string bound = kind + ":[" + std::to_string(v ? v : t.ns().initial(k)) + "]";
@@ -4198,10 +4199,30 @@ private:
         std::string abs = k_.files().absolutize(raw, dir);
         auto pc = k_.files().classify(abs);
         if (pc.realm == kernel::Realm2::host_backed) {
+            watchable(abs, pc.host_path);
             return Redirect{PathArg{path_arg, std::move(pc.host_path)}};
         }
         if (pc.realm == kernel::Realm2::virtual_file) return eno(Errno::enoent);
         return eno(pc.error);
+    }
+    // A directory of the image is watched where what is made in it will be:
+    // in the layer written to, which gets one now. (On the image's nothing
+    // ever happens. dbus-daemon, watching its directories of services, didn't
+    // hear of those of a package put on while it ran, and Flatpak on Rocky 9
+    // had no helper until the next start.)
+    void watchable(const std::string& abs, std::string& host) {
+        struct ::stat was{}, now{};
+        if (::stat(host.c_str(), &was) != 0 || !S_ISDIR(was.st_mode)) return;
+        const auto in = k_.files().classify((abs == "/" ? std::string{} : abs) + "/.linuxity-watch", /*for_write=*/true,
+                                            /*follow=*/false, kernel::FileNamespace::WriteIntent::parents_only);
+        if (in.realm != kernel::Realm2::host_backed) return;
+        const std::string dir = in.host_path.substr(0, in.host_path.rfind('/'));
+        if (dir == host || ::stat(dir.c_str(), &now) != 0 || !S_ISDIR(now.st_mode)) return;
+#if defined(__linux__)
+        const ::timespec times[2] = {was.st_atim, was.st_mtim};
+        (void)::utimensat(AT_FDCWD, dir.c_str(), times, 0);     // (nothing was made in it)
+#endif
+        host = dir;
     }
 
     // readlink[at]: host-backed symlinks redirect to the real path; the
@@ -5896,7 +5917,27 @@ private:
         // in the mount table; the namespace is what the rest go by)
         pending_open_ = wire::has_for(arch_, flags, wire::OpenFlag::path) && !name.starts_with("/proc/") ? name : ns->text();
         pending_flags_ = flags;
+        if (const char* own = ns_stand_in(ns->kind)) return Redirect{PathArg{path_arg, own}};
         return Redirect{PathArg{path_arg, "/proc/" + std::to_string(host) + "/ns/" + ns->kind}};
+    }
+    // Which namespace an fd is on, is ours to say. Where the host has no file
+    // of that kind (Android's kernels are built without user and pid
+    // namespaces) or won't have it opened (its SELinux), any other will do;
+    // null: it has one.
+    [[nodiscard]] static const char* ns_stand_in(const std::string& kind) {
+#if defined(__linux__)
+        static std::map<std::string, bool> has;
+        const auto [it, asked] = has.try_emplace(kind, false);
+        if (asked)
+            if (const int fd = ::open(("/proc/self/ns/" + kind).c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+                ::close(fd);
+                it->second = true;
+            }
+        return it->second ? nullptr : "/dev/null";
+#else
+        (void)kind;
+        return nullptr;
+#endif
     }
 
     // The namespace a file stands for: /proc/<pid>/ns/<kind>, by whatever /proc
@@ -10121,7 +10162,7 @@ public:
     // mode and owner are one, and kept by name: rpm makes a file 0200, links
     // its other names to it and then sets the mode, through one of them. The
     // others stayed 0200, and GIMP on Fedora aborted at an icon it can't read.
-    std::unordered_map<std::string, std::shared_ptr<std::set<std::string>>> link_group_;
+    std::map<std::string, std::shared_ptr<std::set<std::string>>> link_group_;
     // The file fd has open lost the name it was opened by: another it has.
     [[nodiscard]] std::string other_name_of(const std::string& name, int fd) {
         const auto it = link_group_.find(name);
@@ -10161,8 +10202,7 @@ public:
     void links_moved(const std::string& from, const std::string& to) {
         if (link_group_.empty()) return;
         std::vector<std::pair<std::string, std::shared_ptr<std::set<std::string>>>> moved;
-        for (const auto& [p, g] : link_group_)
-            if (p == from || (p.starts_with(from) && p[from.size()] == '/')) moved.emplace_back(p, g);
+        kernel::LinkTable::each_under(link_group_, from, [&](const auto& e) { moved.emplace_back(e.first, e.second); });
         for (const auto& [p, g] : moved) {
             const std::string now = to + p.substr(from.size());
             g->erase(p);
@@ -10361,6 +10401,9 @@ public:
                     pending_open_ += '#' + std::to_string(st.st_ino);
                     k_.files().meta().forget(pending_open_);   // an earlier file with this inode
                     record_created_mode(static_cast<int>(fd));
+                    // its maker's, as any new file is (it was root's: flatpak
+                    // couldn't fchown its own to itself)
+                    note_created(pending_open_, false);
                 }
             }
             k_.files().bind_fd(static_cast<int>(fd), pending_open_);

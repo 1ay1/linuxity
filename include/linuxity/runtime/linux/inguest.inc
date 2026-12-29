@@ -28,6 +28,7 @@ public:
         fs.set_on_fd_change([this](std::int32_t pid, int fd, bool held) { ig_fd_held(pid, fd, held); });
         fs.set_whiteout_log(&ig_wo_log_);
         fs.meta().set_change_log(&ig_meta_log_);
+        fs.links().set_change_log(&ig_link_log_);
         fs.set_on_move([this](std::string_view from, std::string_view to) { ig_own_.move_cwds(from, to); });
         ig_on_name_ = [&sys](const std::string& from, const std::string& to, bool moved) {
             if (moved) sys.note_moved(from, to, false);
@@ -52,16 +53,20 @@ public:
             ig_own_.set_enabled(false);
             ig_live_ = false;
         }
-        if (off) { ig_meta_log_.clear(); ig_wo_log_.clear(); return; }
+        if (off) { ig_meta_log_.clear(); ig_wo_log_.clear(); ig_link_log_.clear(); return; }
         // (nothing was kept up while it was off: a file removed under a
         // fanotify watch was there again once the watch was gone)
-        if (resumed || fs.links().version() != ig_links_seen_ ||
+        // (a name that ceased to be one of several is still left to the
+        // dispatcher; when there are many of those, start over)
+        if (resumed || fs.links().gone() - ig_links_gone_ > LX_IG_EXC_SLOTS / 8 ||
             sys.sock_placeholders_version() != ig_socks_seen_ || ig_own_.own_stale() ||
             (fs.layout_version() != ig_layout_seen_ && ig_gather_mounts(fs) != ig_mounts_)) {
             ig_rebuild(k, sys);
             return;
         }
         ig_layout_seen_ = fs.layout_version();
+        for (const auto& p : ig_link_log_) ig_own_.add_leaf(p);
+        ig_link_log_.clear();
         if (ig_meta_log_.empty() && ig_wo_log_.empty() && fs.dirs_version() == ig_dirs_seen_) return;
         const auto here = ig_as_everyone(fs);
         for (const auto& p : ig_meta_log_) ig_note_record(fs, p);
@@ -933,8 +938,8 @@ private:
         ig_slot_seen_[ig_slot(tg)] = ~ig_own_.ev_count(tg);
     }
     std::uint64_t ig_patch_count_{0};
-    std::vector<std::string> ig_meta_log_, ig_wo_log_;
-    std::uint64_t ig_layout_seen_{~0ull}, ig_links_seen_{~0ull}, ig_dirs_seen_{0};
+    std::vector<std::string> ig_meta_log_, ig_wo_log_, ig_link_log_;
+    std::uint64_t ig_layout_seen_{~0ull}, ig_links_gone_{~0ull}, ig_dirs_seen_{0};
     std::size_t ig_socks_seen_{~std::size_t{0}};
     std::uint32_t ig_evsum_seen_{0};
     std::array<std::uint16_t, LX_IG_FDS> ig_last_{};   // ig_drain's: an fd's last event, + 1
@@ -1468,8 +1473,9 @@ private:
         ig_own_.clear_exc_end();
         ig_meta_log_.clear();
         ig_wo_log_.clear();
+        ig_link_log_.clear();
         ig_layout_seen_ = fs.layout_version();
-        ig_links_seen_ = fs.links().version();
+        ig_links_gone_ = fs.links().gone();
         ig_dirs_seen_ = fs.dirs_version();
         ig_socks_seen_ = sys.sock_placeholders_version();
         const char* const why = ig_off_why(fs, sys, ms.empty());

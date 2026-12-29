@@ -920,6 +920,16 @@ $U ALL=(ALL:ALL) ALL"
     rm -f "$f.new"; say "visudo rejected the rule"; exit 1
   fi
   mv -f "$f.new" "$f"
+  # polkit goes by the same (as src/supervisor.hpp has it for older
+  # environments), said now: it may be put on, and asked, while we run
+  p=/etc/polkit-1/rules.d/49-linuxity-$U.rules
+  case $rule in
+  *NOPASSWD*|*!authenticate*)
+    mkdir -p /etc/polkit-1/rules.d
+    printf '// %s may sudo with no password (%s): the same for polkit\npolkit.addRule(function(a, s) { if (s.user == "%s") return polkit.Result.YES; });\n' "$U" "$f" "$U" > "$p"
+    chmod 644 "$p" ;;
+  *) rm -f "$p" ;;
+  esac
   [ -f /etc/sudoers ] || { printf 'root ALL=(ALL:ALL) ALL\n' > /etc/sudoers; chmod 0440 /etc/sudoers; }
   grep -Eq '^[@#]includedir[[:space:]]+/etc/sudoers.d' /etc/sudoers ||
     { chmod u+w /etc/sudoers; printf '@includedir /etc/sudoers.d\n' >> /etc/sudoers; chmod 0440 /etc/sudoers; }

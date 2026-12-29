@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,8 +54,21 @@ public:
 
     [[nodiscard]] bool empty() const noexcept { return alias_.empty(); }
 
-    // Bumped on every change; the in-guest handler re-reads the table when it moves.
+    // Bumped on every change.
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
+    // Every path that comes to be an alias or a backing goes here too: what
+    // the in-guest handler leaves to the dispatcher. (It used to read the
+    // whole table again for each change. Flatpak links every file it puts
+    // on, and with 4000 of them one more took 6 ms.) gone(): how many ceased
+    // to be one.
+    void set_change_log(std::vector<std::string>* log) { changed_ = log; }
+    [[nodiscard]] std::uint64_t gone() const noexcept { return gone_; }
+    // Every entry of a sorted table for `p` or something beneath it.
+    template <class M, class F> static void each_under(M& m, const std::string& p, F&& f) {
+        if (const auto it = m.find(p); it != m.end()) f(*it);
+        const std::string dir = p + "/";
+        for (auto it = m.lower_bound(dir); it != m.end() && it->first.starts_with(dir); ++it) f(*it);
+    }
     // Every host path that is an alias or a backing.
     template <class F> void for_each_path(F&& f) const {
         for (const auto& [a, b] : alias_) { f(a); f(b); }
@@ -90,6 +104,7 @@ public:
         alias_[alias] = backing;
         names_[backing].push_back(alias);
         log('+', alias, backing);
+        if (changed_) { changed_->push_back(alias); changed_->push_back(backing); }
     }
 
     // An alias name was removed.
@@ -99,6 +114,7 @@ public:
         if (it == alias_.end()) return;
         erase_name(it->second, alias);
         alias_.erase(it);
+        ++gone_;
         log('-', alias, {});
     }
 
@@ -109,6 +125,7 @@ public:
         ++version_;
         const auto it = names_.find(backing);
         if (it == names_.end() || it->second.empty()) return std::nullopt;
+        ++gone_;
         std::vector<std::string> rest = std::move(it->second);
         names_.erase(it);
         std::string heir = rest.front();
@@ -138,10 +155,13 @@ public:
         // under the loop. Only entries that actually move are logged, so a
         // rename touching one link costs one journal line, not the table.
         std::vector<std::pair<std::string, std::string>> before, after;
-        for (const auto& [a, b] : alias_) {
+        each_under(alias_, from, [&](const auto& e) { before.emplace_back(e.first, e.second); });
+        each_under(names_, from, [&](const auto& e) {
+            for (const std::string& a : e.second) if (!moved(a)) before.emplace_back(a, e.first);
+        });
+        gone_ += before.size();
+        for (const auto& [a, b] : before) {
             const auto na = moved(a), nb = moved(b);
-            if (!na && !nb) continue;
-            before.emplace_back(a, b);
             after.emplace_back(na ? *na : a, nb ? *nb : b);
         }
         for (const auto& [a, b] : before) {
@@ -154,18 +174,20 @@ public:
 
     // Does a rename of `p` touch any entry?
     [[nodiscard]] bool touches(const std::string& p) const {
-        auto under = [&](const std::string& q) {
-            return q == p || (q.size() > p.size() &&
-                              q.compare(0, p.size(), p) == 0 && q[p.size()] == '/');
+        const std::string dir = p + "/";
+        const auto in = [&](const auto& m) {
+            if (m.contains(p)) return true;
+            const auto it = m.lower_bound(dir);
+            return it != m.end() && it->first.starts_with(dir);
         };
-        for (const auto& [a, b] : alias_)
-            if (under(a) || under(b)) return true;
-        return false;
+        return in(alias_) || in(names_);
     }
 
 private:
-    std::unordered_map<std::string, std::string> alias_;                 // alias -> backing
-    std::unordered_map<std::string, std::vector<std::string>> names_;    // backing -> aliases
+    std::map<std::string, std::string> alias_;                 // alias -> backing
+    std::map<std::string, std::vector<std::string>> names_;    // backing -> aliases
+    std::vector<std::string>* changed_{nullptr};
+    std::uint64_t gone_{0};
     std::string upper_, journal_;
     std::uint64_t version_{0};
 

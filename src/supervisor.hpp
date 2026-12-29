@@ -36,6 +36,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/inotify.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -163,6 +164,8 @@ public:
         for (const auto& b : bridge_conns_) p.push_back({b->fd, POLLIN, 0});
         const std::size_t first_job = p.size();
         for (const auto& j : jobs_) p.push_back({j.out_fd, POLLIN, 0});
+        const std::size_t users = p.size();
+        if (users_fd_ >= 0) p.push_back({users_fd_, POLLIN, 0});
 
         int timeout = block && !boot_services_ ? next_timer_ms() : 0;
         const int n = ::poll(p.data(), static_cast<nfds_t>(p.size()), timeout);
@@ -190,11 +193,12 @@ public:
             if (p[i].revents) ready_clients.push_back(p[i].fd);
         for (std::size_t i = first_bridge; i < first_job; ++i)
             if (p[i].revents) ready_bridges.push_back(p[i].fd);
-        for (std::size_t i = first_job; i < p.size(); ++i)
+        for (std::size_t i = first_job; i < users; ++i)
             if (p[i].revents) ready_jobs.push_back(p[i].fd);
         for (const int fd : ready_clients) serve_client(fd);
         for (const int fd : ready_bridges) serve_bridge(fd);
         for (const int fd : ready_jobs) serve_job(fd);
+        if (users < p.size() && p[users].revents) users_changed();
 
         run_timers();
         return !stop_;
@@ -515,7 +519,7 @@ private:
         std::vector<std::string> argv = spec.argv;
         if (argv.empty()) argv = o_.cfg.command;
         if (argv.empty()) argv = {shell, "-l"};
-        if (spec.service.empty()) { add_bus(true); add_system_bus(true); }    // (one installed since the instance came up counts too)
+        if (spec.service.empty()) { add_bus(true); add_system_bus(true); watch_users(); }    // (one installed since the instance came up counts too)
         auto envp = session_env(*u, shell, spec.env);
         session_display(envp, spec);
         std::string guest = argv[0];
@@ -1014,6 +1018,8 @@ private:
     // without. No systemd here to start it, so it is a service too, root's.
     // Who may sudo with no password (linuxity set it up so) may do what polkit
     // asks about as well: there is no agent here to type a password into.
+    // (Said before there is a polkit: one put on while we run, with Flatpak,
+    // is asked at once, and Flatpak then installed nothing on Arch.)
     static constexpr const char* kSystemBus = "system-bus";
     void add_system_bus(bool now) {
         if (services_.count(kSystemBus)) return;
@@ -1031,13 +1037,44 @@ private:
             "r=/etc/polkit-1/rules.d\n"
             "for f in /etc/sudoers.d/90-linuxity-*; do\n"
             "  u=${f##*/90-linuxity-}\n"
-            "  [ -f \"$f\" ] && [ -d $r ] && [ ! -e $r/49-linuxity-$u.rules ] && grep -qE 'NOPASSWD|!authenticate' \"$f\" || continue\n"
+            "  [ -f \"$f\" ] && [ ! -e $r/49-linuxity-$u.rules ] && grep -qE 'NOPASSWD|!authenticate' \"$f\" && mkdir -p $r || continue\n"
             "  printf '// %s may sudo with no password (%s): the same for polkit\\npolkit.addRule(function(a, s) { if (s.user == \"%s\") return polkit.Result.YES; });\\n'"
             " \"$u\" \"$f\" \"$u\" > $r/49-linuxity-$u.rules && chmod 644 $r/49-linuxity-$u.rules\n"
             "done\n"
             "exec \"$0\" --system --nofork --nopidfile --address=unix:path=/run/dbus/system_bus_socket", daemon};
         auto& ref = services_[kSystemBus] = std::move(sv);
         if (now) start_service(ref);
+    }
+
+    // The bus's rules name users, and one it doesn't know when it reads them
+    // is passed over. It reads those of a package put on while it runs as soon
+    // as they are there, which can be before the package's user is (Arch makes
+    // those last: polkitd was refused its name). Then it is told to read them
+    // again, as systemctl reload does where there is a systemd.
+    void watch_users() {
+#if defined(__linux__)
+        if (users_fd_ >= 0 || h_.layers.empty() || !services_.count(kSystemBus)) return;
+        const int fd = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        if (fd < 0) return;
+        if (::inotify_add_watch(fd, (h_.layers.front() + "/etc").c_str(), IN_CLOSE_WRITE | IN_MOVED_TO | IN_ONLYDIR) < 0) ::close(fd);
+        else users_fd_ = fd;
+#endif
+    }
+    void users_changed() {
+#if defined(__linux__)
+        alignas(::inotify_event) char buf[4096];
+        bool changed = false;
+        for (::ssize_t n; (n = ::read(users_fd_, buf, sizeof buf)) > 0;)
+            for (::ssize_t at = 0; at < n;) {
+                const auto* const e = reinterpret_cast<const ::inotify_event*>(buf + at);
+                const std::string_view name = e->len ? std::string_view{e->name} : std::string_view{};
+                changed = changed || name == "passwd" || name == "group";
+                at += static_cast<::ssize_t>(sizeof *e + e->len);
+            }
+        const auto bus = services_.find(kSystemBus);
+        if (!changed || bus == services_.end() || !bus->second.pid) return;
+        if (const ::pid_t host = trap_.host_tid_of(bus->second.pid); host > 0) (void)::kill(host, SIGHUP);
+#endif
     }
 
     void accept_bridge() {
@@ -1258,6 +1295,7 @@ private:
     RuntimeHooks h_;
     env::control::Listener listener_;
     int sig_fd_{-1};
+    int users_fd_{-1};          // tells of changes to the guest's /etc (watch_users)
     int lock_fd_{-1};
     ::pid_t owner_{0};          // the process that is the instance (holds the lock)
     int bridge_listen_{-1};

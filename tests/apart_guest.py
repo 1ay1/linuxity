@@ -194,6 +194,29 @@ shutil.rmtree(base)
 h.end()
 
 
+# A namespace's file can be opened and mounted, whichever kind and whatever
+# the host's kernel has of them (what Flatpak does with the user namespace).
+def spaces(x):
+    call("unshare", NEWNS)
+    call("mount", b"none", b"/", None, 0x44000, None)
+    out = []
+    for kind in "user", "pid", "ipc", "net", "uts":
+        name = f"/proc/self/ns/{kind}"
+        fd = os.open(name, os.O_RDONLY)
+        call("mount", name.encode(), b"at/f", None, 0x1000, None)
+        there = os.open("at/f", os.O_PATH)
+        same = {os.stat(name).st_ino, os.fstat(fd).st_ino, os.stat("at/f").st_ino, os.fstat(there).st_ino}
+        out.append(kind if len(same) == 1 and os.readlink(name) == f"{kind}:[{same.pop()}]" else f"NOT {kind}")
+        os.close(fd), os.close(there)
+        call("umount2", b"at/f", 0)
+    return " ".join(out)
+
+
+h = Helper(spaces)
+check("the files of namespaces", h.ask("go"), "user pid ipc net uts")
+h.end()
+
+
 # pids of its own, while others come and go here
 def pids(x):
     if x == "go":
