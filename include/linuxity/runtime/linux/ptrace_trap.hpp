@@ -4660,19 +4660,71 @@ private:
     }
     std::chrono::steady_clock::time_point last_sweep_{};
 
+    // waitpid(who), for this long at most: 0 if nothing came.
+    ::pid_t wait_within(::pid_t who, int& st, std::chrono::milliseconds most) {
+        if (const ::pid_t w = ::waitpid(who, &st, __WALL | WNOHANG); w != 0) return w;
+        // (blocked, SIGCHLD pends and ends the sleep; taken here, it is made up for as in wait_any)
+        ::sigset_t chld, old;
+        ::sigemptyset(&chld);
+        ::sigaddset(&chld, SIGCHLD);
+        ::pthread_sigmask(SIG_BLOCK, &chld, &old);
+        const auto until = std::chrono::steady_clock::now() + most;
+        ::pid_t w = 0;
+        while ((w = ::waitpid(who, &st, __WALL | WNOHANG)) == 0) {
+            const auto ns = std::chrono::nanoseconds{until - std::chrono::steady_clock::now()}.count();
+            if (ns <= 0) break;
+            const ::timespec ts{static_cast<::time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+            if (::sigtimedwait(&chld, nullptr, &ts) == SIGCHLD) sweep_owed_ = ask_recent_ = true;
+        }
+        const int e = errno;
+        ::pthread_sigmask(SIG_SETMASK, &old, nullptr);
+        errno = e;
+        return w;
+    }
+
+    // One task run on alone, and its next stop. False: there will be none for
+    // us to wait for. It can't be resumed, so it is dying; or it is dead, and
+    // leads a process whose other threads are not: that is reported only when
+    // they are reaped, which is for next() to do. (Waited for here, everything
+    // stood still for good.)
+    bool run_alone(::pid_t w) { return ::ptrace(PTRACE_SYSCALL, w, 0, 0) == 0 || errno != ESRCH; }
+    bool stop_alone(::pid_t w, int& st) {
+        if (lean_.count(w)) return ::waitpid(w, &st, __WALL) == w;      // (no other threads: see exit_stop)
+        for (;;) {
+            const ::pid_t got = wait_within(w, st, std::chrono::milliseconds{50});
+            if (got == w) return true;
+            if (got < 0 && errno != EINTR) return false;
+            if (got == 0 && !runs_still(w)) return ::waitpid(w, &st, __WALL | WNOHANG) == w;
+        }
+    }
+
     // Grace window over: force down whatever ignored SIGTERM (a detached
     // daemon) and drain its exit so no zombie is left behind.
     // All of them at once, then whoever reports: a process whose threads are
     // not reaped yet doesn't report its own end, so waiting for the one before
     // the others were reaped was waiting for ever.
+    // And never waiting for a report that may not come: an instance was found
+    // where all 15 threads of a program that had to go were stopped, and we
+    // slept until one would say so. If nobody has anything to say for a while,
+    // each is sent on once more.
     void kill_remaining() {
         std::unordered_set<::pid_t> left;
         for (const auto& [tid, _] : tasks_) { ::kill(tid, SIGKILL); left.insert(tid); }
         for (const auto& r : ready_) ::ptrace(PTRACE_CONT, r.tid, 0, SIGKILL);     // (stops already taken)
-        while (!left.empty()) {
+        for (int quiet = 0; !left.empty() && quiet < 100;) {
             int st = 0;
-            const ::pid_t w = ::waitpid(-1, &st, __WALL);
+            const ::pid_t w = wait_within(-1, st, std::chrono::milliseconds{50});
             if (w < 0) { if (errno == EINTR) continue; break; }
+            if (w == 0) {
+                ++quiet;
+                std::erase_if(left, [](::pid_t t) {
+                    if (::kill(t, 0) != 0) return true;       // (reaped before)
+                    ::ptrace(PTRACE_CONT, t, 0, SIGKILL);
+                    return false;
+                });
+                continue;
+            }
+            quiet = 0;
             if (WIFSTOPPED(st)) ::ptrace(PTRACE_CONT, w, 0, SIGKILL);
             else left.erase(w);
         }
@@ -4910,9 +4962,8 @@ private:
     // next syscall-ENTRY stop (that same instruction). False if it died.
     bool step_to_entry(::pid_t w) {
         for (;;) {
-            ::ptrace(PTRACE_SYSCALL, w, 0, 0);
             int st = 0;
-            if (::waitpid(w, &st, __WALL) != w) return false;
+            if (!run_alone(w) || !stop_alone(w, st)) return false;
             if (WIFEXITED(st) || WIFSIGNALED(st)) return false;
             if (!WIFSTOPPED(st)) return false;
             if (WSTOPSIG(st) == (SIGTRAP | 0x80)) return true;   // the entry stop
@@ -4934,11 +4985,11 @@ private:
     // SYNCHRONOUS redirect(); safe because path syscalls never block on a
     // sibling. Returns false if the task exited during the syscall.
     bool step_to_exit(::pid_t w) {
-        ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+        if (!run_alone(w)) return false;
         int held_sig = 0;   // a signal that arrived mid-syscall, re-injected after
         for (;;) {
             int st = 0;
-            if (::waitpid(w, &st, __WALL) < 0) return false;
+            if (!stop_alone(w, st)) return false;
             if (WIFEXITED(st) || WIFSIGNALED(st)) {
                 int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
                 if (w == root_pid_) exit_code_ = code;
@@ -5013,7 +5064,7 @@ private:
                 // traced with fork/clone options: the child becomes a tracee;
                 // the parent's event stop is shown once this call returns
                 gt_on_fork_event(w, event, child);
-                ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+                if (!run_alone(w)) return false;
                 continue;
             }
             if (event == PTRACE_EVENT_EXEC) {
@@ -5052,7 +5103,7 @@ private:
             // SIGTRAP (a trap, not a real signal) is swallowed as before.
             int sig = WSTOPSIG(st);
             if ((sig == SIGSEGV || sig == SIGBUS) && ig_fixup_fault(w)) {
-                ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+                if (!run_alone(w)) return false;
                 continue;
             }
             if (sig != SIGTRAP && sig != (SIGTRAP | 0x80) && !is_kick(w, sig) && !init_drops(w, sig) &&
@@ -5061,7 +5112,7 @@ private:
                 trace_fault(w, sig);
                 held_sig = sig;
             }
-            ::ptrace(PTRACE_SYSCALL, w, 0, 0);
+            if (!run_alone(w)) return false;
         }
     }
 

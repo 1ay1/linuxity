@@ -386,7 +386,7 @@ public:
                 if (p == from && is_it(pid, fd)) p = to;
     }
     // A file has another's name since: what was found out about names is old.
-    void name_moved() { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
+    void name_moved() { forget_links(); }
     // Told of every such rename (the in-guest handler has cwds of its own).
     void set_on_move(std::function<void(std::string_view, std::string_view)> f) { on_move_ = std::move(f); }
 
@@ -708,8 +708,6 @@ public:
         return {};
 #else
         if (depth > 40) { link_depth_hit_ = true; return {}; }   // ELOOP: let the host report it
-        // a mount point is no symlink, and asking /proc for itself lists every process
-        if (const Mount* m = deepest(abs); m && m->producer && m->prefix == abs) return {};
         // Asked again and again for the same few names (an exec asks five
         // times for the program, each a readlink per layer). Kept for the
         // span dirlink_cache_ is: until the guest writes anything, the
@@ -718,21 +716,29 @@ public:
         // then it isn't kept. (Kept at depth 0 only, nothing under a link was:
         // on a merged /usr that is every /bin and /lib path, a readlink per
         // layer and component of every exec.)
-        const bool keep = cur_root_.empty() && roots_.empty() && !has_private_mounts();
+        // An answer is one mount namespace's. (With any but the first none was
+        // kept: a Flatpak app, with 115 mounts of its own, paid 0.1 ms and more
+        // for every name it asked about, and GIMP took half a minute to open.)
+        const bool keep = cur_root_.empty() && roots_.empty();
+        const std::uint64_t ns = mt_.selected();
         if (keep) {
             if (physlink_layout_ != layout_version_) {
                 physlink_cache_.clear();
                 physlink_layout_ = layout_version_;
             }
-            if (const auto it = physlink_cache_.find(abs); it != physlink_cache_.end()) return it->second;
+            const Answers& known = physlink_cache_[ns];
+            if (const auto it = known.find(abs); it != known.end()) return it->second;
         }
+        // a mount point is no symlink, and asking /proc for itself lists every process
+        if (const Mount* m = deepest(abs); m && m->producer && m->prefix == abs) return {};
         const bool outer = std::exchange(link_depth_hit_, false);
         std::string out = physical_uncached(abs, depth);
         const bool whole = !link_depth_hit_;
         link_depth_hit_ = link_depth_hit_ || outer;
         if (keep && whole) {
-            if (physlink_cache_.size() > 16384) physlink_cache_.clear();
-            physlink_cache_.emplace(abs, out);
+            Answers& known = physlink_cache_[ns];
+            if (known.size() > 16384) known.clear();
+            known.emplace(abs, out);
         }
         return out;
 #endif
@@ -771,6 +777,24 @@ public:
     //                for, and without O_CREAT there was none: cp over a file
     //                of the image said "File exists".
     enum class WriteIntent { copy_leaf, parents_only, remove, truncate };
+
+    // What a classify for writing is about to do to the tree, as far as its
+    // caller knows: `file`, a plain file is written or made (an open); `none`,
+    // nothing (a mkdir of what is there). Neither makes, moves or removes a
+    // directory or a link, and what is known of those is kept: a program that
+    // writes as it reads (GIMP's start: 5,000 mkdir -p, 20,000 opens) had to
+    // have every name walked again.
+    enum class Writes : std::uint8_t { any, file, none };
+    class Only {
+    public:
+        Only(const FileNamespace& f, Writes w) : f_(f), was_(std::exchange(f.writes_, w)) {}
+        ~Only() { f_.writes_ = was_; }
+        Only(const Only&) = delete;
+        Only& operator=(const Only&) = delete;
+    private:
+        const FileNamespace& f_;
+        Writes was_;
+    };
 
     // Classify an ABSOLUTE, normalized guest path into its realm. For
     // host-backed paths, returns the translated real host path. `for_write`
@@ -935,7 +959,13 @@ public:
             // is where a dir could be replaced by a link). Without the
             // cache this was a readlink per path component on every
             // stat and open.
-            if (for_write) { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
+            // A change is made after this returns, and another process may ask
+            // in between: so the next write of any kind starts afresh too.
+            if (for_write && writes_ != Writes::none) {
+                if (writes_ == Writes::any || unsettled_) forget_links();
+                else ++dirs_version_;
+                unsettled_ = writes_ == Writes::any;
+            }
             std::size_t end = 0;
             bool clean = true;
             bool parent_in_upper = !m->upper.empty() && rel.find('/') == std::string_view::npos;
@@ -1036,7 +1066,7 @@ public:
                 // The walk above cached the parents as they were, absent from
                 // upper; they are there now. Kept, that said a name just made
                 // in one didn't exist: `mkdir -p /var/a/b` failed on its own a.
-                if (!parents_in_upper) { dirlink_cache_.clear(); physlink_cache_.clear(); ++dirs_version_; }
+                if (!parents_in_upper) forget_links();
                 for (const auto& [tail, real] : widened)
                     if (tail <= abs.size())
                         meta_.set_mode(std::string{abs.substr(0, abs.size() - tail)}, real);
@@ -1929,17 +1959,18 @@ private:
         if (cut == 0 || cut == std::string::npos) return abs;
         const std::string dir = abs.substr(0, cut);
         // as physlink_cache_, whose answers this is made of
-        if (!cur_root_.empty() || !roots_.empty() || has_private_mounts()) return joined(canonical(dir), abs, cut);
-        if (realdir_ver_ != dirs_version_ || realdir_layout_ != layout_version_) {
+        if (!cur_root_.empty() || !roots_.empty()) return joined(canonical(dir), abs, cut);
+        if (realdir_ver_ != tree_version_ || realdir_layout_ != layout_version_) {
             realdir_cache_.clear();
-            realdir_ver_ = dirs_version_;
+            realdir_ver_ = tree_version_;
             realdir_layout_ = layout_version_;
         }
-        auto it = realdir_cache_.find(dir);
-        if (it == realdir_cache_.end()) {
+        Answers& known = realdir_cache_[mt_.selected()];
+        auto it = known.find(dir);
+        if (it == known.end()) {
             std::string real = canonical(dir);
-            if (realdir_cache_.size() > 16384) realdir_cache_.clear();
-            it = realdir_cache_.emplace(dir, std::move(real)).first;
+            if (known.size() > 16384) known.clear();
+            it = known.emplace(dir, std::move(real)).first;
         }
         return it->second == dir ? abs : joined(it->second, abs, cut);
     }
@@ -2589,8 +2620,9 @@ private:
     // guest path + the mount's dirs); cleared on any write
     struct DirProbe { Probe first; std::string second; bool third; };
     mutable std::unordered_map<std::string, DirProbe> dirlink_cache_;
-    // guest path -> what physical_if_symlink says of it
-    mutable std::unordered_map<std::string, std::string> physlink_cache_;
+    // by mount namespace: guest path -> what physical_if_symlink says of it
+    using Answers = std::unordered_map<std::string, std::string>;
+    mutable std::unordered_map<std::uint64_t, Answers> physlink_cache_;
     mutable bool link_depth_hit_{false};   // physical_if_symlink ran out of depth on the way
     mutable std::uint64_t physlink_layout_{~0ull};
     // see ReadPin
@@ -2667,6 +2699,8 @@ public:
     }
     // Bumped on every write: a directory may have become a symlink.
     [[nodiscard]] std::uint64_t dirs_version() const noexcept { return dirs_version_; }
+    // Bumped when a directory or a link may be another, or differ (see Writes).
+    [[nodiscard]] std::uint64_t tree_version() const noexcept { return tree_version_; }
     // Paths whited out from now on (the in-guest handler must leave them alone).
     void set_whiteout_log(std::vector<std::string>* log) { whiteout_log_ = log; }
     template <class F> void for_each_whiteout(F&& f) const { for (const auto& w : whiteouts_) f(w); }
@@ -2683,10 +2717,18 @@ private:
     std::function<void(std::string_view, bool)> on_clean_dir_;
     std::function<void(std::int32_t, int, bool)> on_fd_change_;
     mutable std::uint64_t layout_version_{0};
-    mutable std::uint64_t dirs_version_{0};
+    mutable std::uint64_t dirs_version_{0}, tree_version_{0};
+    mutable Writes writes_{Writes::any};
+    mutable bool unsettled_{false};
+    void forget_links() const {
+        dirlink_cache_.clear();
+        physlink_cache_.clear();
+        ++dirs_version_;
+        ++tree_version_;
+    }
     bool host_owners_{false};
     const void* keyed_for_{nullptr};   // whose record_key meta_ calls
-    mutable std::unordered_map<std::string, std::string> realdir_cache_;
+    mutable std::unordered_map<std::uint64_t, Answers> realdir_cache_;     // (by mount namespace)
     mutable std::uint64_t realdir_ver_{0}, realdir_layout_{0};
     std::vector<std::string>* whiteout_log_{nullptr};
     // Per-process current directory (see set_current_pid/inherit_cwd). cur_pid_

@@ -297,6 +297,10 @@ if(CMAKE_SYSTEM_NAME IN_LIST LX_PTRACE_HOSTS)
     add_test(NAME mount_prop
              COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; bash ${CMAKE_CURRENT_SOURCE_DIR}/mount_prop.sh $<TARGET_FILE:linuxity> \"$LINUXITY_TEST_ROOT\"")
     set_tests_properties(mount_prop PROPERTIES SKIP_RETURN_CODE 77)
+    # a name means what it does in the mount namespace of whoever asks
+    add_test(NAME mount_names
+             COMMAND sh -c "[ -n \"$LINUXITY_TEST_ROOT\" ] || exit 77; exec $<TARGET_FILE:linuxity> --quiet --root \"$LINUXITY_TEST_ROOT\" --bind ${CMAKE_CURRENT_SOURCE_DIR}:/mnt /bin/sh /mnt/mount_names_guest.sh")
+    set_tests_properties(mount_names PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()
 
 # The macOS hypervisor backend. Needs the Hypervisor framework and -- because

@@ -2714,11 +2714,13 @@ private:
     // image's /root is 0700, root-owned; the upper keeps guest modes). The
     // host lets linuxity in regardless, so an ordinary user is stopped here.
     // Binds of host folders keep their host behaviour. Mode and owner are
-    // cached until any write (dirs_version): this runs per path component.
+    // cached until a directory may differ (tree_version), a mount does or
+    // somebody in another mount namespace asks: this runs per path component.
     [[nodiscard]] bool image_dir_closed(const std::string& dir) {
-        if (closed_dirs_ver_ != k_.files().dirs_version()) {
+        const std::array<std::uint64_t, 3> now{k_.files().tree_version(), k_.files().layout_version(), k_.files().current_mnt_ns()};
+        if (closed_dirs_ver_ != now) {
             closed_dirs_.clear();
-            closed_dirs_ver_ = k_.files().dirs_version();
+            closed_dirs_ver_ = now;
         }
         auto it = closed_dirs_.find(dir);
         if (it == closed_dirs_.end()) {
@@ -2744,7 +2746,7 @@ private:
     }
     struct DirBits { bool closed{false}; std::uint32_t mode{0}, uid{0}, gid{0}; };
     std::unordered_map<std::string, DirBits> closed_dirs_;
-    std::uint64_t closed_dirs_ver_{~0ull};
+    std::array<std::uint64_t, 3> closed_dirs_ver_{~0ull, ~0ull, ~0ull};
 
     // Lexically normalizing "."/".." DROPS the requirement that whatever
     // came before them exists. The kernel WALKS a path, so "gone/.." fails at
@@ -3452,7 +3454,11 @@ private:
         if (for_write && before.exists &&
             ((flags & 3u) != 0 || wire::has(flags, wire::OpenFlag::trunc)) && text_busy(k_.files().canonical(abs)))
             return eno(Errno::etxtbsy);
-        auto pc = k_.files().classify(abs, for_write, /*follow=*/true, open_wi);
+        auto pc = [&] {
+            using Fs = std::remove_cvref_t<decltype(k_.files())>;
+            const typename Fs::Only file{k_.files(), Fs::Writes::file};
+            return k_.files().classify(abs, for_write, /*follow=*/true, open_wi);
+        }();
 #if defined(__linux__)
         // the guest's kernel log, whatever node stat shows for it (a packet
         // pipe handed over through /proc/<pid>/fd -- Linux hosts only)
@@ -6074,7 +6080,11 @@ private:
         // mkdir/mknod: the name is taken if the guest sees it, the image's
         // copy included. Asked before classify, which clears a whiteout.
         const bool create_taken = wi == Wi::parents_only && guest_exists(abs);
-        auto pc = k_.files().classify(abs, /*for_write=*/true, /*follow=*/false, wi);
+        auto pc = [&] {
+            using Fs = std::remove_cvref_t<decltype(k_.files())>;
+            const typename Fs::Only w{k_.files(), create_taken ? Fs::Writes::none : Fs::Writes::any};
+            return k_.files().classify(abs, /*for_write=*/true, /*follow=*/false, wi);
+        }();
         // A "."/".." component was normalized away above, but resolving it
         // traverses its directory, which needs +x there.
         if (dot_traversal_denied(
