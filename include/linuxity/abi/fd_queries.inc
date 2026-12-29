@@ -130,7 +130,75 @@
         return got && !(static_cast<std::uint32_t>(want.ifr_flags ^ have.ifr_flags) & kSettableIff) ? val(0) : fwd();
     }
 
-    // The same over netlink: an RTM_NEWLINK that names an interface and flags
+    // An ioctl that is the host's to answer. Android's rules for apps list the
+    // requests they may make of each kind of file and say EACCES to the rest,
+    // where the kernel would have said it knows no such request; and that is
+    // what a program that tries one is ready for.
+    [[nodiscard]] Outcome host_ioctl(const Regs& r, std::uint64_t request) {
+        if constexpr (requires { mem_.set_ret_now(0); }) {
+            if (!links_hidden()) return fwd();
+            if (auto o = link_ioctl(r, request)) return *std::move(o);
+            switch (request >> 8 & 0xff) {
+                // terminals, input, and what a frame is drawn with (kgsl,
+                // mali, drm, binder, sync files): asked too often to look at
+                // twice, and of files that were opened for them
+                case 0x09: case 0x3e: case 0x45: case 0x54: case 0x62: case 0x64: case 0x80: return fwd();
+                default: break;
+            }
+            GuestCalls gc;
+            gc.steps = {{Sysno::ioctl, {r.arg[0], r.arg[1], r.arg[2], 0, 0, 0}}};
+            gc.before_resume = [this, request](std::int64_t rc) {
+                if (rc == -EACCES) mem_.set_ret_now(request == 0xc020660b /*FS_IOC_FIEMAP*/ ? -EOPNOTSUPP : -ENOTTY);
+            };
+            return gc;
+        }
+        return fwd();
+    }
+
+    // What is this interface (SIOCGIF*), where the host answers only some of
+    // it, and none on a unix socket.
+    [[nodiscard]] std::optional<Outcome> link_ioctl(const Regs& r, std::uint64_t request) {
+        switch (request) {
+            case SIOCGIFNAME: case SIOCGIFCONF: case SIOCGIFFLAGS: case SIOCGIFADDR: case SIOCGIFDSTADDR: case SIOCGIFBRDADDR:
+            case SIOCGIFNETMASK: case SIOCGIFMTU: case SIOCGIFHWADDR: case 0x8942 /*SIOCGIFTXQLEN*/: break;
+            default: return std::nullopt;
+        }
+        const host::net::Fd mine{fetch_guest_fd(static_cast<int>(r.arg[0]))};
+        struct ::stat st{};
+        if (mine.fd < 0 || ::fstat(mine.fd, &st) != 0) return std::nullopt;
+        if (!S_ISSOCK(st.st_mode)) return eno(Errno::enotty);
+        const host::net::Fd s{::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)};
+        if (s.fd < 0) return std::nullopt;
+        if (request == SIOCGIFCONF) {
+            std::array<std::uint64_t, 2> want{};    // ifconf: its length, then where
+            if (!mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{want}))) return eno(Errno::efault);
+            std::array<::ifreq, 64> all{};
+            ::ifconf c{};
+            const auto room = static_cast<std::int32_t>(want[0]);
+            c.ifc_len = want[1] ? std::clamp<int>(room, 0, sizeof all) : 0;
+            c.ifc_req = want[1] ? all.data() : nullptr;
+            if (::ioctl(s.fd, SIOCGIFCONF, &c) != 0) return eno(wire::errno_from_host(errno));
+            if (want[1] && !mem_.copy_out(uaddr(want[1]), std::as_bytes(std::span{all}).first(static_cast<std::size_t>(c.ifc_len))))
+                return eno(Errno::efault);
+            const std::array<std::int32_t, 1> got{c.ifc_len};
+            return mem_.copy_out(uaddr(r.arg[2]), std::as_bytes(std::span{got})) ? val(0) : eno(Errno::efault);
+        }
+        std::array<::ifreq, 1> q{};
+        if (!mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{q}))) return eno(Errno::efault);
+        if (request == SIOCGIFHWADDR) {
+            const auto& v = host::net::view();
+            const auto* l = host::net::link_named(v, std::string_view{q[0].ifr_name, ::strnlen(q[0].ifr_name, IFNAMSIZ)});
+            if (!l) return eno(Errno::enodev);
+            q[0].ifr_hwaddr = {};
+            q[0].ifr_hwaddr.sa_family = l->type;
+            std::memcpy(q[0].ifr_hwaddr.sa_data, l->mac.data(), 6);
+        } else if (::ioctl(s.fd, static_cast<unsigned>(request), q.data()) != 0) {
+            return eno(wire::errno_from_host(errno));
+        }
+        return mem_.copy_out(uaddr(r.arg[2]), std::as_bytes(std::span{q})) ? val(0) : eno(Errno::efault);
+    }
+
+    // Setting flags over netlink: an RTM_NEWLINK that names an interface and flags
     // it has. It goes out as an NLMSG_NOOP, which the kernel only acknowledges.
     [[nodiscard]] std::optional<Outcome> link_as_it_is(const Regs& r) {
         constexpr std::uint16_t kNoop = 1, kNewLink = 16;
@@ -168,6 +236,12 @@
     // guest's root gets as much as anyone may ask for. SO_ATTACH_BPF and
     // SO_DETACH_FILTER: a program of ours (abi/bpf_handlers.inc).
     [[nodiscard]] Outcome do_setsockopt(const Regs& r) {
+        if (r.arg[1] == 270 /*SOL_NETLINK*/) {
+            // An emulated netlink socket takes what the kernel's would, but for
+            // strict checking, which its reader would then rely on.
+            if (!nl_sock(static_cast<int>(r.arg[0]))) return fwd();
+            return r.arg[2] == 12 /*NETLINK_GET_STRICT_CHK*/ ? eno(Errno::enoprotoopt) : val(0);
+        }
         if (r.arg[1] == 1 && (r.arg[2] == 50 /*SO_ATTACH_BPF*/ || r.arg[2] == 27 /*SO_DETACH_FILTER*/)) return bpf_sockopt(r);
         if (r.arg[1] != 1 || (r.arg[2] != 32 && r.arg[2] != 33) || !creds::capable(me(), 12 /*CAP_NET_ADMIN*/)) return fwd();
         return ArgRewrite{2, r.arg[2] == 32 ? 7u : 8u};     // SO_SNDBUF, SO_RCVBUF

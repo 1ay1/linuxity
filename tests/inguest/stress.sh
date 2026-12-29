@@ -91,10 +91,14 @@ EOF
 cc -O1 -pthread -o "$d/t" "$d/t.c" || exit 2
 u=$(mktemp -d)
 rc=0
-# the last with threads that stop between changing an fd and saying so, and
-# more of them than the handler has stacks
-for trap in "" 1 "" late; do
-    late= n=8; [ "$trap" = late ] && trap= late=0x20000000 n=32
+# the last two with threads that stop between changing an fd and saying so, and
+# more of them than the handler has stacks; and that stop just before they
+# change one, so that a number is closed and open again in the wrong order, and leave
+# a listing to the supervisor now and then
+for trap in "" 1 "" late early; do
+    late= n=8
+    [ "$trap" = late ] && trap= late=0x20000000 n=32
+    [ "$trap" = early ] && trap= late=0x10000000 n=32
     LINUXITY_IG_OFF_OPS=$late LINUXITY_TEST_ALL_TRAP=$trap LINUXITY_PROFILE=1 "$L" --quiet --root "$R" --persist "$u" --bind "$d:/fps" /fps/t $n 2>"$d/err" || rc=1
     grep 'linuxity in-guest' "$d/err"
 done

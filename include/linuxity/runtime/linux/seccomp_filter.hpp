@@ -75,6 +75,7 @@
 
 #include "linuxity/abi/wire/fcntl.hpp"
 #include "linuxity/host/mq_broker.hpp"
+#include "linuxity/host/net_links.hpp"
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/runtime/linux/seccomp_arch.hpp"
@@ -390,7 +391,7 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // which is nearly every send. Where the host refuses generic netlink
     // (Android) the fds the emulated nl80211 sockets live in are trapped too;
     // and where it makes no network namespaces, the rtnetlink ones'.
-    bool emulate_genl = std::getenv("LINUXITY_EMULATE_NL80211") != nullptr || !host::host_can_netns();
+    bool emulate_genl = std::getenv("LINUXITY_EMULATE_NL80211") != nullptr || !host::host_can_netns() || host::net::hidden();
     if (!emulate_genl) {
         const int s = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16 /*NETLINK_GENERIC*/);
         if (s >= 0) ::close(s);
@@ -416,8 +417,8 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     // SPEED: nothing up to a number's verdict may read an argument. The kernel
     // (5.11+) works out once which numbers a filter always allows and skips
     // the filter for them, but only if it can decide by number alone.
-    struct To { enum Leaf : std::uint8_t { skip, allow, trace, enosys } leaf{skip}; std::uint8_t n{0}; };
-    constexpr To next{}, allow{To::allow}, trace{To::trace}, enosys{To::enosys};
+    struct To { enum Leaf : std::uint8_t { skip, allow, trace, enosys, enotsup } leaf{skip}; std::uint8_t n{0}; };
+    constexpr To next{}, allow{To::allow}, trace{To::trace}, enosys{To::enosys}, enotsup{To::enotsup};
     const auto over = [](std::uint8_t n) { return To{To::skip, n}; };   // past the next n statements
     std::vector<sock_filter> f;
     struct Fix { std::size_t at; To yes, no; };
@@ -479,9 +480,11 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     test(BPF_JEQ, 10 /*WAKE_BITSET*/, allow, trace);
     // UNTRAPPED(setsockopt,54): trapped here by argument, only SOL_SOCKET's
     // SO_SNDBUFFORCE and SO_RCVBUFFORCE, which take host privilege, and
-    // SO_ATTACH_BPF and SO_DETACH_FILTER, for a program of linuxity's own.
-    test(BPF_JEQ, num(abi::Sysno::setsockopt), next, over(7));
+    // SO_ATTACH_BPF and SO_DETACH_FILTER, for a program of linuxity's own; and
+    // SOL_NETLINK's, where netlink sockets are emulated.
+    test(BPF_JEQ, num(abi::Sysno::setsockopt), next, over(8));
     load(arg(1));
+    test(BPF_JEQ, 270, emulate_genl ? trace : allow, next);
     test(BPF_JEQ, 1, next, allow);
     load(arg(2));
     test(BPF_JEQ, 32, trace, next);
@@ -582,7 +585,9 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     load(arg(1));
     f.push_back(BPF_STMT(BPF_ALU | BPF_RSH | BPF_K, 8));
     f.push_back(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xff));
-    test(BPF_JEQ, 0x94, allow, trace);
+    // Where the host lets nobody make them (Android) the answer is the one of
+    // a file system that can't share blocks.
+    test(BPF_JEQ, 0x94, host::net::clone_refused() ? enotsup : allow, trace);
     // UNTRAPPED(pread64,17): trapped here by argument, offset 0 only: that is
     // how a monitor rereads a kept-open /proc file, which linuxity must
     // regenerate. Every other pread (databases, linkers) stays native.
@@ -617,6 +622,8 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
     ret(SECCOMP_RET_TRACE);
     const std::size_t at_enosys = f.size();
     ret(SECCOMP_RET_ERRNO | 38u);
+    const std::size_t at_enotsup = f.size();
+    ret(SECCOMP_RET_ERRNO | 95u);
 
     for (const Fix& x : fixes) {
         const auto dist = [&](To t) -> std::size_t {
@@ -624,6 +631,7 @@ inline constexpr std::uint32_t kSelfStopMark = 0x6c785354;
                 case To::allow:  return at_allow - x.at - 1;
                 case To::trace:  return at_trace - x.at - 1;
                 case To::enosys: return at_enosys - x.at - 1;
+                case To::enotsup: return at_enotsup - x.at - 1;
                 case To::skip:   break;
             }
             return t.n;

@@ -344,7 +344,7 @@ public:
         auto it = ig_regions_.find(tg);
         if (it == ig_regions_.end() || !it->second.base) return;
         ig_mark_bound(it->second, fd);
-        ig_write_fd(it->second.base, fd, ig_entry_for(k, fd, gp, gpid_of(tg)));
+        ig_note_at(it->second, fd, ig_write_fd(it->second.base, fd, ig_entry_for(k, fd, gp, gpid_of(tg))));
     }
 
     void ig_report() {
@@ -1159,22 +1159,23 @@ private:
     }
     bool ig_uts_ok_{false};
 
-    // Seqlock write of one entry into the current task's memory.
-    void ig_write_fd(std::uint64_t base, int fd, lx_ig_fd e) {
-        if (fd < 0 || fd >= static_cast<int>(LX_IG_FDS)) return;
+    // Seqlock write of one entry into the current task's memory. What an
+    // event that left it so would say (lx_ig_ev.at), 0 if it wasn't written.
+    std::uint32_t ig_write_fd(std::uint64_t base, int fd, lx_ig_fd e) {
+        if (fd < 0 || fd >= static_cast<int>(LX_IG_FDS)) return 0;
         if (ig_mailing_) {
-            if (ig_mail_.n_fds == LX_IG_MAIL_FDS) { ig_mail_full_ = true; return; }
+            if (ig_mail_.n_fds == LX_IG_MAIL_FDS) { ig_mail_full_ = true; return 0; }
             e.flags |= LX_IG_FD_BYSUP;
             e.seq = static_cast<std::uint32_t>(fd);
             ig_mail_.fds[ig_mail_.n_fds++] = e;
-            return;
+            return 0;
         }
         const std::uint64_t at = base + LX_IG_FDMAP_OFF + static_cast<std::uint64_t>(fd) * sizeof(lx_ig_fd);
         std::uint32_t seq = 0;
-        if (!ig_get(cur_, at, seq)) return;
+        if (!ig_get(cur_, at, seq)) return 0;
         // even: nobody is writing it (the task is stopped, and a blob writer
         // in another thread would be mid-call: then leave the entry to it)
-        if (seq & 1) return;
+        if (seq & 1) return 0;
         e.flags |= LX_IG_FD_BYSUP;
 #if defined(__x86_64__)
         // One call: the kernel copies the pieces in order, and on this arch
@@ -1189,16 +1190,22 @@ private:
                          {reinterpret_cast<void*>(at), sizeof even}};
         (void)::process_vm_writev(cur_, lv, 3, rv, 3, 0);
 #else
-        if (!ig_put(cur_, at, seq + 1)) return;
+        if (!ig_put(cur_, at, seq + 1)) return 0;
         e.seq = seq + 1;
         ::iovec lb{reinterpret_cast<char*>(&e) + sizeof e.seq, sizeof e - sizeof e.seq};
         ::iovec rb{reinterpret_cast<void*>(at + sizeof e.seq), sizeof e - sizeof e.seq};
         (void)::process_vm_writev(cur_, &lb, 1, &rb, 1, 0);
         (void)ig_put(cur_, at, seq + 2);
 #endif
+        return (seq + 2) | 1u;
+    }
+    static void ig_note_at(inguest::Region& reg, int fd, std::uint32_t at) {
+        if (!at) return;
+        if (reg.fd_at.empty()) reg.fd_at.resize(LX_IG_FDS);
+        reg.fd_at[static_cast<std::size_t>(fd)] = at;
     }
     void ig_clear_fd(inguest::Region& reg, int fd) {
-        if (reg.base) ig_write_fd(reg.base, fd, lx_ig_fd{});
+        if (reg.base) ig_note_at(reg, fd, ig_write_fd(reg.base, fd, lx_ig_fd{}));
     }
     // The current task's descriptor `fd` is being closed by the kernel with
     // no call for it (an io_uring entry): as for a trapped close.
@@ -1212,7 +1219,7 @@ private:
     void ig_clear_range(inguest::Region& reg, std::uint64_t lo, std::uint64_t hi) {
         if (!reg.base) return;
         for (std::uint64_t fd = lo; fd <= hi && fd < LX_IG_FDS; ++fd)
-            ig_write_fd(reg.base, static_cast<int>(fd), lx_ig_fd{});
+            ig_clear_fd(reg, static_cast<int>(fd));
     }
 
     // What fd map entry fd `fd` (bound to guest path `gp`) gets: a host
@@ -1294,9 +1301,12 @@ private:
         reg.fd_mark[fd] = wr;
     }
 
-    // Was blob event `idx` for fd `fd` reserved before the dispatcher's own
-    // last (un)bind of that fd?
-    static bool ig_older(const inguest::Region& reg, int fd, std::uint32_t idx) {
+    // Does blob event `idx` say something older of fd `fd` than what is on
+    // record? By what the entry was when each was done; where that isn't
+    // known, was it reserved before the dispatcher's own last (un)bind?
+    static bool ig_older(const inguest::Region& reg, int fd, std::uint32_t idx, std::uint32_t at) {
+        if (at && !reg.fd_at.empty())
+            if (const std::uint32_t last = reg.fd_at[static_cast<std::size_t>(fd)]) return static_cast<std::int32_t>(at - last) <= 0;
         auto it = reg.fd_mark.find(fd);
         return it != reg.fd_mark.end() && static_cast<std::int32_t>(idx - it->second) < 0;
     }
@@ -1379,7 +1389,11 @@ private:
         for (std::uint32_t i = rd; all && i - rd < n; ++i)
             if (const lx_ig_ev& ev = ig_evs_[i - rd]; ev.op != LX_IG_EV_NOOP && ev.op != LX_IG_EV_CHDIR && ev.fd >= 0 && ev.fd < static_cast<int>(LX_IG_FDS)) {
                 auto& last = ig_last_[static_cast<std::size_t>(ev.fd)];
-                if (last) ig_again_.set(static_cast<std::size_t>(ev.fd));
+                if (last) {
+                    ig_again_.set(static_cast<std::size_t>(ev.fd));
+                    const std::uint32_t was = ig_evs_[last - 1u].at;
+                    if (was && ev.at && static_cast<std::int32_t>(ev.at - was) < 0) continue;
+                }
                 last = static_cast<std::uint16_t>(i - rd + 1);
             }
         for (std::uint32_t i = rd; i - rd < n; ++i) {
@@ -1395,7 +1409,8 @@ private:
             if (ev.op == LX_IG_EV_NOOP || ev.op == LX_IG_EV_CHDIR || ev.fd < 0 || ev.fd >= static_cast<int>(LX_IG_FDS)) continue;
             if (ev.op == LX_IG_EV_CLOSE) dropped[static_cast<std::size_t>(ev.fd) / 64] |= std::uint64_t{1} << (ev.fd % 64);
             if (all && ig_last_[static_cast<std::size_t>(ev.fd)] != i - rd + 1) continue;
-            if (ig_older(reg, ev.fd, i)) continue;   // the dispatcher rebound it since, or it is done
+            if (ig_older(reg, ev.fd, i, ev.at)) continue;   // it was rebound since, or it is done
+            ig_note_at(reg, ev.fd, ev.at);
             if (!whole) reg.fd_mark[ev.fd] = i + 1;
             if (ev.op == LX_IG_EV_CLOSE) {
                 fs.apply_guest_fd(g, ev.fd, nullptr, false);
@@ -1407,7 +1422,8 @@ private:
             // the decision to list natively, for an fd the dispatcher already
             // has bound to this path: drop just its unbuilt stream (not where
             // it was closed in between: that is a listing from the start)
-            const bool same = !ig_again_.test(static_cast<std::size_t>(ev.fd)) && fs.path_of_fd_in(g, ev.fd) == p &&
+            // (nor where a close may still be to come: all)
+            const bool same = (all || !lazy) && !ig_again_.test(static_cast<std::size_t>(ev.fd)) && fs.path_of_fd_in(g, ev.fd) == p &&
                               (fs.dir_state_in(g, ev.fd) != 0) == lazy;
             if (!same) fs.apply_guest_fd(g, ev.fd, &p, lazy);
         }
@@ -1728,6 +1744,7 @@ private:
     // its slot. Then seed the fd map from what the dispatcher knows.
     template <class K, class S>
     bool ig_map_region(inguest::Region& reg, ::pid_t tg, K& k, S& sys) {
+        reg.fd_at.clear();
         using Sn = abi::Sysno;
         const auto blob = inguest::blob();
         const std::string& tpath = ig_table_->path();
@@ -1787,6 +1804,7 @@ private:
     // process's own, and its fd map starts as what the dispatcher knows.
     template <class K, class S>
     void ig_adopt(inguest::Region& reg, ::pid_t tg, std::uint64_t base, K& k, S& sys) {
+        reg.fd_at.clear();
         reg.base = base;
         reg.verified = true;
         reg.owner = true;

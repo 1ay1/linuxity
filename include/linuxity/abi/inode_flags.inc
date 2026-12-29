@@ -112,7 +112,7 @@
         if (fd < 0) return eno(Errno::enotsup);
         struct Close { int fd; ~Close() { ::close(fd); } } done{fd};
         const auto host = [&](unsigned long req, Fsxattr& a) {
-            return ::ioctl(fd, req, &a) == 0 ? Errno::ok : errno == ENOTTY ? Errno::enotsup : wire::errno_from_host(errno);
+            return ::ioctl(fd, req, &a) == 0 ? Errno::ok : errno == ENOTTY || errno == EACCES /*Android's policy*/ ? Errno::enotsup : wire::errno_from_host(errno);
         };
         Fsxattr was{};
         if (const Errno e = host(kFsGetXattr, was); e != Errno::ok) return eno(e);

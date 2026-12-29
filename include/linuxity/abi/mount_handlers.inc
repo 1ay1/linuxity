@@ -137,7 +137,7 @@ private:
             return ok(std::string{p});
         }
         const bool relative = raw.front() != '/' && fd != wire::kAtFdCwd;
-        if (relative && fs.path_of_fd(fd).empty()) return err<std::string>(Errno::ebadf);
+        if (relative && fs.path_of_fd(fd).empty()) return err<std::string>(host_fd_open(fd) ? Errno::enotdir : Errno::ebadf);
         Regs at = r;
         at.arg[0] = dirfd;
         std::string abs = resolve_raw(at, raw, /*at=*/true, follow);

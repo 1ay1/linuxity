@@ -31,6 +31,7 @@
 #pragma once
 
 #include "linuxity/host/dirent_type.hpp"
+#include "linuxity/host/net_links.hpp"
 #include "linuxity/host/stdio.hpp"
 #include "linuxity/host/win_posix.hpp"
 #include "linuxity/kernel/file_namespace.hpp"
@@ -288,7 +289,7 @@ inline std::string net_attr(std::string_view path) {
             "tx_fifo_errors", "collisions", "tx_carrier_errors", "tx_compressed"};
         const auto col = std::find(std::begin(kCols), std::end(kCols), attr);
         if (col == std::end(kCols)) return "0\n";
-        const std::string all = read_text("/proc/net/dev");
+        const std::string all = host::net::hidden() ? host::net::dev_text(host::net::view()) : read_text("/proc/net/dev");
         for (std::size_t b = 0; b < all.size();) {
             const std::size_t nl = std::min(all.find('\n', b), all.size());
             const std::string line = all.substr(b, nl - b);
@@ -306,6 +307,34 @@ inline std::string net_attr(std::string_view path) {
             }
         }
         return "0\n";
+    }
+    if (host::net::hidden()) {
+        const auto& v = host::net::view();
+        const auto* l = host::net::link_named(v, ifname);
+        if (!l) return {};
+        const auto n = [](auto x) { return std::to_string(x) + "\n"; };
+        const auto mac = [](const std::array<std::uint8_t, 6>& m) {
+            char b[24];
+            std::snprintf(b, sizeof b, "%02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+            return std::string{b};
+        };
+        if (attr == "mtu") return n(l->mtu);
+        if (attr == "ifindex" || attr == "iflink") return n(l->index);
+        if (attr == "tx_queue_len") return n(l->qlen);
+        if (attr == "type") return n(l->type);
+        if (attr == "addr_len") return l->has_mac() ? "6\n" : "0\n";
+        if (attr == "address") return l->has_mac() ? mac(l->mac) : "\n";
+        if (attr == "broadcast") return l->type == 1 ? "ff:ff:ff:ff:ff:ff\n" : l->has_mac() ? "00:00:00:00:00:00\n" : "\n";
+        if (attr == "operstate") return std::string{l->operstate()} + "\n";
+        if (attr == "dormant") return "0\n";
+        if (attr == "carrier" && (l->flags & IFF_UP)) return l->flags & IFF_RUNNING ? "1\n" : "0\n";
+        if (attr == "uevent") return "INTERFACE=" + l->name + "\nIFINDEX=" + std::to_string(l->index) + "\n";
+        if (attr == "flags") {
+            char b[16];
+            std::snprintf(b, sizeof b, "0x%x\n", l->flags & 0xffffu & ~static_cast<unsigned>(IFF_RUNNING));
+            return b;
+        }
+        return {};
     }
     const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s < 0) return {};
@@ -845,6 +874,30 @@ make_sysfs(const kernel::MachineSpec& mach) {
         if (abs == "/sys/class/thermal/thermal_zone0/policy") return T("step_wise\n");
 
         // ---- net (loopback only, so a container-y guest is coherent) ----
+#if defined(__linux__)
+        if (host::net::hidden() && (abs.starts_with("/sys/class/net") || abs.starts_with("/sys/devices/virtual/net"))) {
+            std::string_view rest = abs.substr(abs.find("/net") + 4);
+            const auto& v = host::net::view();
+            if (rest.empty()) {
+                std::vector<VirtualDirent> e;
+                for (const auto& l : v.links) e.push_back({l.name, true});
+                return ok(dir(std::move(e)));
+            }
+            const std::string_view name = rest.substr(1, rest.find('/', 1) - 1);
+            if (rest[0] == '/' && host::net::link_named(v, name)) {
+                rest.remove_prefix(1 + name.size());
+                if (rest.empty())
+                    return D({{"addr_len",false},{"address",false},{"broadcast",false},{"carrier",false},{"dormant",false},
+                              {"flags",false},{"ifindex",false},{"iflink",false},{"mtu",false},{"operstate",false},
+                              {"statistics",true},{"tx_queue_len",false},{"type",false},{"uevent",false}});
+                if (rest == "/statistics")
+                    return D({{"collisions",false},{"multicast",false},{"rx_bytes",false},{"rx_dropped",false},{"rx_errors",false},
+                              {"rx_packets",false},{"tx_bytes",false},{"tx_dropped",false},{"tx_errors",false},{"tx_packets",false}});
+                if (auto t = net_attr(abs); !t.empty()) return T(std::move(t));
+                return err<VirtualFile>(Errno::enoent);
+            }
+        }
+#endif
         if (abs == "/sys/class/net" || abs == "/sys/devices/virtual/net")
             return D({{"lo",true}});
         if (abs == "/sys/class/net/lo" || abs == "/sys/devices/virtual/net/lo")
@@ -950,6 +1003,10 @@ make_sysfs(const kernel::MachineSpec& mach) {
         };
         for (const auto& [link, target] : kClassLinks) {
             if (!abs.starts_with(link)) continue;
+#if defined(__linux__)
+            // (all the links are there then, each a directory)
+            if (host::net::hidden() && link.starts_with("/sys/class/net/")) continue;
+#endif
             if (abs.size() == link.size()) {
                 // only while the device is there (hwmon1 needs a HAL)
                 if (auto d = dev(link_dest(link, target)); !d) return d;

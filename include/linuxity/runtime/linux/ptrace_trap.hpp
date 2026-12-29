@@ -33,6 +33,7 @@
 
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include "linuxity/kernel/fuse.hpp"
@@ -308,6 +309,16 @@ public:
         if (pid == 0) {
             if (seccomp_pipe[0] >= 0) ::close(seccomp_pipe[0]);
             short_slice(kGuestSliceNs, /*own=*/false);
+#if defined(__ANDROID__)
+            // A login has 1024 files to begin with, and what needs more asks.
+            // Android gives an app all it may have, and what goes through
+            // every number there is (closing them before an exec) is at it
+            // for long, or can't select() on what it gets.
+            if (struct ::rlimit l{}; ::getrlimit(RLIMIT_NOFILE, &l) == 0 && l.rlim_cur > 1024) {
+                l.rlim_cur = 1024;
+                (void)::setrlimit(RLIMIT_NOFILE, &l);
+            }
+#endif
             // A fresh process starts with NOTHING blocked. The mask is
             // inherited across fork and survives execve, so whatever the
             // launching shell had set would otherwise become the guest's --

@@ -27,6 +27,12 @@
 #include "linuxity/kernel/machine.hpp"
 #include "linuxity/kernel/process_table.hpp"
 #include "linuxity/kernel/random_ids.hpp"
+#include "linuxity/host/net_links.hpp"
+#if defined(__linux__)
+#include <dirent.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "linuxity/vfs/procnet_synth.hpp"
 
 #include <algorithm>
@@ -401,7 +407,42 @@ inline std::string android_wireless_line() {
     return cache;
 }
 
-inline std::optional<Result<kernel::VirtualFile>> net_view(std::string_view rest, int host_pid = 0) {
+#if defined(__linux__)
+// The sockets the guest's processes have open, asked of each: what the tables
+// of /proc/net say where the host hides them.
+inline std::vector<host::net::Sock> guest_socks(const kernel::ProcessTable& procs) {
+    std::vector<host::net::Sock> out;
+    std::set<std::uint64_t> seen;
+    for (const std::int32_t pid : procs.pids()) {
+        const int host = procs.host_of(pid);
+        const auto* p = procs.find(pid);
+        if (host <= 0 || !p) continue;
+        const std::string dir = "/proc/" + std::to_string(host) + "/fd";
+        DIR* d = ::opendir(dir.c_str());
+        if (!d) continue;
+        const host::net::Fd pidfd{static_cast<int>(::syscall(434 /*pidfd_open*/, host, 0))};
+        while (const dirent* de = ::readdir(d)) {
+            char to[64];
+            const ssize_t n = ::readlink((dir + "/" + de->d_name).c_str(), to, sizeof to - 1);
+            if (n <= 8) continue;
+            to[n] = '\0';
+            unsigned long long inode = 0;
+            if (std::sscanf(to, "socket:[%llu]", &inode) != 1 || !seen.insert(inode).second) continue;
+            const host::net::Fd fd{static_cast<int>(::syscall(438 /*pidfd_getfd*/, pidfd.fd, std::atoi(de->d_name), 0))};
+            if (auto s = fd.fd < 0 ? std::nullopt : host::net::describe(fd.fd)) {
+                s->inode = inode;
+                s->uid = p->uids[1];
+                out.push_back(*s);
+            }
+        }
+        ::closedir(d);
+    }
+    return out;
+}
+#endif
+
+inline std::optional<Result<kernel::VirtualFile>> net_view(const kernel::ProcessTable& procs, std::string_view rest, int host_pid = 0) {
+    (void)procs;
 #if defined(_WIN32)
     (void)rest;
     (void)host_pid;
@@ -416,6 +457,35 @@ inline std::optional<Result<kernel::VirtualFile>> net_view(std::string_view rest
             return ok(detail::dir_file(std::move(e)));
         }
         if (auto t = procnet::file(rest)) return ok(detail::text_file(std::move(*t)));
+        return err<kernel::VirtualFile>(Errno::enoent);
+    }
+#endif
+#if defined(__linux__)
+    // One the host won't let us read (Android): what it says some other way.
+    static const bool unread = std::getenv("LINUXITY_EMULATE_RTNL") || ::access("/proc/net/dev", R_OK) != 0;
+    if (unread && host::net::hidden()) {
+        namespace net = host::net;
+        if (rest.empty()) {
+            std::vector<kernel::VirtualDirent> e;
+            for (const auto f : net::kFiles) e.push_back({std::string{f}, false});
+            e.push_back({"wireless", false});
+            return ok(detail::dir_file(std::move(e)));
+        }
+        const auto T = [](std::string t) { return ok(detail::text_file(std::move(t))); };
+        // (a namespace on paper has its loopback, and no more)
+        static const net::View lo{{kernel::rtnl::loopback()}, nullptr};
+        const bool cut = host_pid > 0;
+        const net::View& v = cut ? lo : net::view();
+        if (rest == "dev") return T(net::dev_text(v));
+        if (rest == "if_inet6") return T(cut ? "" : net::addr6_text(v));
+        if (rest == "route") return T(net::route_text(cut ? net::View{{}, nullptr, 0} : v));
+        if (rest == "ipv6_route") return T(cut ? "" : net::route6_text(v));
+        if (rest == "arp") return T("IP address       HW type     Flags       HW address            Mask     Device\n");
+        if (rest == "wireless")
+            return T("Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n"
+                     " face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n" + android_wireless_line());
+        for (const auto f : net::kFiles)
+            if (rest == f) return T(net::sock_text(rest, guest_socks(procs)));
         return err<kernel::VirtualFile>(Errno::enoent);
     }
 #endif
@@ -695,7 +765,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
 
         // ---- /proc/net: the host's network, which the guest shares ------
         if (abs == "/proc/net" || abs.starts_with("/proc/net/"))
-            if (auto r = net_view(abs.size() > 10 ? abs.substr(10) : std::string_view{},
+            if (auto r = net_view(procs, abs.size() > 10 ? abs.substr(10) : std::string_view{},
                                   procs.net_isolated(procs.reader()) ? procs.host_of(procs.reader()) : 0))
                 return std::move(*r);
 
@@ -1562,7 +1632,7 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
 #endif
             // the process's network namespace
             if (tail == "net" || tail.starts_with("net/"))
-                if (auto r = net_view(tail.size() > 4 ? std::string_view{tail}.substr(4) : std::string_view{},
+                if (auto r = net_view(procs, tail.size() > 4 ? std::string_view{tail}.substr(4) : std::string_view{},
                                       procs.net_isolated(self_tid) ? procs.host_of(self_tid) : 0))
                     return std::move(*r);
             // ---- namespaces: the process's own (syscall.hpp sends a process

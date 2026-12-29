@@ -496,7 +496,9 @@ static int fd_host(const struct env* e, long fd, struct lx_ig_fd* ent, struct ks
     return 0;
 }
 
-static int fd_write(const struct env* e, long fd, const struct lx_ig_fd* src) {
+/* src->seq gets what its event is to say (lx_ig_ev.at). */
+static int fd_write(const struct env* e, long fd, struct lx_ig_fd* src) {
+    src->seq = 0;
     if (fd < 0 || fd >= (long)LX_IG_FDS) return -1;
     struct lx_ig_fd* ent = &e->fds[fd];
     uint32_t s = load_acq(&ent->seq);
@@ -516,6 +518,7 @@ static int fd_write(const struct env* e, long fd, const struct lx_ig_fd* src) {
         ent->path[src->len] = 0;
     }
     __atomic_store_n(&ent->seq, s + 2, __ATOMIC_RELEASE);
+    src->seq = (s + 2) | 1;
     return 0;
 }
 
@@ -523,14 +526,15 @@ static int fd_write(const struct env* e, long fd, const struct lx_ig_fd* src) {
    in what the page says of the supervisor's (which hears of it by an event,
    and may be long in reading that: a shell's every redirect would be left to
    it, for the one before). To follow: a CLOSE event, or fd_restore. */
-static void fd_clear(const struct env* e, long fd) {
+static uint32_t fd_clear(const struct env* e, long fd) {
     struct lx_ig_fd z;
     zero(&z, sizeof z);
     (void)fd_write(e, fd, &z);
     if (fd >= 0 && fd < (long)LX_IG_FDS)
         __atomic_fetch_and(&e->p->held[fd / 64], ~((uint64_t)1 << (fd % 64)), __ATOMIC_ACQ_REL);
+    return z.seq;
 }
-static void fd_restore(const struct env* e, long fd, const struct lx_ig_fd* was) {
+static void fd_restore(const struct env* e, long fd, struct lx_ig_fd* was) {
     __atomic_fetch_or(&e->p->held[fd / 64], (uint64_t)1 << (fd % 64), __ATOMIC_ACQ_REL);
     (void)fd_write(e, fd, was);
 }
@@ -548,7 +552,7 @@ static int fd_plain(const struct env* e, long fd, const struct lx_ig_fd* ent) {
    done; commit after (a NOOP when the action didn't happen). No signal
    handler runs in between (struct lx_ig_crit), so none that never returns
    can leave a slot unfinished and stall every later event. */
-struct evh { long idx; };
+struct evh { long idx; uint32_t at; };   /* at: a CLOSE's, from fd_clear */
 static int ev_reserve(const struct env* e, struct evh* h) {
     for (;;) {
         uint32_t w = load_acq(&e->p->ev_wr);
@@ -556,6 +560,11 @@ static int ev_reserve(const struct env* e, struct evh* h) {
         if (w - r >= LX_IG_EVENTS) return -1;
         if (__atomic_compare_exchange_n(&e->p->ev_wr, &w, w + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             h->idx = (long)w;
+            h->at = 0;
+            if (__builtin_expect(e->t->off_ops >> 28 & 1, 0) && w % 16 == 0) {   /* tests: or here */
+                const uint64_t ts[2] = {0, 2000000};
+                (void)sys(e, NR_nanosleep, (long)ts, 0, 0, 0);
+            }
             return 0;
         }
     }
@@ -568,6 +577,7 @@ static void ev_commit(const struct env* e, const struct evh* h, long tg, uint8_t
     ev->fd = (int32_t)fd;
     ev->flags = now ? now->flags : 0;
     ev->len = now ? now->len : 0;
+    ev->at = now ? now->seq : h->at;
     if (now && now->len < LX_IG_FD_PATH) move(ev->path, now->path, now->len);
     if (__builtin_expect(e->t->off_ops >> 29 & 1, 0) && idx % 64 == 0) {   /* tests: off the CPU right here */
         const uint64_t ts[2] = {0, 100000000};
@@ -2525,7 +2535,7 @@ static long do_close(const struct env* e, uint64_t* f) {
     if (ev_reserve(e, &ev) != 0) return FALLBACK;
     /* clear first: once the kernel frees the number, another thread's open
        may get it and its entry must not be wiped by ours */
-    fd_clear(e, fd);
+    ev.at = fd_clear(e, fd);
     /* the slot may already be another fd's: union_alloc took it once the
        entry above was cleared */
     if ((ent.flags & LX_IG_FD_UNION) && ent.ref && ent.ref <= LX_IG_UNIONS) {
@@ -2566,7 +2576,7 @@ static long do_dup(const struct env* e, uint64_t* f, long nr) {
                 (te.flags & (LX_IG_FD_STREAM | LX_IG_FD_UNION)))
                 return FALLBACK;
             if (ev_reserve(e, &ev) != 0) return FALLBACK;
-            fd_clear(e, target);
+            ev.at = fd_clear(e, target);
             const long rc = sys(e, nr, src, (long)ARG(f, 1), (long)ARG(f, 2), 0);
             if (rc < 0) {
                 /* nothing happened (a bad src): the target is what it was */
@@ -2591,7 +2601,7 @@ static long do_dup(const struct env* e, uint64_t* f, long nr) {
         }
         /* the number still has a record (of an fd closed where nobody
            saw): have the supervisor drop it */
-        fd_clear(e, fd);
+        ev.at = fd_clear(e, fd);
         ev_commit(e, &ev, tg, LX_IG_EV_CLOSE, fd, 0);
         return fd;
     }
@@ -3309,7 +3319,7 @@ static long work(void* arg) {
     else if (nr == NR_dup || nr == NR_dup2 || nr == NR_dup3 || nr == NR_fcntl)
         r = off & 64 ? FALLBACK : do_dup(e, c->frame, nr);
     else if (nr == NR_getdents64)
-        r = off & 128 ? FALLBACK : do_getdents(e, c->frame);
+        r = off & 128 || ((off >> 28 & 1) && load_acq(&e->p->ev_wr) % 4 == 0) ? FALLBACK : do_getdents(e, c->frame);
     else if (nr == NR_lseek)
         r = off & 256 ? FALLBACK : do_lseek(e, c->frame);
     else if (nr == NR_getpid || nr == NR_getuid || nr == NR_geteuid || nr == NR_getgid ||

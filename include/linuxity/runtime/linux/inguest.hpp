@@ -105,6 +105,8 @@ struct Region {
     std::uint32_t calls{0};          // handled calls trapped before a region exists
     // per fd: the blob's event counter when the dispatcher last (un)bound it
     std::unordered_map<int, std::uint32_t> fd_mark;
+    // and the fd map entry's seq as of the last (un)bind applied (lx_ig_ev.at; 0: not known)
+    std::vector<std::uint32_t> fd_at;
     // stub pages near patched code, by 64K-aligned window
     std::map<std::uint64_t, std::uint64_t> near;   // window -> page base
     std::map<std::uint64_t, std::uint32_t> used;   // page base -> slots used

@@ -246,14 +246,17 @@ struct lx_ig_table {
 
 /* An fd the blob changed, for the supervisor to replay into its table in
    reservation order. Carries what the fd became, so a later reuse of the
-   number by another thread can't be mistaken for it. */
+   number by another thread can't be mistaken for it. A slot is reserved
+   before the call is made, so an open that got the number a close in another
+   thread had just freed may come before that close: of two about one fd the
+   later is the one whose `at` is. */
 struct lx_ig_ev {
     uint32_t seq;   /* = index + 1 once the entry is complete */
     uint8_t  op;    /* OPEN: fd is now path; CLOSE: fd is gone; CHDIR: see stats.cwds */
     uint8_t  flags; /* the fd map flags it got */
     uint16_t len;
     int32_t  fd;
-    uint32_t pad;
+    uint32_t at;    /* the fd map entry's seq as this left it, | 1 (0: not known) */
     char path[LX_IG_FD_PATH];
 };
 enum { LX_IG_EV_NOOP = 0, LX_IG_EV_OPEN = 1, LX_IG_EV_CLOSE = 2, LX_IG_EV_DUP = 3, LX_IG_EV_CHDIR = 4 };

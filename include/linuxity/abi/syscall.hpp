@@ -19,7 +19,7 @@
 #endif
 #include "linuxity/kernel/file_namespace.hpp"
 #include "linuxity/kernel/machine.hpp"
-#include "linuxity/kernel/lo_netlink.hpp"
+#include "linuxity/kernel/rtnl.hpp"
 #include "linuxity/kernel/nl80211.hpp"
 #include "linuxity/kernel/resolver.hpp"
 #include "linuxity/kernel/process_table.hpp"
@@ -90,6 +90,7 @@
 #include "linuxity/host/fd_link.hpp"
 #include "linuxity/host/dev_full.hpp"
 #include "linuxity/host/long_path.hpp"
+#include "linuxity/host/net_links.hpp"
 #include "linuxity/host/real_netns.hpp"
 #include "linuxity/host/packet_socket.hpp"
 #include "linuxity/host/unix_diag.hpp"
@@ -1291,9 +1292,15 @@ private:
             //    arg2 = socklen.
             case Sysno::bind:
                 // (an emulated netlink socket has its address)
-                if (!nl_socks_.empty() && nl_socks_.count(socket_inode(static_cast<int>(r.arg[0])))) return val(0);
+                if (NlSock* const nl = nl_sock(static_cast<int>(r.arg[0]))) {
+                    std::array<std::uint32_t, 3> sa{};      // family, port, groups
+                    if (r.arg[2] >= sizeof sa && !mem_.copy_in(uaddr(r.arg[1]), std::as_writable_bytes(std::span{sa}))) return eno(Errno::efault);
+                    if (sa[1]) nl->port = sa[1];
+                    return val(0);
+                }
                 return do_sockaddr_un(r, /*for_bind=*/true);
             case Sysno::connect:
+                if (nl_sock(static_cast<int>(r.arg[0]))) return val(0);
                 if (dns_redirect(r.arg[1], r.arg[2])) return fwd();
                 return do_connect_un(r);
 
@@ -5427,10 +5434,13 @@ private:
         // local datagram socket the guest binds to a private abstract name,
         // whose nl80211 requests we answer (see nl_answer).
         // The same for rtnetlink in a network namespace on paper: it is about
-        // a loopback interface that isn't there (see lo_netlink.hpp).
-        const bool paper_route = r.arg[0] == kAfNetlink && r.arg[2] == 0 && k_.procs().net_isolated(ids().pid) &&
-                                 !host::host_can_netns();
-        if (paper_route || (r.arg[0] == kAfNetlink && r.arg[2] == kNetlinkGeneric && host_refuses_genl())) {
+        // a loopback interface that isn't there; and where the host keeps its
+        // links to itself, which are described from what it does tell (see
+        // rtnl.hpp and host/net_links.hpp).
+        const bool rtnl = r.arg[0] == kAfNetlink && r.arg[2] == 0;
+        const bool paper_route = rtnl && k_.procs().net_isolated(ids().pid) && !host::host_can_netns();
+        const bool told_route = rtnl && !paper_route && links_hidden();
+        if (paper_route || told_route || (r.arg[0] == kAfNetlink && r.arg[2] == kNetlinkGeneric && host_refuses_genl())) {
             constexpr std::uint64_t kAfUnix = 1, kDgram = 2, kKeepFlags = 0x80800;  // CLOEXEC|NONBLOCK
             const std::string name = "lx-nl-" + std::to_string(::getpid()) + "-" +
                                      std::to_string(++nl_seq_);
@@ -5450,10 +5460,12 @@ private:
                         {Sysno::fcntl, {GuestCalls::prev_of(0), dupcmd, kNlFdLo, 0, 0, 0}},
                         {Sysno::close, {GuestCalls::prev_of(0), 0, 0, 0, 0, 0}}};
             gc.result_of = 2;
-            gc.done = [this, name, paper_route](std::int64_t fd) {
+            gc.done = [this, name, kind = paper_route ? NlSock::paper : told_route ? NlSock::links : NlSock::generic,
+                       port = static_cast<std::uint32_t>(k_.procs().view_pid(ids().pid))](std::int64_t fd) {
                 if (fd < 0) return;
+                if (nl_socks_.size() >= 64) forget_closed_nl();
                 if (const std::uint64_t ino = socket_inode(static_cast<int>(fd)))
-                    nl_socks_[ino] = {name, paper_route};
+                    nl_socks_[ino] = {name, kind, port};
             };
             return gc;
         }
@@ -8727,7 +8739,11 @@ private:
                 return v;
             }
             default:
+#if defined(__linux__)
+                return host_ioctl(r, request);
+#else
                 return fwd();   // real host tty/device ioctl
+#endif
         }
     }
 
@@ -9692,27 +9708,45 @@ public:
     // on it and report the request sent. nullopt = not one of ours.
     [[nodiscard]] std::optional<Outcome> nl_answer(int fd, UAddr buf, std::size_t len) {
 #if defined(__linux__)
-        if (nl_socks_.empty()) return std::nullopt;
-        const auto it = nl_socks_.find(socket_inode(fd));
-        if (it == nl_socks_.end()) return std::nullopt;
+        const NlSock* const nl = nl_sock(fd);
+        if (!nl) return std::nullopt;
         std::vector<std::uint8_t> req(std::min<std::size_t>(len, 65536));
         if (!req.empty() && !mem_.copy_in(buf, std::as_writable_bytes(std::span{req})))
             return eno(Errno::efault);
         const std::string ifname = "wlan0";
-        const std::string& name = it->second.name;
-        const auto port = static_cast<std::uint32_t>(k_.procs().view_pid(ids().pid));
-        const auto reply = it->second.route
-            ? kernel::lo_netlink::answer(req.data(), req.size(), port)
-            : kernel::nl80211::answer(req.data(), req.size(), kernel::nl80211::android_status(), host_ifindex(ifname),
-                                      ifname, port);
+        kernel::rtnl::Bytes reply;
+        std::vector<std::size_t> ends;
+        if (nl->kind == NlSock::generic) {
+            reply = kernel::nl80211::answer(req.data(), req.size(), kernel::nl80211::android_status(), host_ifindex(ifname),
+                                            ifname, nl->port);
+            if (!reply.empty()) ends = {reply.size()};
+        } else {
+            static const kernel::rtnl::View lo{{kernel::rtnl::loopback()}, nullptr};
+            reply = kernel::rtnl::answer(nl->kind == NlSock::paper ? lo : host::net::view(), req.data(), req.size(), nl->port);
+            ends = kernel::rtnl::datagrams(reply);
+        }
         if (!reply.empty()) {
-            if (nl_reply_fd_ < 0) nl_reply_fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (nl_reply_fd_ < 0) {
+                // Readers look where a message is from: twelve bytes, a port of
+                // 0 at the fifth (the kernel's). An abstract name can be that;
+                // what follows it is the groups, which nobody asks about, and
+                // that tells one linuxity's from another's.
+                nl_reply_fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                sockaddr_un from{};
+                from.sun_family = AF_UNIX;
+                const std::uint32_t mine = static_cast<std::uint32_t>(::getpid());
+                std::memcpy(from.sun_path + 6, &mine, sizeof mine);
+                (void)::bind(nl_reply_fd_, reinterpret_cast<const sockaddr*>(&from), 12);
+            }
             sockaddr_un to{};
             to.sun_family = AF_UNIX;
-            std::memcpy(to.sun_path + 1, name.data(), name.size());
-            const auto tl = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
-            (void)::sendto(nl_reply_fd_, reply.data(), reply.size(), MSG_DONTWAIT,
-                           reinterpret_cast<sockaddr*>(&to), tl);
+            std::memcpy(to.sun_path + 1, nl->name.data(), nl->name.size());
+            const auto tl = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + nl->name.size());
+            std::size_t at = 0;
+            for (const std::size_t end : ends) {
+                (void)::sendto(nl_reply_fd_, reply.data() + at, end - at, MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&to), tl);
+                at = end;
+            }
         }
         return val(static_cast<std::int64_t>(len));
 #else
@@ -9779,13 +9813,46 @@ public:
 #endif
     }
 
-    // emulated netlink sockets: socket inode -> its abstract name, and
-    // whether it is rtnetlink (else generic netlink).
+    // emulated netlink sockets: socket inode -> its abstract name, what it
+    // speaks (generic netlink, or rtnetlink about a loopback on paper or the
+    // host's links) and the port it is.
     // They live at fds kNlFdLo..kNlFdHi so the filter can trap their sendto
     // alone (seccomp sees fd numbers, not socket types).
     static constexpr std::uint64_t kNlFdLo = 1008, kNlFdHi = 1023;
-    struct NlSock { std::string name; bool route{false}; };
+    struct NlSock {
+        enum Kind : std::uint8_t { generic, paper, links };
+        std::string name;
+        Kind kind{generic};
+        std::uint32_t port{0};
+    };
     std::unordered_map<std::uint64_t, NlSock> nl_socks_;
+    [[nodiscard]] NlSock* nl_sock(int fd) {
+        if (nl_socks_.empty()) return nullptr;
+        const auto it = nl_socks_.find(socket_inode(fd));
+        return it == nl_socks_.end() ? nullptr : &it->second;
+    }
+    // Those nobody has open any more: their names are gone.
+    void forget_closed_nl() {
+#if defined(__linux__)
+        const int s = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (s < 0) return;
+        std::erase_if(nl_socks_, [s](const auto& e) {
+            sockaddr_un to{};
+            to.sun_family = AF_UNIX;
+            std::memcpy(to.sun_path + 1, e.second.name.data(), e.second.name.size());
+            return ::connect(s, reinterpret_cast<const sockaddr*>(&to),
+                             static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + e.second.name.size())) != 0 && errno == ECONNREFUSED;
+        });
+        ::close(s);
+#endif
+    }
+    [[nodiscard]] static bool links_hidden() {
+#if defined(__linux__)
+        return host::net::hidden();
+#else
+        return false;
+#endif
+    }
     std::uint32_t nl_seq_{0};
     int nl_reply_fd_{-1};
 
@@ -9796,13 +9863,13 @@ public:
         const std::uint64_t ino = socket_inode(static_cast<int>(r.arg[0]));
         if (ino == 0) return fwd();
         // an emulated netlink socket names itself as netlink does
-        if (nl_socks_.count(ino)) {
+        if (const auto nl_at = nl_socks_.find(ino); nl_at != nl_socks_.end()) {
             std::uint32_t cap = 0;
             if (!mem_.copy_in(uaddr(r.arg[2]), std::as_writable_bytes(std::span{&cap, 1})))
                 return eno(Errno::efault);
             std::array<std::uint8_t, 12> nl{};
             nl[0] = 16;                                   // AF_NETLINK
-            const auto pid = peer ? 0u : static_cast<std::uint32_t>(k_.procs().view_pid(ids().pid));
+            const std::uint32_t pid = peer ? 0u : nl_at->second.port;
             std::memcpy(nl.data() + 4, &pid, 4);
             const std::size_t n = std::min<std::size_t>(cap, nl.size());
             if (!mem_.copy_out(uaddr(r.arg[1]), std::as_bytes(std::span{nl.data(), n})) ||
@@ -10946,6 +11013,17 @@ public:
     }
 
     // Is the tracee's fd a regular file or directory on the host?
+    // Is it open at all? (a pipe or a socket has no path of ours)
+    [[nodiscard]] bool host_fd_open([[maybe_unused]] int fd) {
+#if defined(__linux__)
+        if constexpr (requires { mem_.host_tid(); }) {
+            char link[64], to[8];
+            std::snprintf(link, sizeof link, "/proc/%d/fd/%d", mem_.host_tid(), fd);
+            return ::readlink(link, to, sizeof to) > 0 || errno != ENOENT;   // (some the host won't name)
+        }
+#endif
+        return false;
+    }
     [[nodiscard]] bool host_fd_is_file(int fd) {
         if constexpr (!requires { mem_.host_tid(); }) {
             return false;
