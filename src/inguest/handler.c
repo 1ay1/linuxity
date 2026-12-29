@@ -79,6 +79,7 @@ enum {
     NR_vfork = 58, NR_clone3 = 435, NR_nanosleep = 35, NR_chdir = 80, NR_fchdir = 81,
     NR_kill = 62, NR_tkill = 200, NR_tgkill = 234,
     NR_rename = 82, NR_renameat = 264, NR_renameat2 = 316, NR_link = 86, NR_linkat = 265, NR_mmap = 9, NR_rmdir = 84,
+    NR_sched_getaffinity = 204,
 };
 struct kstat {
     uint64_t dev, ino, nlink;
@@ -111,6 +112,7 @@ enum {
     NR_vfork = -11, NR_clone3 = 435, NR_nanosleep = 101, NR_chdir = 49, NR_fchdir = 50,
     NR_kill = 129, NR_tkill = 130, NR_tgkill = 131,
     NR_rename = -12, NR_renameat = 38, NR_renameat2 = 276, NR_link = -13, NR_linkat = 37, NR_mmap = 222, NR_rmdir = -14,
+    NR_sched_getaffinity = 123,
 };
 struct kstat {
     uint64_t dev, ino;
@@ -387,7 +389,8 @@ static uint32_t dev_minor(uint64_t d) { return (uint32_t)((d & 0xffu) | ((d >> 1
 /* The files outside the guest's tree that it is given as they are: the memory
    devices, and the list of filesystems, which every program linked with
    libselinux (sed, ls, cp, tar) reads as it starts. Which one g[0..n) names,
-   + 1, if the supervisor said that it is the host's own (table.host_nodes). */
+   + 1, if the supervisor said that it is the host's own (table.host_nodes), or
+   for the last that it keeps one of its own (table.fs_list). */
 static const uint8_t node_minor[LX_IG_HOST_NODES] = {3, 5, 8, 9, 0};
 static uint32_t host_node(const struct env* e, const char* g, uint32_t n) {
     static const char names[LX_IG_HOST_NODES][20] = {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/proc/filesystems"};
@@ -404,6 +407,17 @@ static uint32_t host_node(const struct env* e, const char* g, uint32_t n) {
 static int is_node(uint32_t node, const struct kstat* st) {
     const uint32_t m = node_minor[node - 1];
     return m ? (st->mode & S_IFMT_) == S_IFCHR_ && st->rdev == (0x100u | m) : (st->mode & S_IFMT_) == S_IFREG_;
+}
+/* The stat of a file the supervisor makes up (synth_hstat() in
+   abi/syscall.hpp), `size` bytes long. */
+static void synth_stat(struct kstat* st, uint64_t size) {
+    zero(st, sizeof *st);
+    st->mode = S_IFREG_ | 0444u;
+    st->ino = 1;
+    st->nlink = 1;
+    st->blksize = 4096;
+    st->size = (int64_t)size;
+    st->blocks = (int64_t)((size + 511) / 512);
 }
 
 static int starts_with(const char* p, uint32_t n, const char* d, uint32_t dn) {
@@ -1327,9 +1341,17 @@ static long do_stat(const struct env* e, uint64_t* f, long nr) {
         struct kstat st;
         uint32_t last;
         uint64_t last_h, gh;
+        if (fd_read(e, dirfd, &ent) == 0 && ent.kind == LX_IG_FD_NAMED && ent.ref == LX_IG_REF_SYNTH) {
+            /* (it is its process's, and that may have become another user's) */
+            if (!load_acq(&e->p->ids_ok) || e->p->euid != 0 || sys(e, NR_fstat, dirfd, (long)&st, 0, 0) != 0 ||
+                st.dev != ent.dev || st.ino != ent.ino) return FALLBACK;
+            synth_stat(&st, 0);
+            return table_unchanged(e) && lx_ig_copy((void*)buf, &st, sizeof st) == 0 ? 0 : FALLBACK;
+        }
         if (fd_node(e, dirfd, &ent, &st) == 0) {
             if (exc_walk(e, ent.path, ent.len, &last, &last_h, &gh) != 0) return FALLBACK;
-            guest_meta(e, ent.path, ent.len, &st);
+            if ((st.mode & S_IFMT_) == S_IFREG_ && e->t->fs_list[0]) synth_stat(&st, (uint64_t)st.size);
+            else guest_meta(e, ent.path, ent.len, &st);
             return table_unchanged(e) && lx_ig_copy((void*)buf, &st, sizeof st) == 0 ? 0 : FALLBACK;
         }
         if (fd_read(e, dirfd, &ent) == 0 && fd_plain(e, dirfd, &ent)) {
@@ -2024,9 +2046,11 @@ static long open_node(const struct env* e, const struct res* r, uint32_t node, l
     struct evh ev;
     if (!table_unchanged(e) || ev_reserve(e, &ev) != 0) return FALLBACK;
     struct kstat st;
-    const long fd = sys(e, NR_openat, AT_FDCWD_, (long)r->g, flags & ~(long)(O_CREAT_ | O_TRUNC_), 0);
+    const int listed = !node_minor[node - 1] && e->t->fs_list[0];
+    if (listed && (flags & O_ACCMODE_)) return FALLBACK;
+    const long fd = sys(e, NR_openat, AT_FDCWD_, listed ? (long)e->t->fs_list : (long)r->g, flags & ~(long)(O_CREAT_ | O_TRUNC_), 0);
     int ok = fd >= 0 && fd < (long)LX_IG_FDS && sys(e, NR_fstat, fd, (long)&st, 0, 0) == 0 && is_node(node, &st);
-    if (ok && r->unpriv) {
+    if (ok && r->unpriv && !listed) {
         const long acc = flags & O_ACCMODE_;
         struct kstat gs = st;
         guest_meta(e, r->g, r->gn, &gs);
@@ -2807,6 +2831,34 @@ static long do_getlimit(const struct env* e, uint64_t* f) {
     return sys(e, NR_prlimit64, 0, (long)res, 0, (long)ARG(f, 3));
 }
 
+static long do_gettid(const struct env* e);
+/* Which CPUs the caller may run on (Rust's start-up asks, by its own id, and
+   nproc): what the kernel has for it, of those the guest is told of. One alone
+   may be the supervisor's doing (runtime/linux/colocate.hpp): then it is what
+   everyone has, while nobody chose for themselves (table.cpus). */
+static long do_getaffinity(const struct env* e, const uint64_t* f) {
+    uint64_t m[LX_IG_CPU_WORDS];
+    const int32_t who = (int32_t)ARG(f, 0);
+    if (who < 0 || (who != 0 && do_gettid(e) != who)) return FALLBACK;
+    const uint32_t n = load_acq(&e->t->n_cpus);
+    if (n == 0 || n > sizeof m * 8) return FALLBACK;
+    const uint64_t bytes = (n + 63) / 64 * 8, cap = (uint32_t)ARG(f, 1);
+    if (cap < bytes || cap % 8) return FALLBACK;
+    zero(m, sizeof m);
+    if (sys(e, NR_sched_getaffinity, 0, sizeof m, (long)m, 0) <= 0) return FALLBACK;
+    uint64_t rest = 0, any = 0;
+    int one = 0;
+    for (uint32_t i = 0; i < LX_IG_CPU_WORDS; ++i)
+        if (m[i]) { one = !rest && !(m[i] & (m[i] - 1)); rest |= m[i]; }
+    for (uint32_t i = 0; i < bytes / 8; ++i) {
+        if (one) m[i] = __atomic_load_n(&e->t->cpus[i], __ATOMIC_ACQUIRE);
+        if (i == n / 64) m[i] &= ((uint64_t)1 << (n % 64)) - 1;
+        any |= m[i];
+    }
+    if (!any || lx_ig_copy((void*)ARG(f, 2), m, bytes) != 0) return FALLBACK;
+    return (long)bytes;
+}
+
 /* A terminal request (isatty's TCGETS, or TCGETS2) on a regular file: not a
    terminal, as the supervisor answers it. */
 static long do_ioctl(const struct env* e, uint64_t* f) {
@@ -2842,7 +2894,6 @@ static long do_ident(const struct env* e, long nr) {
     return r;
 }
 
-static long do_gettid(const struct env* e);
 /* set_tid_address: the kernel is to know, whichever thread asks: one that is
    detached has it forget the word (0) before its stack goes, which would be
    written to when the thread is gone, whoever has that memory by then. */
@@ -2902,6 +2953,8 @@ static long work(void* arg) {
         r = off & 4096 ? FALLBACK : do_pread0(e, c->frame);
     else if (nr == NR_prlimit64)
         r = off & 8192 ? FALLBACK : do_getlimit(e, c->frame);
+    else if (nr == NR_sched_getaffinity)
+        r = off >> 28 & 1 ? FALLBACK : do_getaffinity(e, c->frame);
     else if (nr == NR_mkdir || nr == NR_mkdirat)
         r = off & 32768 ? FALLBACK : do_mkdir(e, c->frame, nr);
     else if (nr == NR_unlink || nr == NR_unlinkat || nr == NR_rmdir)
@@ -3091,7 +3144,7 @@ static int wanted(long nr, const uint64_t* f) {
            nr == NR_kill || nr == NR_tkill || nr == NR_tgkill ||
            nr == NR_mkdir || nr == NR_mkdirat || nr == NR_unlink || nr == NR_unlinkat || nr == NR_rmdir || nr == NR_fchmod || nr == NR_fchown || nr == NR_statfs || nr == NR_gettid ||
            nr == NR_fgetxattr || nr == NR_flistxattr || nr == NR_fork ||
-           nr == NR_set_robust_list || nr == NR_rseq;
+           nr == NR_set_robust_list || nr == NR_rseq || nr == NR_sched_getaffinity;
 }
 
 /* Where things are. 0: nothing is to be answered here now. */

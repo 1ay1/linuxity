@@ -22,7 +22,7 @@
 #include <stdint.h>
 
 #define LX_IG_MAGIC   0x4c5846505441424cULL /* "LXFPTABL" */
-#define LX_IG_VERSION 15u
+#define LX_IG_VERSION 16u
 
 /* Offsets from the region base (= the blob's first byte). */
 /* every part starts on 64 KB: the kernel maps and protects whole pages, and
@@ -186,6 +186,7 @@ struct lx_ig_own {
     uint32_t pad;
 };
 
+#define LX_IG_CPU_WORDS 4u
 struct lx_ig_table {
     uint64_t magic;
     uint32_t version;
@@ -210,6 +211,9 @@ struct lx_ig_table {
                             the name leads to the host's own file, and an open of
                             it is just that; and LX_IG_NO_SELINUX */
     uint32_t thread_ok;  /* the host has clone3 and lets anybody call it */
+    uint32_t n_cpus, pad2; /* how many CPUs the guest is told of (0: ask) */
+    uint64_t cpus[LX_IG_CPU_WORDS]; /* where a task held on one CPU may run by what
+                            the guest is told; 0: ask (one chose for itself) */
     /* every exc hash sets bit (h & mask) and (h >> 32 & mask): a path no
        exception can match is ruled out without touching exc[] */
     uint64_t exc_bloom[LX_IG_EXC_BLOOM_WORDS];
@@ -217,7 +221,9 @@ struct lx_ig_table {
        long as none of them needn't be hashed to know that it has none */
     uint64_t leaf_lens[8];
     struct lx_ig_mount mounts[LX_IG_MAX_MOUNTS];
-    char pad1[19936];   /* dirs, exc and own start on 64 KB */
+    char fs_list[256];  /* the host file that is the guest's /proc/filesystems, where
+                           the host's own can't be read (Android); "": it can */
+    char pad1[19640];   /* dirs, exc and own start on 64 KB */
     struct lx_ig_dir dirs[LX_IG_DIR_SLOTS];
     uint64_t exc[LX_IG_EXC_SLOTS];
     struct lx_ig_subst subst[LX_IG_SUBSTS];
@@ -326,6 +332,7 @@ enum { LX_IG_FD_NONE = 0, LX_IG_FD_HOST = 1, LX_IG_FD_NAMED = 2 };
 #define LX_IG_FD_UPPER  64u   /* opened in the upper layer (else the lower, or a bind mount) */
 #define LX_IG_FD_COPY  128u   /* the fd is linuxity's rewritten copy of the file at
                                  path (dev/ino are the copy's): its stat is the file's */
+#define LX_IG_REF_SYNTH 0x80000000u
 struct lx_ig_fd {
     uint32_t seq;       /* seqlock */
     uint8_t  kind;      /* HOST: a host file or dir at path. NONE: something
@@ -333,7 +340,9 @@ struct lx_ig_fd {
     uint8_t  flags;
     uint16_t len;
     uint32_t gen;       /* table.dir_gen + stats.moved when the path was last known right */
-    uint32_t ref;       /* UNION: which listing slot, + 1. Else the table.seq at which
+    uint32_t ref;       /* UNION: which listing slot, + 1. NAMED: REF_SYNTH,
+                           if a stat of it says just that the supervisor made it
+                           up (root's, no size). Else the table.seq at which
                            nothing on record made the file at path special, and no
                            link led to it (0: not known); good while that is the seq */
     uint64_t dev, ino;

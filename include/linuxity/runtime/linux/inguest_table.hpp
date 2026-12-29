@@ -14,6 +14,7 @@
 
 #include "linuxity/runtime/linux/inguest_abi.h"
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -141,6 +143,7 @@ public:
     }
     void close() {
 #if defined(__linux__)
+        if (t_ && t_->fs_list[0]) ::unlink(t_->fs_list);
         if (t_) { ::munmap(t_, kFileSize); t_ = nullptr; stats_ = nullptr; }
         if (!path_.empty()) { ::unlink(path_.c_str()); path_.clear(); }
 #endif
@@ -334,6 +337,31 @@ public:
     [[nodiscard]] bool enabled() const { return t_ && t_->enabled != 0; }
     void set_host_owners(bool on) { store(&t_->host_owners, on ? 1u : 0u); }
     void set_host_nodes(std::uint32_t bits) { if (t_) store(&t_->host_nodes, bits); }
+    // Where the guest is to read `text`, its /proc/filesystems, by itself: a
+    // file beside the table. False: it can't.
+    bool keep_fs_list(std::span<const std::byte> text) {
+        if (!t_) return false;
+        if (t_->fs_list[0]) return true;
+        const std::string at = path_ + ".fs";
+        if (at.size() >= sizeof t_->fs_list) return false;
+        const int fd = ::open(at.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+        if (fd < 0) return false;
+        const bool good = ::write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
+        ::close(fd);
+        if (!good) { ::unlink(at.c_str()); return false; }
+        std::memcpy(t_->fs_list, at.c_str(), at.size() + 1);
+        return true;
+    }
+    // The CPUs the guest is told of, and which of them a task may use that is
+    // held on one (none: that is to be asked).
+    void set_cpus(long n, const ::cpu_set_t* may) {
+        if (!t_ || n <= 0 || n > static_cast<long>(LX_IG_CPU_WORDS * 64)) return;
+        std::array<std::uint64_t, LX_IG_CPU_WORDS> m{};
+        for (long c = 0; may && c < n; ++c)
+            if (CPU_ISSET(static_cast<unsigned>(c), may)) m[static_cast<std::size_t>(c) / 64] |= std::uint64_t{1} << (c % 64);
+        for (std::size_t i = 0; i < m.size(); ++i) store64(&t_->cpus[i], m[i]);
+        store(&t_->n_cpus, static_cast<std::uint32_t>(n));
+    }
     // An op the blob must leave to the trap from now on (or may take again).
     void set_off_op(std::uint32_t bit, bool off) {
         if (!t_) return;

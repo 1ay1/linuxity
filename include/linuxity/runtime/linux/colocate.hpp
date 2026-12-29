@@ -216,8 +216,14 @@ public:
     void guest_sets(::pid_t tid) {
         if (!on_) return;
         info_[tid].own = true;
+        chosen_ = true;
+        ++news_;
         (void)release(tid);
     }
+    // What to tell every guest task that is held of where it may run, while
+    // none has chosen for itself; news() changes when this does.
+    [[nodiscard]] unsigned news() const noexcept { return news_; }
+    [[nodiscard]] const ::cpu_set_t* everyones() const noexcept { return on_ && !chosen_ ? &base_ : nullptr; }
 
     // The mask to report for a task: false = ask the kernel.
     [[nodiscard]] bool mask_of(::pid_t tid, ::cpu_set_t& out) {
@@ -247,6 +253,8 @@ public:
         }
         cv_.notify_all();
         (void)::pthread_join(thread_, nullptr);
+        if (tracer_stat_ >= 0) ::close(tracer_stat_);
+        tracer_stat_ = -1;
         thread_up_ = false;
         on_ = false;
         if (host::g_widen_ctx.load(std::memory_order_acquire) == this) {
@@ -419,6 +427,7 @@ private:
             const ::cpu_set_t fast = host::fast_cores(all, host::kFastPart);
             news = news || !CPU_EQUAL(&fast, &base_);
             base_ = fast;
+            if (news) ++news_;
         }
         (void)::sched_setaffinity(0, sizeof base_, &base_);
         if (!news) return;
@@ -554,12 +563,17 @@ private:
     // What the kernel has counted of `tid` waiting for a CPU, in ns; false
     // if it can't be read (the task is gone, or the kernel keeps no count).
     [[nodiscard]] static bool run_delay(::pid_t tid, std::uint64_t& out) noexcept {
-        char path[48], buf[96];
+        char path[48];
         std::snprintf(path, sizeof path, "/proc/%d/schedstat", static_cast<int>(tid));
         const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
-        const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+        const bool good = run_delay_of(fd, out);
         ::close(fd);
+        return good;
+    }
+    [[nodiscard]] static bool run_delay_of(int fd, std::uint64_t& out) noexcept {
+        char buf[96];
+        const ssize_t n = ::pread(fd, buf, sizeof buf - 1, 0);
         if (n <= 0) return false;
         buf[n] = 0;
         char* e = nullptr;
@@ -572,6 +586,10 @@ private:
     void run() {
         std::unique_lock l{mu_};
         placer_.store(static_cast<::pid_t>(::syscall(SYS_gettid)), std::memory_order_release);
+        // (the supervisor's own, asked at every tick: kept open)
+        char own[48];
+        std::snprintf(own, sizeof own, "/proc/%d/schedstat", static_cast<int>(tracer_));
+        tracer_stat_ = ::open(own, O_RDONLY | O_CLOEXEC);
         // a kernel without the count can't say when the CPU is fought over
         if (std::uint64_t d = 0; !run_delay(placer_.load(std::memory_order_relaxed), d)) blind_ = true;
         for (;;) {
@@ -599,7 +617,7 @@ private:
         std::array<bool, kMaxHeld> read{};
         for (std::size_t k = 0; k < n; ++k) read[k] = run_delay(at[k].tid, delay[k]);
         std::uint64_t tracer_delay = 0;
-        const bool tracer_read = run_delay(tracer_, tracer_delay);
+        const bool tracer_read = tracer_stat_ >= 0 ? run_delay_of(tracer_stat_, tracer_delay) : run_delay(tracer_, tracer_delay);
         const std::uint64_t now = now_ns();
         l.lock();
         if (home_ < 0) return;
@@ -657,7 +675,10 @@ private:
 
     bool armed_{false};
     bool on_{false};
+    bool chosen_{false};          // some task has a mask of the guest's own making
+    unsigned news_{1};
     ::pid_t tracer_{0};
+    int tracer_stat_{-1};         // its schedstat, the second thread's
     ::cpu_set_t base_{};          // the supervisor's mask as it started: everyone's, unless told otherwise
     ::cpu_set_t small_{};
     bool sizes_known_{false};

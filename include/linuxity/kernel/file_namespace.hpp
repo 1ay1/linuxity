@@ -1466,6 +1466,11 @@ public:
         const FdTable& f = t->second;
         return f.paths.count(fd) && !f.dirs.count(fd) && !f.ll_layers.count(fd) && !f.quiet.count(fd);
     }
+    // The file the dispatcher made up for the open it is answering, if a stat
+    // of it says nothing but that (root's, no size): who describes that fd to
+    // the in-guest handler, in the same stop, can say so.
+    void note_made_up(std::string path) { made_up_ = std::move(path); }
+    [[nodiscard]] bool made_up(std::string_view path) const { return !made_up_.empty() && path == made_up_; }
     // Told (pid, fd, holds anything now) whenever that may have changed.
     void set_on_fd_change(std::function<void(std::int32_t, int, bool)> f) { on_fd_change_ = std::move(f); }
 
@@ -2827,6 +2832,7 @@ private:
     std::function<void(std::string_view, bool)> on_clean_dir_;
     std::function<void(std::int32_t, int, bool)> on_fd_change_;
     mutable std::uint64_t layout_version_{0};
+    std::string made_up_;
     mutable std::uint64_t dirs_version_{0}, tree_version_{0};
     mutable Writes writes_{Writes::any};
     mutable bool unsettled_{false};

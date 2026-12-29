@@ -50,6 +50,7 @@
 #include <memory>
 #include <poll.h>
 #include <cerrno>
+#include <charconv>
 
 #include <optional>
 #include <algorithm>
@@ -3607,13 +3608,18 @@ public:
     // sees them, or the file leaks where its rootfs really lives.
     [[nodiscard]] std::optional<std::string> host_maps() {
         const std::string p = "/proc/" + std::to_string(cur_) + "/maps";
-        std::FILE* f = std::fopen(p.c_str(), "re");
-        if (!f) return std::nullopt;
+        const int f = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (f < 0) return std::nullopt;
         std::string out;
-        char buf[4096];
-        while (std::size_t n = std::fread(buf, 1, sizeof buf, f))
-            out.append(buf, n);
-        std::fclose(f);
+        for (std::size_t have = 0;;) {   // (the kernel gives a page of it at a time)
+            if (out.size() - have < 4096) out.resize(out.size() + 16384);
+            const ::ssize_t n = ::read(f, out.data() + have, out.size() - have);
+            if (n > 0) { have += static_cast<std::size_t>(n); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            out.resize(have);
+            break;
+        }
+        ::close(f);
         if (!host::exec_stub().empty()) {   // the kernel's way in, not the guest's
             std::string kept;
             for (std::size_t at = 0, end; at < out.size(); at = end) {

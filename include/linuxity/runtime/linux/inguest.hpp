@@ -71,6 +71,7 @@ namespace lx::runtime::inguest {
         case S::utimensat: case S::fgetxattr: case S::flistxattr:
         case S::chdir: case S::fchdir: case S::kill: case S::tkill: case S::tgkill:
         case S::rename: case S::renameat: case S::renameat2: case S::link: case S::linkat: case S::mmap:
+        case S::sched_getaffinity:
             return true;
         default:
             return false;

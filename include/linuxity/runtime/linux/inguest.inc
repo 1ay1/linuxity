@@ -42,6 +42,10 @@ public:
     template <class K, class S>
     void ig_sync(K& k, S& sys) {
         if (!ig_table_) return;
+        if (ig_cpu_news_ != colo_.news()) {
+            ig_cpu_news_ = colo_.news();
+            ig_own_.set_cpus(k.machine().ncpu, colo_.everyones());
+        }
         auto& fs = k.files();
         const char* const why = ig_off_why(fs, sys, false);
         const bool off = why != nullptr;
@@ -640,42 +644,52 @@ public:
         const std::string& dir = ig_dso_.dir();
         std::string out;
         out.reserve(maps.size());
+        std::string_view last;
+        const dso::Origin* o = nullptr;
         std::size_t pos = 0;
         while (pos < maps.size()) {
             std::size_t eol = maps.find('\n', pos);
             if (eol == std::string::npos) eol = maps.size();
             const std::string_view line{maps.data() + pos, eol - pos};
             pos = eol + 1;
-            unsigned long long lo = 0, hi = 0, off = 0;
-            char perms[8]{};
-            int consumed = 0;
-            const std::string l{line};
-            if (std::sscanf(l.c_str(), "%llx-%llx %7s %llx %n", &lo, &hi, perms, &off, &consumed) < 4) {
+            const std::size_t slash = line.find(" /");
+            const bool ours = slash != std::string_view::npos && !dir.empty() && line.substr(slash + 1).starts_with(dir);
+            std::uint64_t at = 0;
+            (void)std::from_chars(line.data(), line.data() + line.size(), at, 16);
+            if (!ours && !(base && at >= base && at < base + LX_IG_REGION_SIZE)) {   // nearly all of them
                 out.append(line).push_back('\n');
                 continue;
             }
-            const auto anonymous = [&] {
-                char head[96];
-                std::snprintf(head, sizeof head, "%08llx-%08llx %s 00000000 00:00 0 \n", lo, hi, perms);
-                out += head;
-            };
-            if (base && lo >= base && hi <= base + LX_IG_REGION_SIZE) { anonymous(); continue; }
-            const std::size_t slash = line.find(" /");
-            const dso::Origin* o = nullptr;
-            if (slash != std::string_view::npos && !dir.empty() && line.substr(slash + 1).starts_with(dir)) {
-                std::string name{line.substr(slash + 1)};
+            // "lo-hi perms off dev ino   name": the first three stay as they are
+            const std::size_t sp = line.find(' ');
+            const char* const end = line.data() + line.size();
+            std::uint64_t hi = 0, off = 0;
+            const std::size_t dash = line.find('-');
+            if (sp == std::string_view::npos || dash > sp || line.size() < sp + 6 ||
+                std::from_chars(line.data() + dash + 1, end, hi, 16).ec != std::errc{} ||
+                std::from_chars(line.data() + sp + 6, end, off, 16).ec != std::errc{}) {
+                out.append(line).push_back('\n');
+                continue;
+            }
+            const auto anonymous = [&] { out.append(line.substr(0, sp + 6)).append("00000000 00:00 0 \n"); };
+            if (base && at >= base && hi <= base + LX_IG_REGION_SIZE) { anonymous(); continue; }
+            if (ours && line.substr(slash + 1) != last) {   // (a file's parts follow each other)
+                last = line.substr(slash + 1);
+                std::string name{last};
                 if (name.ends_with(" (deleted)")) name.resize(name.size() - 10);
                 o = ig_dso_.original(name);
             }
-            if (!o) { out.append(line).push_back('\n'); continue; }
+            if (!ours || !o) { out.append(line).push_back('\n'); continue; }
             if (off >= ((o->size + 0xfff) & ~0xfffull)) { anonymous(); continue; }   // the stubs, their state
-            char head[128];
-            const int n = std::snprintf(head, sizeof head, "%08llx-%08llx %s %08llx %02x:%02x %llu ", lo, hi, perms, off,
+            const std::size_t from = out.size();
+            out.append(line.substr(0, line.find(' ', sp + 6) + 1));
+            char id[64];
+            const int n = std::snprintf(id, sizeof id, "%02x:%02x %llu ",
                                         static_cast<unsigned>(((o->dev >> 8) & 0xfff) | ((o->dev >> 32) & ~0xfffull)),
                                         static_cast<unsigned>((o->dev & 0xff) | ((o->dev >> 12) & ~0xffull)),
                                         static_cast<unsigned long long>(o->ino));
-            out.append(head, static_cast<std::size_t>(n));
-            if (n < 73) out.append(static_cast<std::size_t>(73 - n), ' ');
+            out.append(id, static_cast<std::size_t>(n));
+            if (const std::size_t w = out.size() - from; w < 73) out.append(73 - w, ' ');
             out += o->path;
             out.push_back('\n');
         }
@@ -695,6 +709,7 @@ public:
 private:
     dso::Cache ig_dso_;
     int ig_dso_state_{0};   // 0 not asked yet, 1 on, 2 off
+    unsigned ig_cpu_news_{0};   // Colocate::news() when the table was told
 
     [[nodiscard]] bool ig_dso_ok() {
         if (ig_dso_state_ == 0) {
@@ -1193,6 +1208,7 @@ private:
             // duplicate it.
             if (!fs.fd_only_named_in(gpid, fd)) return e;
             e.kind = LX_IG_FD_NAMED;
+            if (S_ISREG(st.st_mode) && fs.made_up(gp)) e.ref = LX_IG_REF_SYNTH;
             e.len = static_cast<std::uint16_t>(gp.size());
             e.gen = ig_own_.fd_gen();
             e.dev = static_cast<std::uint64_t>(st.st_dev);
@@ -1411,9 +1427,10 @@ private:
     }
 
     // Which of host_node()'s files (src/inguest/handler.c, in its order) are
-    // the host's own under their usual names.
+    // the host's own under their usual names. (/proc/filesystems too where the
+    // host's can't be read, as on Android: then one that is kept for it.)
     template <class F>
-    [[nodiscard]] static std::uint32_t ig_host_nodes(F& fs) {
+    [[nodiscard]] std::uint32_t ig_host_nodes(F& fs) {
         static constexpr std::array<std::pair<const char*, unsigned>, LX_IG_HOST_NODES> kNodes{
             {{"/dev/null", 3}, {"/dev/zero", 5}, {"/dev/random", 8}, {"/dev/urandom", 9}, {"/proc/filesystems", 0}}};
         std::uint32_t bits = 0;
@@ -1424,6 +1441,11 @@ private:
                 ::lstat(pc.host_path.c_str(), &st) == 0 &&
                 (kNodes[i].second ? S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, kNodes[i].second) : S_ISREG(st.st_mode)))
                 bits |= 1u << i;
+            else if (!kNodes[i].second && pc.realm == kernel::Realm2::virtual_file &&
+                     (pc.virtual_path.empty() || pc.virtual_path == kNodes[i].first))
+                if (const auto vf = fs.produce(kNodes[i].first); vf && !vf->is_dir && vf->redirect_host.empty() &&
+                                                                  ig_own_.keep_fs_list(vf->bytes))
+                    bits |= 1u << i;
         }
         if (const auto pc = fs.classify("/sys/fs/selinux"); pc.realm == kernel::Realm2::absent && pc.error == Errno::enoent)
             bits |= LX_IG_NO_SELINUX;

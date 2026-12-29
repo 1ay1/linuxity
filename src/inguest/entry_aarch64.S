@@ -4,7 +4,7 @@
     .balign 8
 lx_ig_header:
     .quad 0x4c5846505441424c
-    .word 15                                // LX_IG_VERSION
+    .word 16                                // LX_IG_VERSION
     .word lx_ig_common - lx_ig_header
     .word lx_ig_guard_start - lx_ig_header
     .word lx_ig_guard_end - lx_ig_header

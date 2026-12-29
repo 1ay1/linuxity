@@ -46,6 +46,7 @@
 #if defined(__APPLE__)
 #include <sys/mount.h>
 #endif
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -90,11 +91,21 @@ namespace detail {
 inline std::string fixed_auxv(int h) {
     std::string raw;
 #if !defined(_WIN32)
-    if (std::FILE* f = host::fopen_cloexec(("/proc/" + std::to_string(h) + "/auxv").c_str(), "r")) {
-        char buf[1024];
-        for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, n);
-        std::fclose(f);
-    }
+    const auto slurp = [](const std::string& path) {
+        std::string out;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return out;
+        for (std::size_t have = 0;;) {
+            if (out.size() - have < 4096) out.resize(out.size() + 16384);
+            const auto n = ::read(fd, out.data() + have, out.size() - have);
+            if (n > 0) { have += static_cast<std::size_t>(n); continue; }
+            out.resize(have);
+            break;
+        }
+        ::close(fd);
+        return out;
+    };
+    raw = slurp("/proc/" + std::to_string(h) + "/auxv");
     if (raw.size() % 16) return raw;
     auto get = [&](std::uint64_t key) -> std::uint64_t {
         for (std::size_t i = 0; i + 16 <= raw.size(); i += 16) {
@@ -127,22 +138,25 @@ inline std::string fixed_auxv(int h) {
     if (ldso.empty()) return raw;
     std::string prog;
     std::uint64_t prog_lo = 0, ld_lo = 0;
-    if (std::FILE* m = host::fopen_cloexec(("/proc/" + std::to_string(h) + "/maps").c_str(), "r")) {
-        char line[4352];
-        while (std::fgets(line, sizeof line, m)) {
-            unsigned long lo, hi, off;
-            char perms[8], path[4096] = {0};
-            if (std::sscanf(line, "%lx-%lx %7s %lx %*s %*s %4095[^\n]", &lo, &hi, perms, &off, path) < 4) continue;
-            std::string p = path;
-            while (!p.empty() && p.front() == ' ') p.erase(0, 1);
-            if (p.empty() || p[0] != '/' || off != 0 || (p == stub && !stub.empty())) continue;
-            if (p == ldso) { if (!ld_lo) ld_lo = lo; continue; }
-            if (prog.empty() && !p.ends_with(".so") && p.find(".so.") == std::string::npos) {
-                prog = p;
-                prog_lo = lo;
-            }
+    const std::string maps = slurp("/proc/" + std::to_string(h) + "/maps");
+    for (std::size_t at = 0; at < maps.size() && !(ld_lo && prog_lo);) {
+        const std::size_t eol = std::min(maps.find('\n', at), maps.size());
+        const std::string_view line{maps.data() + at, eol - at};
+        at = eol + 1;
+        const std::size_t slash = line.find('/');
+        if (slash == std::string_view::npos) continue;
+        const std::string_view p = line.substr(slash);
+        if (p == stub && !stub.empty()) continue;
+        std::uint64_t lo = 0, off = 1;   // "lo-hi perms off ..."
+        const std::size_t sp = line.find(' ');
+        (void)std::from_chars(line.data(), line.data() + sp, lo, 16);
+        if (sp + 6 < slash) (void)std::from_chars(line.data() + sp + 6, line.data() + slash, off, 16);
+        if (off != 0) continue;
+        if (p == ldso) { if (!ld_lo) ld_lo = lo; continue; }
+        if (prog.empty() && !p.ends_with(".so") && p.find(".so.") == std::string_view::npos) {
+            prog = p;
+            prog_lo = lo;
         }
-        std::fclose(m);
     }
     if (prog.empty() || !prog_lo) return raw;   // not mapped yet
     // the program's ELF header: phoff, phnum, entry, and its first PT_LOAD
@@ -1712,7 +1726,10 @@ make_procfs(const kernel::ProcessTable& procs, const kernel::MachineSpec& mach) 
                 if (h <= 0) return err<kernel::VirtualFile>(Errno::enoent);
                 return ok(text_file(detail::fixed_auxv(h)));
             }
-            const char state = procs.tracer_of(self_tid).second ? 't' : host_state(procs, self_tid, I.state);
+            // (the host's file to read, so only for the two that show it)
+            const char state = tail != "stat" && tail != "status" ? I.state
+                             : procs.tracer_of(self_tid).second   ? 't'
+                                                                  : host_state(procs, self_tid, I.state);
             if (tail == "comm")   return ok(text_file(comm + "\n"));
             if (tail == "cmdline") {
                 // the process's own argv, where the backend keeps it

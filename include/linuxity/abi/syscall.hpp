@@ -1320,6 +1320,28 @@ private:
                         k_.procs().set_thread_comm(ids().pid, ids().tid, nm);
                     }
                 }
+                // The kernel's copy of the auxiliary vector (6.4). Rust's
+                // programs ask it, and read /proc/self/auxv where there is
+                // no such call: two files' worth of work at each start.
+                if (op == 0x41555856 /*PR_GET_AUXV*/) {
+#if defined(__linux__)
+                    static const bool host_has = [] {
+                        std::array<unsigned long, 128> v{};
+                        return ::syscall(SYS_prctl, 0x41555856, v.data(), sizeof v, 0, 0) > 0;
+                    }();
+                    if constexpr (requires { mem_.host_tid(); })
+                        if (!host_has) {
+                            if (r.arg[3] || r.arg[4]) return eno(Errno::einval);
+                            const auto vf = k_.files().produce(bind_proc_self("/proc/self/auxv"));
+                            if (!vf || vf->bytes.empty()) return eno(Errno::einval);
+                            const std::span v{vf->bytes};
+                            const auto n = std::min<std::size_t>(v.size(), r.arg[2]);
+                            if (n && !mem_.copy_out(uaddr(r.arg[1]), v.first(n))) return eno(Errno::efault);
+                            return val(static_cast<std::int64_t>(v.size()));
+                        }
+#endif
+                    return fwd();
+                }
                 // PR_GET_NAME reads our table, so a write to comm shows here too
                 if (op == 16 /*PR_GET_NAME*/) {
                     if (!comm_files_.empty()) apply_comm_writes();
@@ -3756,6 +3778,11 @@ private:
             auto vf = k_.files().produce(vp);
             if (!vf) return eno(vf.error());
             if (vf->refused) return eno(Errno::eacces);
+            // (a stat of it says that it is root's and 0 bytes long, whatever
+            // the process maps: the in-guest handler can answer that)
+            const bool plain_maps = !for_write && is_proc_maps(vp) && vf->bytes.empty() && !vf->ino && !vf->uid.value_or(0) &&
+                                    !vf->gid.value_or(0) && !me().ns[kernel::NsKind::user];
+            k_.files().note_made_up(plain_maps ? vp : std::string{});
             // /proc/<pid>/maps is a STUB in procfs -- it has no idea what the
             // process mapped. The guest is a real host process, so the
             // backend can read its actual map; fill it in here, where both
@@ -3881,6 +3908,8 @@ private:
             if (!raw) return {};
             std::string out;
             out.reserve(raw->size());
+            std::string_view last;   // (a file's parts follow each other)
+            std::string last_shown;
             std::size_t pos = 0;
             while (pos < raw->size()) {
                 const std::size_t eol = raw->find('\n', pos);
@@ -3894,10 +3923,13 @@ private:
                     const std::string_view head = line.substr(0, slash + 1);
                     const std::string_view hp = line.substr(slash + 1);
                     out.append(head);
-                    if (auto g = k_.files().guest_path_of(hp); !g.empty())
-                        out.append(k_.files().as_seen(g).value_or(g));
-                    else
-                        out.append(hp);   // not ours: a host lib, leave it
+                    if (hp != last) {
+                        last = hp;
+                        const std::string g = k_.files().guest_path_of(hp);
+                        last_shown = g.empty() ? std::string{hp}   // not ours: a host lib, leave it
+                                               : k_.files().as_seen(g).value_or(g);
+                    }
+                    out.append(last_shown);
                 }
                 out.push_back('\n');
                 if (eol == std::string::npos) break;
